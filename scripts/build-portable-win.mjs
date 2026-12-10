@@ -131,6 +131,64 @@ function resolvePdfjsDistDir() {
   return path.dirname(fs.realpathSync(require.resolve('pdfjs-dist/package.json')));
 }
 
+function ensureRuntimeDepTree(pkgName, resolverPkgPath, appDir, visited = new Set()) {
+  if (visited.has(pkgName)) return;
+  visited.add(pkgName);
+
+  const req = createRequire(resolverPkgPath);
+  let resolvedPkgJson;
+  try {
+    resolvedPkgJson = fs.realpathSync(req.resolve(`${pkgName}/package.json`));
+  } catch {
+    return;
+  }
+  const pkgDir = path.dirname(resolvedPkgJson);
+  const pkgMeta = JSON.parse(fs.readFileSync(resolvedPkgJson, 'utf8'));
+
+  const destAtRoot = path.join(appDir, 'node_modules', ...pkgName.split('/'));
+  const destAtWeb = path.join(appDir, 'packages', 'web', 'node_modules', ...pkgName.split('/'));
+  if (
+    !fs.existsSync(path.join(destAtRoot, 'package.json')) &&
+    !fs.existsSync(path.join(destAtWeb, 'package.json'))
+  ) {
+    copyTreeDereferenced(pkgDir, destAtRoot, { skipDotBin: true });
+  }
+
+  for (const dep of Object.keys(pkgMeta.dependencies ?? {})) {
+    ensureRuntimeDepTree(dep, resolvedPkgJson, appDir, visited);
+  }
+}
+
+function verifyStandaloneRuntimeResolution(appDir) {
+  const appRealLower = fs.realpathSync(appDir).toLowerCase();
+  const assertInApp = (reqFn, specifier, label) => {
+    const resolved = fs.realpathSync(reqFn.resolve(specifier));
+    if (!resolved.toLowerCase().startsWith(appRealLower)) {
+      throw new Error(`便携包依赖逃逸出 app 目录 (${label} -> ${resolved})`);
+    }
+  };
+
+  const serverReq = createRequire(path.join(appDir, 'packages', 'web', 'server.js'));
+  for (const spec of [
+    'next/package.json',
+    'styled-jsx/package.json',
+    'styled-jsx/style',
+    'react/package.json',
+    'react-dom/package.json',
+    'zod/package.json',
+    '@course-notes/core/package.json',
+    'pdfjs-dist/legacy/build/pdf.mjs',
+  ]) {
+    assertInApp(serverReq, spec, `server:${spec}`);
+  }
+
+  const nextHookPath = serverReq.resolve('next/dist/server/require-hook.js');
+  const nextHookReq = createRequire(nextHookPath);
+  for (const spec of ['styled-jsx/package.json', 'styled-jsx/style', '@next/env/package.json']) {
+    assertInApp(nextHookReq, spec, `next-hook:${spec}`);
+  }
+}
+
 function main() {
   const { values } = parseArgs({
     options: {
@@ -218,6 +276,27 @@ function main() {
       throw new Error(`pdfjs-dist 缺失关键资源：${reqSub}`);
     }
   }
+
+  // Ensure Next.js dynamic runtime closure (styled-jsx, client-only, @swc/helpers, postcss, zod, etc.) is bundled
+  const webPkgPath = path.join(repoRoot, 'packages', 'web', 'package.json');
+  const corePkgPath = path.join(repoRoot, 'packages', 'core', 'package.json');
+  const webReq = createRequire(webPkgPath);
+  const nextPkgPath = fs.realpathSync(webReq.resolve('next/package.json'));
+  const nextPkg = JSON.parse(fs.readFileSync(nextPkgPath, 'utf8'));
+  const visitedDeps = new Set(['@course-notes/core', 'pdfjs-dist']);
+  for (const dep of Object.keys(nextPkg.dependencies ?? {})) {
+    ensureRuntimeDepTree(dep, nextPkgPath, appDir, visitedDeps);
+  }
+  const webPkg = JSON.parse(fs.readFileSync(webPkgPath, 'utf8'));
+  for (const dep of Object.keys(webPkg.dependencies ?? {})) {
+    if (dep === 'next' || dep === '@course-notes/core') continue;
+    ensureRuntimeDepTree(dep, webPkgPath, appDir, visitedDeps);
+  }
+  const corePkg = JSON.parse(fs.readFileSync(corePkgPath, 'utf8'));
+  for (const dep of Object.keys(corePkg.dependencies ?? {})) {
+    ensureRuntimeDepTree(dep, corePkgPath, appDir, visitedDeps);
+  }
+  verifyStandaloneRuntimeResolution(appDir);
 
   console.log('[3/6] 正在嵌入 Node.js 22 运行时…');
   const runtimeNodeDir = path.join(outDir, 'runtime', 'node');
