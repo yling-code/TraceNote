@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import {
   ensureBootstrapped,
   getService,
+  isReadOnlyDemoMode,
   jsonError,
   readonlyDemoForbidden,
 } from '@/lib/core-bridge';
@@ -15,6 +16,12 @@ export async function GET(_req: Request, ctx: Ctx): Promise<NextResponse> {
     const svc = await ensureBootstrapped();
     const job = await svc.getJob(jobId);
     if (!job) return NextResponse.json({ error: `任务不存在：${jobId}` }, { status: 404 });
+    if (isReadOnlyDemoMode()) {
+      const course = await svc.getCourse(job.courseId);
+      if (!course || !course.isDemo) {
+        return NextResponse.json({ error: `任务不存在：${jobId}` }, { status: 404 });
+      }
+    }
     return NextResponse.json({ job, logs: await svc.getJobLogs(jobId, job.courseId, 100) });
   } catch (err) {
     return jsonError(err);

@@ -10,7 +10,7 @@ export default async function SettingsPage() {
   if (isReadOnlyDemoMode()) {
     return (
       <div className="page-wrap stack" style={{ maxWidth: 680 }}>
-        <div className="panel stack" style={{ gap: 14 }}>
+        <div className="surface-sheet stack" style={{ gap: 14 }}>
           <h1 className="page-title" style={{ fontSize: 20 }}>
             在线只读演示模式不保存 API Key
           </h1>

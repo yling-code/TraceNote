@@ -376,3 +376,48 @@ export function normalizeForDedupe(text: string): string {
     .replace(/\s+/g, '')
     .replace(/[，。！？；：“”‘’（）【】《》、,.!?;:'"()[\]{}]/g, '');
 }
+
+/**
+ * Math-aware 3-gram extractor: preserves algebraic/calculus symbols (+, -, =, ^, /, <, >, \, digits, letters)
+ * so distinct problems like "lim sin(x)/x" and "lim tan(x)/x" or "x+1=0" vs "x-1=0" are not conflated.
+ */
+export function extractMathAware3Grams(text: string): Set<string> {
+  const norm = text
+    .toLowerCase()
+    .replace(/\s+/g, '')
+    .replace(/[，。！？；：“”‘’【】《》、,.!?;:'"~`·…—]/g, '');
+  const set = new Set<string>();
+  if (norm.length < 3) {
+    if (norm.length > 0) set.add(norm);
+    return set;
+  }
+  for (let i = 0; i <= norm.length - 3; i++) {
+    set.add(norm.slice(i, i + 3));
+  }
+  return set;
+}
+
+export function mathAwareContainmentRatio(candidate: string, reference: string): number {
+  const candSet = extractMathAware3Grams(candidate);
+  if (candSet.size === 0) return 0;
+  const refSet = extractMathAware3Grams(reference);
+  let hit = 0;
+  for (const g of candSet) {
+    if (refSet.has(g)) hit++;
+  }
+  return hit / candSet.size;
+}
+
+/** Normalize problem numbering (e.g. "习题 1-24." -> "1-24", "例 1-1" -> "例1-1", "第3题" -> "3"). */
+export function normalizeSourceNumber(raw?: string): string {
+  if (!raw?.trim()) return '';
+  let s = raw
+    .trim()
+    .replace(/[（(]/g, '(')
+    .replace(/[）)]/g, ')')
+    .replace(/[–—－]/g, '-')
+    .replace(/\s+/g, '');
+  s = s.replace(/^(?:习题|练习题?|思考题|自测题|复习题|第)/i, '');
+  s = s.replace(/(?:题|[.、．:：])+$/g, '');
+  return s.toLowerCase();
+}

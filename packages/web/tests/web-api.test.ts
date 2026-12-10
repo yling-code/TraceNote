@@ -1,8 +1,16 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { DEMO_COURSE_ID, parseAnkiCsv } from '@course-notes/core/shared';
+import { buildSyntheticPdf } from '@course-notes/core';
+import {
+  DEMO_COURSE_ID,
+  EXCEL_CSV_HEADERS,
+  parseAnkiCsv,
+  parseExcelCsv,
+} from '@course-notes/core/shared';
+import { getService } from '@/lib/core-bridge';
 import { GET as getHealth } from '@/app/api/health/route';
 import { GET as getConfig, PUT as putConfig } from '@/app/api/config/route';
 import { GET as listCourses, POST as createCourse } from '@/app/api/courses/route';
@@ -13,7 +21,41 @@ import {
 } from '@/app/api/courses/[id]/route';
 import { GET as getCourseFile } from '@/app/api/courses/[id]/files/[sourceId]/route';
 import { GET as getAnkiExport } from '@/app/api/courses/[id]/export/route';
-import { GET as getJob, POST as postJob } from '@/app/api/jobs/[jobId]/route';
+import {
+  GET as getMastery,
+  PUT as putMastery,
+  DELETE as deleteMastery,
+} from '@/app/api/courses/[id]/mastery/route';
+import { GET as getPages, PUT as putPages } from '@/app/api/courses/[id]/pages/route';
+import { GET as getJob } from '@/app/api/jobs/[jobId]/route';
+
+async function findAllApiRouteFiles(dir: string): Promise<string[]> {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  const results: string[] = [];
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...(await findAllApiRouteFiles(full)));
+    } else if (entry.isFile() && entry.name === 'route.ts') {
+      results.push(full);
+    }
+  }
+  return results.sort();
+}
+
+async function waitForJobCompletion(jobId: string): Promise<string> {
+  let status = 'queued';
+  for (let i = 0; i < 40 && (status === 'queued' || status === 'running'); i++) {
+    await new Promise((r) => setTimeout(r, 80));
+    const j = (await (
+      await getJob(new Request(`http://localhost/api/jobs/${jobId}`), {
+        params: Promise.resolve({ jobId }),
+      })
+    ).json()) as { job: { status: string } };
+    status = j.job.status;
+  }
+  return status;
+}
 
 describe('packages/web thin API routes (delegating strictly to @course-notes/core)', () => {
   let tmpDir = '';
@@ -30,7 +72,7 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  it('bootstraps zero-key demo course via /api/health, serves PDF Range requests, and exports valid Anki CSV', async () => {
+  it('bootstraps zero-key demo course via /api/health, serves PDF Range requests, and exports valid Anki & Excel BOM CSVs', async () => {
     const hRes = await getHealth();
     expect(hRes.status).toBe(200);
     const h = (await hRes.json()) as { ok: boolean; demoCourseId: string };
@@ -71,13 +113,33 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
     expect(suffixRes.status).toBe(206);
     expect((await suffixRes.arrayBuffer()).byteLength).toBe(16);
 
+    // Default Anki CSV (UTF-8 without BOM)
     const expRes = await getAnkiExport(
       new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/export`),
       { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
     );
     expect(expRes.status).toBe(200);
-    const parsed = parseAnkiCsv(await expRes.text());
-    expect(parsed.rows.length).toBeGreaterThanOrEqual(30);
+    const ankiText = await expRes.text();
+    expect(ankiText.startsWith('\uFEFF')).toBe(false);
+    const parsedAnki = parseAnkiCsv(ankiText);
+    expect(parsedAnki.rows.length).toBeGreaterThanOrEqual(25);
+
+    // Excel CSV (UTF-8 with BOM + Chinese 3-column headers + zero HTML tags)
+    const excelRes = await getAnkiExport(
+      new Request(
+        `http://localhost/api/courses/${DEMO_COURSE_ID}/export?format=excel-csv&includeConcepts=1`,
+      ),
+      { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+    );
+    expect(excelRes.status).toBe(200);
+    const rawBytes = new Uint8Array(await excelRes.arrayBuffer());
+    expect(Array.from(rawBytes.slice(0, 3))).toEqual([0xef, 0xbb, 0xbf]);
+    const parsedExcel = parseExcelCsv(
+      new TextDecoder('utf-8', { ignoreBOM: true }).decode(rawBytes),
+    );
+    expect(parsedExcel.hasBom).toBe(true);
+    expect(parsedExcel.headerRow).toEqual([...EXCEL_CSV_HEADERS]);
+    expect(parsedExcel.rows.length).toBeGreaterThan(parsedAnki.rows.length);
   });
 
   it('handles import + estimate + mock trial build + config key masking + delete via API routes', async () => {
@@ -109,18 +171,7 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
     );
     expect(bRes.status).toBe(202);
     const { job } = (await bRes.json()) as { job: { id: string } };
-
-    let status = 'queued';
-    for (let i = 0; i < 30 && (status === 'queued' || status === 'running'); i++) {
-      await new Promise((r) => setTimeout(r, 100));
-      const j = (await (
-        await getJob(new Request(`http://localhost/api/jobs/${job.id}`), {
-          params: Promise.resolve({ jobId: job.id }),
-        })
-      ).json()) as { job: { status: string } };
-      status = j.job.status;
-    }
-    expect(status).toBe('completed');
+    expect(await waitForJobCompletion(job.id)).toBe('completed');
 
     const putRes = await putConfig(
       new Request('http://localhost/api/config', {
@@ -160,10 +211,273 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
     expect(delRes.status).toBe(200);
   });
 
-  it('enforces COURSE_NOTES_READONLY_DEMO=1 (allows demo reads, blocks all write endpoints with 403)', async () => {
+  it('covers v0.2 Web API features: PDF exercise mode, configure_sources, scan manual override + regenerate, mastery 3-state, onlyUnmastered export, and generate_more_questions', async () => {
+    const pdfBuf = buildSyntheticPdf({
+      bookmarks: [
+        { title: '第一章 导数讲义', page: 1, level: 0 },
+        { title: '第二章 扫描补充页', page: 2, level: 0 },
+      ],
+      pages: [
+        {
+          lines: [
+            { text: '第一章 导数讲义', size: 16, bold: true },
+            { text: '设函数 f(x) 在点 x0 的某邻域内有定义，导数刻画瞬时变化率。', size: 11 },
+          ],
+        },
+        { scanned: true },
+      ],
+    });
+
+    // Rejects invalid page range syntax with 400
+    const badRes = await createCourse(
+      new Request('http://localhost/api/courses', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: '非法页码测试',
+          contentMode: 'exercise',
+          exercisePageRanges: 'abc-xyz',
+          files: [{ name: 'test.pdf', kind: 'pdf', base64: pdfBuf.toString('base64') }],
+        }),
+      }),
+    );
+    expect(badRes.status).toBe(400);
+
+    // Valid import with lecture mode first
+    const createRes = await createCourse(
+      new Request('http://localhost/api/courses', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'v0.2 Web 全功能联调课',
+          contentMode: 'auto',
+          files: [{ name: 'calculus-scan.pdf', kind: 'pdf', base64: pdfBuf.toString('base64') }],
+        }),
+      }),
+    );
+    expect(createRes.status).toBe(201);
+    const ingested = (await createRes.json()) as {
+      course: { id: string; sources: Array<{ id: string }> };
+      chapters: Array<{ id: string; kind: string }>;
+    };
+    const cid = ingested.course.id;
+    const srcId = ingested.course.sources[0]!.id;
+    expect(ingested.chapters.length).toBe(2);
+
+    // Reconfigure source 1 page 1 as exercise mode before building
+    const cfgSrcRes = await postCourseAction(
+      new Request(`http://localhost/api/courses/${cid}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'configure_sources',
+          updates: [{ sourceId: srcId, contentMode: 'auto', exercisePageRanges: [] }],
+          allowRechapterize: true,
+        }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(cfgSrcRes.status).toBe(200);
+
+    // Build full course with mock LLM
+    const buildRes = await postCourseAction(
+      new Request(`http://localhost/api/courses/${cid}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'build', mode: 'full', useMock: true }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(buildRes.status).toBe(202);
+    const buildJob = ((await buildRes.json()) as { job: { id: string } }).job;
+    expect(await waitForJobCompletion(buildJob.id)).toBe('completed');
+
+    // Verify missing scan page p.2 is reported on GET /pages & chapter detail
+    const pagesRes = await getPages(new Request(`http://localhost/api/courses/${cid}/pages`), {
+      params: Promise.resolve({ id: cid }),
+    });
+    expect(pagesRes.status).toBe(200);
+    const pagesData = (await pagesRes.json()) as {
+      missingScanPages: Array<{ page: number; sourceId: string }>;
+    };
+    expect(pagesData.missingScanPages.some((p) => p.page === 2 && p.sourceId === srcId)).toBe(true);
+
+    // Save manual override text for scanned page 2 and trigger single-chapter regeneration
+    const putPageRes = await putPages(
+      new Request(`http://localhost/api/courses/${cid}/pages`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceId: srcId,
+          page: 2,
+          text: '第二章 扫描页补录：罗尔定理指出若 f(a)=f(b) 则存在驻点 f^{\\prime}(\\xi)=0。',
+          regenerate: true,
+          chapterId: ingested.chapters[1]!.id,
+          useMock: true,
+        }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(putPageRes.status).toBe(200);
+    const putPageBody = (await putPageRes.json()) as {
+      remainingMissingPages: unknown[];
+      job: { id: string } | null;
+    };
+    expect(putPageBody.remainingMissingPages).toHaveLength(0);
+    expect(putPageBody.job?.id).toBeTruthy();
+    expect(await waitForJobCompletion(putPageBody.job!.id)).toBe('completed');
+
+    // Generate more questions (再来一组) for chapter 1
+    const qBeforeRes = await getCourse(
+      new Request(`http://localhost/api/courses/${cid}?view=questions`),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    const qBefore = (await qBeforeRes.json()) as {
+      questions: Array<{ id: string }>;
+      summary: { total: number; mastered: number; unmastered: number };
+    };
+    expect(qBefore.questions.length).toBeGreaterThanOrEqual(4);
+
+    const moreRes = await postCourseAction(
+      new Request(`http://localhost/api/courses/${cid}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'generate_more_questions',
+          chapterId: ingested.chapters[0]!.id,
+          count: 3,
+          useMock: true,
+        }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(moreRes.status).toBe(200);
+    const moreData = (await moreRes.json()) as {
+      added: Array<{ id: string }>;
+      totalInChapter: number;
+    };
+    expect(moreData.added.length).toBeGreaterThanOrEqual(1);
+
+    // Mark mastery states (wrong, mastered) and test onlyUnmastered export (including all-mastered 0-card CSV)
+    const allQs = (
+      (await (
+        await getCourse(new Request(`http://localhost/api/courses/${cid}?view=questions`), {
+          params: Promise.resolve({ id: cid }),
+        })
+      ).json()) as { questions: Array<{ id: string }> }
+    ).questions;
+
+    const firstQ = allQs[0]!;
+    const putM1 = await putMastery(
+      new Request(`http://localhost/api/courses/${cid}/mastery`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ questionId: firstQ.id, status: 'wrong', lastAnswer: 'A' }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(putM1.status).toBe(200);
+    const mGet = (await (
+      await getMastery(new Request(`http://localhost/api/courses/${cid}/mastery`), {
+        params: Promise.resolve({ id: cid }),
+      })
+    ).json()) as { summary: { wrong: number } };
+    expect(mGet.summary.wrong).toBe(1);
+
+    // Mark all questions mastered -> onlyUnmastered export must succeed with 0 rows (P3-3)
+    for (const q of allQs) {
+      await putMastery(
+        new Request(`http://localhost/api/courses/${cid}/mastery`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ questionId: q.id, status: 'mastered' }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+    }
+
+    const zeroExp = await getAnkiExport(
+      new Request(
+        `http://localhost/api/courses/${cid}/export?format=excel-csv&onlyUnmastered=1&preview=1`,
+      ),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(zeroExp.status).toBe(200);
+    const zeroBody = (await zeroExp.json()) as { cardCount: number; csv: string };
+    expect(zeroBody.cardCount).toBe(0);
+    expect(parseExcelCsv(zeroBody.csv).rows).toHaveLength(0);
+
+    // Reset mastery
+    const resetRes = await deleteMastery(
+      new Request(`http://localhost/api/courses/${cid}/mastery`, { method: 'DELETE' }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(resetRes.status).toBe(200);
+    expect(((await resetRes.json()) as { summary: { mastered: number } }).summary.mastered).toBe(0);
+
+    await deleteCourse(new Request(`http://localhost/api/courses/${cid}`, { method: 'DELETE' }), {
+      params: Promise.resolve({ id: cid }),
+    });
+  });
+
+  it('auto-scans ALL src/app/api/**/route.ts modules, enforces 403 READONLY_DEMO on every mutating method, and blocks non-demo files & jobs under COURSE_NOTES_READONLY_DEMO=1', async () => {
+    // First create a non-demo course with a PDF and a build job while writable
+    const nonDemoPdf = buildSyntheticPdf({
+      pages: [{ lines: [{ text: '私有课程机密讲义内容', size: 12 }] }],
+    });
+    const privCreateRes = await createCourse(
+      new Request('http://localhost/api/courses', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: '私有非示例课',
+          files: [{ name: 'private.pdf', kind: 'pdf', base64: nonDemoPdf.toString('base64') }],
+        }),
+      }),
+    );
+    expect(privCreateRes.status).toBe(201);
+    const privCreated = (await privCreateRes.json()) as {
+      course: { id: string; sources: Array<{ id: string }> };
+    };
+    const privCid = privCreated.course.id;
+    const privSrcId = privCreated.course.sources[0]!.id;
+    const privJobRes = await postCourseAction(
+      new Request(`http://localhost/api/courses/${privCid}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'build', mode: 'trial', useMock: true }),
+      }),
+      { params: Promise.resolve({ id: privCid }) },
+    );
+    expect(privJobRes.status).toBe(202);
+    const privJobId = ((await privJobRes.json()) as { job: { id: string } }).job.id;
+    await waitForJobCompletion(privJobId);
+
     const prevFlag = process.env.COURSE_NOTES_READONLY_DEMO;
     process.env.COURSE_NOTES_READONLY_DEMO = '1';
     try {
+      // Defense-in-depth: underlying core service also switches to readOnly: true
+      expect(getService().readOnly).toBe(true);
+
+      // Non-demo raw PDF file and non-demo job MUST be blocked (404) in readonly demo mode (Audit #6)
+      const privFileRes = await getCourseFile(
+        new Request(`http://localhost/api/courses/${privCid}/files/${privSrcId}`),
+        { params: Promise.resolve({ id: privCid, sourceId: privSrcId }) },
+      );
+      expect(privFileRes.status).toBe(404);
+
+      const privJobGetRes = await getJob(new Request(`http://localhost/api/jobs/${privJobId}`), {
+        params: Promise.resolve({ jobId: privJobId }),
+      });
+      expect(privJobGetRes.status).toBe(404);
+
+      // Demo course raw PDF file MUST remain accessible (200)
+      const demoFileRes = await getCourseFile(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/files/src_demo_pdf`),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID, sourceId: 'src_demo_pdf' }) },
+      );
+      expect(demoFileRes.status).toBe(200);
+
       const hRes = await getHealth();
       expect(hRes.status).toBe(200);
       const h = (await hRes.json()) as { ok: boolean; readOnlyDemo: boolean };
@@ -177,58 +491,59 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
       expect(list.courses.every((c) => c.isDemo)).toBe(true);
 
       const expRes = await getAnkiExport(
-        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/export`),
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/export?format=excel-csv`),
         { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
       );
       expect(expRes.status).toBe(200);
 
-      const blockedCreate = await createCourse(
-        new Request('http://localhost/api/courses', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title: 'Blocked', pastedText: 'test' }),
-        }),
-      );
-      expect(blockedCreate.status).toBe(403);
-      expect(((await blockedCreate.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+      // Dynamic filesystem scan of every route.ts under src/app/api
+      const apiRoot = path.resolve(import.meta.dirname, '../src/app/api');
+      const routeFiles = await findAllApiRouteFiles(apiRoot);
+      expect(routeFiles.length).toBeGreaterThanOrEqual(8);
 
-      const blockedBuild = await postCourseAction(
-        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'build', useMock: true }),
-        }),
-        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
-      );
-      expect(blockedBuild.status).toBe(403);
+      const mutatingMethods = ['POST', 'PUT', 'PATCH', 'DELETE'] as const;
+      let checkedMutatingHandlers = 0;
 
-      const blockedDelete = await deleteCourse(
-        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}`, { method: 'DELETE' }),
-        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
-      );
-      expect(blockedDelete.status).toBe(403);
+      for (const routeFile of routeFiles) {
+        const mod = (await import(pathToFileURL(routeFile).href)) as Record<string, unknown>;
+        for (const method of mutatingMethods) {
+          const handler = mod[method];
+          if (typeof handler !== 'function') continue;
+          checkedMutatingHandlers++;
+          const req = new Request('http://localhost/api/readonly-scan-check', {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'build', questionId: 'q1', sourceId: 's1', page: 1 }),
+          });
+          const ctx = {
+            params: Promise.resolve({
+              id: DEMO_COURSE_ID,
+              jobId: 'job_fake',
+              sourceId: 'src_fake',
+            }),
+          };
+          const res = (await (handler as (r: Request, c: unknown) => Promise<Response>)(
+            req,
+            ctx,
+          )) as Response;
+          const relPath = path.relative(apiRoot, routeFile).replace(/\\/g, '/');
+          expect(res.status, `${method} ${relPath} must return 403`).toBe(403);
+          const payload = (await res.json()) as { code?: string };
+          expect(payload.code, `${method} ${relPath} must return READONLY_DEMO`).toBe(
+            'READONLY_DEMO',
+          );
+        }
+      }
 
-      const blockedPut = await putConfig(
-        new Request('http://localhost/api/config', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ vlm: null }),
-        }),
-      );
-      expect(blockedPut.status).toBe(403);
-
-      const blockedJob = await postJob(
-        new Request('http://localhost/api/jobs/job_fake', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'cancel' }),
-        }),
-        { params: Promise.resolve({ jobId: 'job_fake' }) },
-      );
-      expect(blockedJob.status).toBe(403);
+      // Verify we scanned all expected mutating handlers across config, courses, [id], mastery, pages, jobs
+      expect(checkedMutatingHandlers).toBeGreaterThanOrEqual(8);
     } finally {
       if (prevFlag === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
       else process.env.COURSE_NOTES_READONLY_DEMO = prevFlag;
+      await deleteCourse(
+        new Request(`http://localhost/api/courses/${privCid}`, { method: 'DELETE' }),
+        { params: Promise.resolve({ id: privCid }) },
+      ).catch(() => undefined);
     }
   });
 });

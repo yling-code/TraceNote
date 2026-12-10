@@ -17,6 +17,7 @@ import { sha256Hex } from '../storage/fs-store.js';
 import type { LLMProvider } from '../providers/types.js';
 import { formatTimestamp } from '../utils/citation-format.js';
 import { repairAndParseJson } from '../utils/json-repair.js';
+import { getRecommendedQuestionRange } from '../utils/quiz-utils.js';
 import {
   buildChapterRefContext,
   expandAndValidateRefs,
@@ -62,11 +63,12 @@ export function materializeChapterOutput(params: {
   parsed: LLMChapterOutput;
   ctx: ChapterRefContext;
   inputHash: string;
+  hashModel?: string;
   providerModel: string;
   usage: UsageStats;
   generatedAt?: string;
 }): { notes: ChapterNotesJSON; questionsArtifact: ChapterQuestionsArtifact } {
-  const { courseId, chapter, parsed, ctx, inputHash, providerModel, usage } = params;
+  const { courseId, chapter, parsed, ctx, inputHash, hashModel, providerModel, usage } = params;
   const now = params.generatedAt ?? new Date().toISOString();
   const cite = (refs: string[], isFormula = false) =>
     expandAndValidateRefs(refs, ctx, { isFormula });
@@ -75,6 +77,8 @@ export function materializeChapterOutput(params: {
     schemaVersion: SCHEMA_VERSION,
     promptVersion: PROMPT_VERSION,
     inputHash,
+    hashModel,
+    chapterKind: chapter.kind ?? 'lecture',
     courseId,
     chapterId: chapter.id,
     chapterTitle: chapter.title,
@@ -121,6 +125,8 @@ export function materializeChapterOutput(params: {
     id: `${chapter.id}_q${i + 1}`,
     courseId,
     chapterId: chapter.id,
+    sourceNumber: q.sourceNumber?.trim() || undefined,
+    answerInferred: q.answerInferred,
     type: q.type,
     difficulty: q.difficulty,
     stem: q.stem,
@@ -128,12 +134,17 @@ export function materializeChapterOutput(params: {
     answer: q.answer,
     explanation: q.explanation,
     ...cite(q.refs, q.type === 'calculation'),
-    dedupeHash: computeQuestionDedupeHash(q.stem, q.answer),
+    dedupeHash: computeQuestionDedupeHash(
+      q.stem,
+      q.answer,
+      q.type === 'choice' ? q.options : undefined,
+    ),
   }));
 
   const questionsArtifact = ChapterQuestionsArtifactSchema.parse({
     schemaVersion: SCHEMA_VERSION,
     inputHash,
+    hashModel,
     courseId,
     chapterId: chapter.id,
     generatedAt: now,
@@ -147,14 +158,20 @@ const SYSTEM_PROMPT = [
   '1. 正文用「纯文本 + $...$ / $$...$$ LaTeX + \\n 换行」，JSON 字符串内反斜杠双写（如 \\\\frac）。',
   '2. 每条内容必须填 refs 数组，且只能引用输入给定短号（如 ["P3"],["T002"],["§5"]），严禁编造编号。',
   '3. supplements（老师口头补充）：仅当提供了对齐逐字稿且确为讲义所无的额外解释时输出，refs 只能引逐字稿短号；无对齐或无新增时必须返回 []。',
-  '4. 上限：keyTakeaways≤6, examFocus≤4, formulas≤8, concepts≤6, derivations≤3, examples≤3, pitfalls≤5, supplements≤4, questions 4-6 题（choice 题必须含至少 2 个 options）。',
+  '4. 上限：keyTakeaways≤6, examFocus≤4, formulas≤8, concepts≤6, derivations≤3, examples≤3, pitfalls≤5, supplements≤4；questions 按用户提示中的建议题量输出（choice 题必须含至少 2 个 options）。',
   '5. JSON 键：summary{overview,keyTakeaways[{text,refs}],examFocus[{text,refs}]}, formulas[{name,latex,variables,conditions,refs}], full{concepts[{title,explanation,refs}],derivations[{title,steps,refs}],examples[{title,problem,solution,refs}],pitfalls[{text,refs}]}, supplements[{title,content,refs}], questions[{type,difficulty,stem,options,answer,explanation,refs}]。',
 ].join('\n');
 
-function buildUserPrompt(ctx: ChapterRefContext): string {
+function buildUserPrompt(
+  ctx: ChapterRefContext,
+  questionRange: { min: number; max: number },
+  effectiveChars: number,
+): string {
+  const isLong = questionRange.max >= 8;
   const lines = [
     `# 章节：${ctx.chapter.title}${ctx.chapter.parentTitle ? `（${ctx.chapter.parentTitle}）` : ''}`,
-    `模态：${ctx.modality}；模式：${ctx.pureTextMode ? '纯文本模式(无VLM)' : '多模态模式'}`,
+    `模态：${ctx.modality}；模式：${ctx.pureTextMode ? '纯文本模式(无VLM)' : '多模态模式'}；有效字符数：${effectiveChars}`,
+    `本章建议题量：${questionRange.min}-${questionRange.max} 题${isLong ? '（长章请覆盖各核心考点，适当精简 concepts≤5、examples≤2 以免输出截断）' : ''}`,
   ];
   if (ctx.pdfRefs.length) {
     lines.push('\n## PDF 原文（短号 P*）');
@@ -233,6 +250,7 @@ export async function generateChapterArtifacts(params: {
       },
       ctx,
       inputHash: params.inputHash,
+      hashModel: params.llm.modelName,
       providerModel: 'skipped-unreadable-scan',
       usage: { inputTokens: 0, outputTokens: 0, estimatedCost: 0, currency: 'CNY', attempts: 1 },
       generatedAt: now,
@@ -241,7 +259,12 @@ export async function generateChapterArtifacts(params: {
     return { ...placeholder, attempts: 1 };
   }
 
-  const baseUserPrompt = buildUserPrompt(ctx);
+  const effectiveChars = [...ctx.refMap.values()].reduce(
+    (sum, e) => sum + e.segment.text.replace(/\s+/g, '').length,
+    0,
+  );
+  const questionRange = getRecommendedQuestionRange(effectiveChars);
+  const baseUserPrompt = buildUserPrompt(ctx, questionRange, effectiveChars);
   let lastError: unknown;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
@@ -267,6 +290,9 @@ export async function generateChapterArtifacts(params: {
         pdfRefs: ctx.pdfRefs,
         transcriptRefs: ctx.transcriptRefs,
         textRefs: ctx.textRefs,
+        taskKind: 'lecture_chapter',
+        unitKey: `chapter:${params.chapter.id}`,
+        targetQuestionCount: questionRange.min,
       },
     });
     totalInputTokens += res.inputTokens;
@@ -285,6 +311,7 @@ export async function generateChapterArtifacts(params: {
         parsed,
         ctx,
         inputHash: params.inputHash,
+        hashModel: params.llm.modelName,
         providerModel: res.model,
         usage: {
           inputTokens: totalInputTokens,

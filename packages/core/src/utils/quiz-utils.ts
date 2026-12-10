@@ -1,5 +1,16 @@
-import { FORMULA_DENSE_WARNING_TEXT, SCAN_PAGE_WARNING_TEXT } from '../types/constants.js';
-import type { PdfPageMeta, Question } from '../types/schemas.js';
+import {
+  CHAPTER_LIMITS,
+  FORMULA_DENSE_WARNING_TEXT,
+  SCAN_PAGE_WARNING_TEXT,
+} from '../types/constants.js';
+import type {
+  AnkiCard,
+  MasteryStatus,
+  PageRange,
+  PdfPageMeta,
+  Question,
+  QuestionMasteryEntry,
+} from '../types/schemas.js';
 
 const CHOICE_PREFIX_RE = /^([A-Ha-h])\s*[.、)）:：]\s*(.*)$/;
 
@@ -49,6 +60,7 @@ export function resolvePdfPageWarning(
   hasVlm: boolean,
 ): string | undefined {
   if (!pageMeta) return undefined;
+  if (pageMeta.ocrStatus === 'manual_override' || pageMeta.manualOverride) return undefined;
   if (pageMeta.ocrStatus === 'vlm_failed') return pageMeta.warning || SCAN_PAGE_WARNING_TEXT;
   if (pageMeta.ocrStatus === 'vlm_done') return undefined;
   if (!hasVlm) {
@@ -56,4 +68,213 @@ export function resolvePdfPageWarning(
     if (pageMeta.kind === 'formula_dense') return FORMULA_DENSE_WARNING_TEXT;
   }
   return undefined;
+}
+
+/** Parse page range expressions like "12-24, 30, 45-50" into sorted merged PageRange[]. */
+export function parsePageRanges(expr: string, maxPage?: number): PageRange[] {
+  const cleaned = expr.trim();
+  if (!cleaned) return [];
+  const tokens = cleaned
+    .split(/[,，;；\s]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const raw: PageRange[] = [];
+  for (const tok of tokens) {
+    const m = /^p?(\d+)(?:\s*[-–—~]\s*p?(\d+))?$/i.exec(tok);
+    if (!m) {
+      throw new Error(`无效页码区间格式："${tok}"（示例：12-24, 30-35）`);
+    }
+    const start = Number(m[1]);
+    const end = m[2] ? Number(m[2]) : start;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
+      throw new Error(`无效页码范围："${tok}"（起始页需 >= 1 且 <= 结束页）`);
+    }
+    if (maxPage !== undefined && start > maxPage) {
+      throw new Error(`页码区间 "${tok}" 超出总页数 ${maxPage}`);
+    }
+    raw.push({ start, end: maxPage !== undefined ? Math.min(end, maxPage) : end });
+  }
+  raw.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: PageRange[] = [];
+  for (const r of raw) {
+    const last = merged[merged.length - 1];
+    if (last && r.start <= last.end + 1) {
+      last.end = Math.max(last.end, r.end);
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return merged;
+}
+
+export function formatPageRanges(ranges?: PageRange[]): string {
+  if (!ranges?.length) return '';
+  return ranges.map((r) => (r.start === r.end ? `${r.start}` : `${r.start}-${r.end}`)).join(', ');
+}
+
+export function isPageInRanges(page: number, ranges?: PageRange[]): boolean {
+  if (!ranges?.length) return false;
+  return ranges.some((r) => page >= r.start && page <= r.end);
+}
+
+/** Floating question count recommendation for lecture chapters based on effective readable characters. */
+export function getRecommendedQuestionRange(charCount: number): { min: number; max: number } {
+  return charCount >= CHAPTER_LIMITS.longChapterCharThreshold
+    ? { ...CHAPTER_LIMITS.longChapterQuestionRange }
+    : { ...CHAPTER_LIMITS.shortChapterQuestionRange };
+}
+
+export interface MasterySummary {
+  total: number;
+  mastered: number;
+  review: number;
+  wrong: number;
+  unmarked: number;
+  unmastered: number;
+}
+
+export type MasteryFilterMode = 'all' | 'unmastered' | 'mastered' | 'wrong' | 'review';
+
+export function buildMasteryHashIndex(
+  masteryMap: Record<string, QuestionMasteryEntry>,
+): Map<string, QuestionMasteryEntry> {
+  const byHash = new Map<string, QuestionMasteryEntry>();
+  for (const entry of Object.values(masteryMap)) {
+    if (!entry.dedupeHash) continue;
+    const prev = byHash.get(entry.dedupeHash);
+    if (!prev || entry.updatedAt > prev.updatedAt) {
+      byHash.set(entry.dedupeHash, entry);
+    }
+  }
+  return byHash;
+}
+
+/** Resolve mastery entry for a question: exact questionId first, dedupeHash fallback for rebuild resilience. */
+export function resolveQuestionMastery(
+  question: Pick<Question, 'id' | 'dedupeHash'>,
+  masteryMap: Record<string, QuestionMasteryEntry>,
+  hashIndex?: Map<string, QuestionMasteryEntry>,
+): QuestionMasteryEntry | undefined {
+  const direct = masteryMap[question.id];
+  if (direct) return direct;
+  if (!question.dedupeHash) return undefined;
+  const idx = hashIndex ?? buildMasteryHashIndex(masteryMap);
+  return idx.get(question.dedupeHash);
+}
+
+export function summarizeMastery(
+  questions: Array<Pick<Question, 'id' | 'dedupeHash'>>,
+  masteryMap: Record<string, QuestionMasteryEntry>,
+): MasterySummary {
+  const hashIndex = buildMasteryHashIndex(masteryMap);
+  let mastered = 0;
+  let review = 0;
+  let wrong = 0;
+  let unmarked = 0;
+  for (const q of questions) {
+    const status: MasteryStatus | undefined = resolveQuestionMastery(
+      q,
+      masteryMap,
+      hashIndex,
+    )?.status;
+    if (status === 'mastered') mastered++;
+    else if (status === 'review') review++;
+    else if (status === 'wrong') wrong++;
+    else unmarked++;
+  }
+  const total = questions.length;
+  return { total, mastered, review, wrong, unmarked, unmastered: total - mastered };
+}
+
+export function filterQuestionsByMastery<T extends Pick<Question, 'id' | 'dedupeHash'>>(
+  questions: T[],
+  masteryMap: Record<string, QuestionMasteryEntry>,
+  filter: MasteryFilterMode,
+): T[] {
+  if (filter === 'all') return questions;
+  const hashIndex = buildMasteryHashIndex(masteryMap);
+  return questions.filter((q) => {
+    const status = resolveQuestionMastery(q, masteryMap, hashIndex)?.status;
+    if (filter === 'mastered') return status === 'mastered';
+    if (filter === 'unmastered') return status !== 'mastered';
+    if (filter === 'wrong') return status === 'wrong';
+    if (filter === 'review') return status === 'review';
+    return true;
+  });
+}
+
+/** Shared review priority rank: wrong (0) -> review (1) -> unmarked (2). */
+export function masteryReviewPriorityRank(status?: MasteryStatus): number {
+  return status === 'wrong' ? 0 : status === 'review' ? 1 : 2;
+}
+
+/**
+ * Single source of truth for filtering & ordering unmastered questions for flashcard review.
+ * Excludes `mastered` and any explicit `excludeIds`; orders wrong -> review -> unmarked stably.
+ */
+export function filterAndSortQuestionsForReview<T extends Pick<Question, 'id' | 'dedupeHash'>>(
+  questions: T[],
+  masteryMap: Record<string, QuestionMasteryEntry>,
+  excludeIds?: Set<string>,
+): T[] {
+  const hashIndex = buildMasteryHashIndex(masteryMap);
+  return questions
+    .filter((q) => {
+      if (excludeIds?.has(q.id)) return false;
+      const st = resolveQuestionMastery(q, masteryMap, hashIndex)?.status;
+      return st !== 'mastered';
+    })
+    .map((q, idx) => ({
+      q,
+      idx,
+      rank: masteryReviewPriorityRank(resolveQuestionMastery(q, masteryMap, hashIndex)?.status),
+    }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map((x) => x.q);
+}
+
+/**
+ * Single source of truth for filtering & ordering already-built flashcards for unmastered review
+ * (used by browser readonly demo localStorage fallback so web never duplicates core sorting rules).
+ */
+export function filterAndSortFlashcardsForReview(
+  cards: AnkiCard[],
+  masteryMap: Record<string, QuestionMasteryEntry>,
+  excludeIds?: Set<string>,
+): AnkiCard[] {
+  const hashIndex = buildMasteryHashIndex(masteryMap);
+  const resolveCardStatus = (c: AnkiCard): MasteryStatus | undefined => {
+    const direct = c.questionId ? masteryMap[c.questionId] : undefined;
+    if (direct) return direct.status;
+    const byHash = c.questionDedupeHash ? hashIndex.get(c.questionDedupeHash) : undefined;
+    return byHash?.status;
+  };
+  return cards
+    .filter((c) => {
+      if (c.kind !== 'question') return false;
+      if (c.questionId && excludeIds?.has(c.questionId)) return false;
+      return resolveCardStatus(c) !== 'mastered';
+    })
+    .map((c, idx) => ({ c, idx, rank: masteryReviewPriorityRank(resolveCardStatus(c)) }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map((x) => x.c);
+}
+
+function sanitizeDeckSegment(raw: string): string {
+  return raw
+    .replace(/[\r\n#]+/g, ' ')
+    .replace(/::+/g, ' - ')
+    .trim();
+}
+
+/** Single source of truth for human-readable Anki hierarchical deck names (`课程名::章节标题`). */
+export function formatAnkiDeckName(
+  courseTitle: string,
+  scope?: { chapterId?: string; chapterTitle?: string; parentTitle?: string },
+): string {
+  const base = sanitizeDeckSegment(courseTitle) || 'course-notes';
+  const rawSub =
+    scope?.chapterTitle?.trim() || scope?.parentTitle?.trim() || scope?.chapterId?.trim();
+  const sub = rawSub ? sanitizeDeckSegment(rawSub) : '';
+  return sub ? `${base}::${sub}` : base;
 }

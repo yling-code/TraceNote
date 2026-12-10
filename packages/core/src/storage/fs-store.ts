@@ -4,21 +4,31 @@ import path from 'node:path';
 import type { ZodType, ZodTypeDef } from 'zod';
 import {
   AnkiCardSchema,
+  ChapterExtraQuestionsArtifactSchema,
   ChapterNotesJSONSchema,
   ChapterQuestionsArtifactSchema,
   ChapterSchema,
   CourseSchema,
+  ExerciseBatchArtifactSchema,
   JobLogEntrySchema,
   JobSchema,
+  ManualPageOverrideSchema,
+  MasteryLogRecordSchema,
   SegmentSchema,
   VlmPageArtifactSchema,
   type AnkiCard,
   type Chapter,
+  type ChapterExtraQuestionsArtifact,
   type ChapterNotesJSON,
   type ChapterQuestionsArtifact,
   type Course,
+  type ExerciseBatchArtifact,
+  type ExportFormat,
   type Job,
   type JobLogEntry,
+  type ManualPageOverride,
+  type MasteryLogRecord,
+  type QuestionMasteryEntry,
   type Segment,
   type VlmPageArtifact,
 } from '../types/schemas.js';
@@ -139,6 +149,15 @@ export class ReadOnlyCourseError extends CourseNotesError {
   constructor(message: string) {
     super(message, 400, 'READ_ONLY_COURSE');
     this.name = 'ReadOnlyCourseError';
+  }
+}
+
+export class ReadOnlyDemoError extends CourseNotesError {
+  constructor(
+    message = '当前为在线只读演示模式，如需导入自己的 PDF 与配置模型 Key，请在本地运行 TraceNote。',
+  ) {
+    super(message, 403, 'READONLY_DEMO');
+    this.name = 'ReadOnlyDemoError';
   }
 }
 
@@ -342,6 +361,122 @@ export class FSStore {
       ChapterQuestionsArtifactSchema,
     );
   };
+  saveChapterExtraQuestions = (cid: string, art: ChapterExtraQuestionsArtifact) => {
+    assertSafeId(art.chapterId, 'chapterId');
+    return writeJsonAtomic(
+      this.artifactPath(cid, 'questions-extra', `${art.chapterId}.json`),
+      ChapterExtraQuestionsArtifactSchema.parse(art),
+    );
+  };
+  loadChapterExtraQuestions = (cid: string, chId: string) => {
+    assertSafeId(chId, 'chapterId');
+    return readJsonIfExists(
+      this.artifactPath(cid, 'questions-extra', `${chId}.json`),
+      ChapterExtraQuestionsArtifactSchema,
+    );
+  };
+  saveExerciseBatch = (cid: string, art: ExerciseBatchArtifact) => {
+    assertSafeId(art.chapterId, 'chapterId');
+    const tag = `${art.chapterId}_b${String(art.batchIndex).padStart(2, '0')}`;
+    return writeJsonAtomic(
+      this.artifactPath(cid, 'exercise-batches', `${tag}.json`),
+      ExerciseBatchArtifactSchema.parse(art),
+    );
+  };
+  loadExerciseBatch = (cid: string, chId: string, batchIndex: number) => {
+    assertSafeId(chId, 'chapterId');
+    const tag = `${chId}_b${String(batchIndex).padStart(2, '0')}`;
+    return readJsonIfExists(
+      this.artifactPath(cid, 'exercise-batches', `${tag}.json`),
+      ExerciseBatchArtifactSchema,
+    );
+  };
+  private exercisePageCachePath = (cid: string, chId: string, batchIndex: number, page: number) => {
+    assertSafeId(chId, 'chapterId');
+    const tag = `${chId}_b${String(batchIndex).padStart(2, '0')}_p${page}.partial.json`;
+    return this.artifactPath(cid, 'exercise-batches', tag);
+  };
+  saveExerciseSubPageCache = (
+    cid: string,
+    chId: string,
+    batchIndex: number,
+    page: number,
+    payload: {
+      inputHash: string;
+      parsed: unknown;
+      model: string;
+      inputTokens: number;
+      outputTokens: number;
+      estimatedCost: number;
+      currency: string;
+      attempts: number;
+    },
+  ) => writeJsonAtomic(this.exercisePageCachePath(cid, chId, batchIndex, page), payload);
+  loadExerciseSubPageCache = <T>(cid: string, chId: string, batchIndex: number, page: number) =>
+    readJsonIfExists<T>(this.exercisePageCachePath(cid, chId, batchIndex, page));
+  clearExerciseSubPageCache = async (
+    cid: string,
+    chId: string,
+    batchIndex: number,
+    pages: number[],
+  ) => {
+    await Promise.all(
+      pages.map((p) =>
+        fs
+          .rm(this.exercisePageCachePath(cid, chId, batchIndex, p), { force: true })
+          .catch(() => {}),
+      ),
+    );
+  };
+  saveManualPageOverride = (cid: string, art: ManualPageOverride) => {
+    assertSafeId(art.sourceId, 'sourceId');
+    return writeJsonAtomic(
+      this.artifactPath(cid, 'manual-pages', `${art.sourceId}-p${art.page}.json`),
+      ManualPageOverrideSchema.parse(art),
+    );
+  };
+  loadManualPageOverride = (cid: string, sid: string, page: number) => {
+    assertSafeId(sid, 'sourceId');
+    return readJsonIfExists(
+      this.artifactPath(cid, 'manual-pages', `${sid}-p${page}.json`),
+      ManualPageOverrideSchema,
+    );
+  };
+  deleteManualPageOverride = (cid: string, sid: string, page: number) => {
+    assertSafeId(sid, 'sourceId');
+    return fs
+      .rm(this.artifactPath(cid, 'manual-pages', `${sid}-p${page}.json`), { force: true })
+      .catch(() => undefined);
+  };
+  async listManualPageOverrides(cid: string, sourceId?: string): Promise<ManualPageOverride[]> {
+    if (sourceId) assertSafeId(sourceId, 'sourceId');
+    const dir = this.artifactPath(cid, 'manual-pages');
+    const files = await fs.readdir(dir).catch(() => []);
+    const out: ManualPageOverride[] = [];
+    for (const f of files) {
+      if (!f.endsWith('.json')) continue;
+      if (sourceId && !f.startsWith(`${sourceId}-p`)) continue;
+      const item = await readJsonIfExists(path.join(dir, f), ManualPageOverrideSchema).catch(
+        () => null,
+      );
+      if (item) out.push(item);
+    }
+    return out.sort((a, b) => a.sourceId.localeCompare(b.sourceId) || a.page - b.page);
+  }
+  async clearDerivedCourseArtifacts(cid: string): Promise<void> {
+    await Promise.all([
+      fs
+        .rm(this.artifactPath(cid, 'notes'), { recursive: true, force: true })
+        .catch(() => undefined),
+      fs
+        .rm(this.artifactPath(cid, 'questions'), { recursive: true, force: true })
+        .catch(() => undefined),
+      fs
+        .rm(this.artifactPath(cid, 'exercise-batches'), { recursive: true, force: true })
+        .catch(() => undefined),
+      fs.rm(this.artifactPath(cid, 'anki-cards.json'), { force: true }).catch(() => undefined),
+    ]);
+  }
   saveAnkiCards = (cid: string, cards: AnkiCard[]) =>
     writeJsonAtomic(
       this.artifactPath(cid, 'anki-cards.json'),
@@ -351,10 +486,94 @@ export class FSStore {
     ((await readJsonIfExists<AnkiCard[]>(this.artifactPath(cid, 'anki-cards.json'))) ?? []).map(
       (c) => AnkiCardSchema.parse(c),
     );
-  async saveAnkiCsv(cid: string, csv: string): Promise<string> {
-    const p = path.join(this.courseDir(cid), 'exports', 'anki.csv');
+  async saveExportCsv(cid: string, format: ExportFormat, csv: string): Promise<string> {
+    const filename = format === 'excel-csv' ? 'excel.csv' : 'anki.csv';
+    const p = path.join(this.courseDir(cid), 'exports', filename);
     await writeFileAtomic(p, csv);
     return p;
+  }
+  saveAnkiCsv = (cid: string, csv: string): Promise<string> =>
+    this.saveExportCsv(cid, 'anki-csv', csv);
+
+  masteryPath = (cid: string) => path.join(this.courseDir(cid), 'mastery.jsonl');
+
+  appendMasteryRecord = (cid: string, record: MasteryLogRecord) =>
+    this.enqueueWrite(`mastery:${cid}`, () =>
+      appendJsonl(this.masteryPath(cid), MasteryLogRecordSchema.parse(record)),
+    );
+
+  async loadCourseMasteryMap(
+    cid: string,
+    chapterParentMap?: Map<string, string | undefined>,
+  ): Promise<{ items: Record<string, QuestionMasteryEntry>; recordCount: number }> {
+    const records = await readJsonl(this.masteryPath(cid), MasteryLogRecordSchema);
+    const items: Record<string, QuestionMasteryEntry> = {};
+    for (const rec of records) {
+      if (rec.op === 'set' && rec.entry) {
+        items[rec.entry.questionId] = rec.entry;
+      } else if (rec.op === 'delete' && rec.questionId) {
+        delete items[rec.questionId];
+      } else if (rec.op === 'reset_scope') {
+        if (!rec.chapterId && !rec.parentTitle) {
+          for (const k of Object.keys(items)) delete items[k];
+        } else {
+          for (const [qid, entry] of Object.entries(items)) {
+            if (rec.chapterId && entry.chapterId === rec.chapterId) {
+              delete items[qid];
+            } else if (
+              rec.parentTitle &&
+              chapterParentMap?.get(entry.chapterId) === rec.parentTitle
+            ) {
+              delete items[qid];
+            }
+          }
+        }
+      }
+    }
+    return { items, recordCount: records.length };
+  }
+
+  async mutateCourseMastery<T>(
+    cid: string,
+    fn: (ctx: {
+      readRawMap: (chapterParentMap?: Map<string, string | undefined>) => Promise<{
+        items: Record<string, QuestionMasteryEntry>;
+        recordCount: number;
+      }>;
+      appendRecord: (record: MasteryLogRecord) => Promise<void>;
+      writeCompacted: (items: Record<string, QuestionMasteryEntry>) => Promise<void>;
+    }) => Promise<T>,
+  ): Promise<T> {
+    return this.enqueueWrite(`mastery:${cid}`, async () => {
+      const readRawMap = (chapterParentMap?: Map<string, string | undefined>) =>
+        this.loadCourseMasteryMap(cid, chapterParentMap);
+      const appendRecord = (record: MasteryLogRecord) =>
+        appendJsonl(this.masteryPath(cid), MasteryLogRecordSchema.parse(record));
+      const writeCompacted = async (items: Record<string, QuestionMasteryEntry>) => {
+        const lines = Object.values(items).map((entry) =>
+          JSON.stringify(
+            MasteryLogRecordSchema.parse({
+              op: 'set',
+              questionId: entry.questionId,
+              chapterId: entry.chapterId,
+              entry,
+              at: entry.updatedAt,
+            }),
+          ),
+        );
+        await writeFileAtomic(this.masteryPath(cid), lines.length ? `${lines.join('\n')}\n` : '');
+      };
+      return fn({ readRawMap, appendRecord, writeCompacted });
+    });
+  }
+
+  async compactCourseMastery(
+    cid: string,
+    items: Record<string, QuestionMasteryEntry>,
+  ): Promise<void> {
+    await this.mutateCourseMastery(cid, async ({ writeCompacted }) => {
+      await writeCompacted(items);
+    });
   }
 
   private jobFile = (cid: string, jid: string, ext: string) => {
@@ -478,5 +697,34 @@ export class FSStore {
     const lp = path.join(this.courseDir(cid), '.lock');
     const ex = await this.readCourseLock(cid);
     if (ex?.bootId === bootId) await fs.rm(lp, { force: true }).catch(() => undefined);
+  }
+
+  /** Acquire exclusive course lock with automatic 5s heartbeat renewal; always released in finally. */
+  async withCourseLock<T>(
+    cid: string,
+    opTag: string,
+    fn: () => Promise<T>,
+    staleMs = 30_000,
+  ): Promise<T> {
+    const bootId = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const info: CourseLockInfo = {
+      bootId,
+      pid: process.pid,
+      jobId: opTag,
+      acquiredAt: now,
+      heartbeatAt: now,
+    };
+    await this.acquireCourseLock(cid, info, staleMs);
+    const hb = setInterval(() => {
+      this.touchCourseLock(cid, info).catch(() => undefined);
+    }, 5_000);
+    hb.unref();
+    try {
+      return await fn();
+    } finally {
+      clearInterval(hb);
+      await this.releaseCourseLock(cid, bootId);
+    }
   }
 }

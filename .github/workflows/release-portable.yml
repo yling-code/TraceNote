@@ -1,0 +1,263 @@
+name: Release Windows Portable
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: '便携包版本号标识（手动触发测试用；推送 v* Tag 时自动发布至 GitHub Releases）'
+        required: false
+        default: 'v0.2.0'
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  NODE_PORTABLE_VERSION: '22.14.0'
+  NODE_PORTABLE_SHA256: '55b639295920b219bb2acbcfa00f90393a2789095b7323f79475c9f34795f217'
+  POPPLER_RELEASE_TAG: 'v26.09.0-0'
+  POPPLER_ZIP_NAME: 'Release-26.09.0-0.zip'
+  POPPLER_ZIP_SHA256: '7a6f256a0ddf7536182246a5733331bf4677cbcc34f4663774947ad34556c8d0'
+
+jobs:
+  verify:
+    name: Release Gate — Build, Test, Lint, Format & Version Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify package.json versions match release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const tag = process.env.GITHUB_REF_NAME;
+            const expected = tag.replace(/^v/, '');
+            for (const p of ['package.json', 'packages/core/package.json', 'packages/web/package.json', 'packages/cli/package.json']) {
+              const ver = JSON.parse(fs.readFileSync(p, 'utf8')).version;
+              if (ver !== expected) {
+                console.error('Version mismatch in', p, 'expected', expected, 'got', ver);
+                process.exit(1);
+              }
+            }
+            console.log('All package.json versions match tag', tag);
+          "
+
+      - name: Install Poppler utilities for full test gate
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils poppler-data fonts-wqy-zenhei
+
+      - name: Setup pnpm (reads packageManager from package.json)
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run full build, test, lint & format gate
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          pnpm build
+          pnpm test
+          pnpm lint
+          pnpm format:check
+
+  build-windows-portable:
+    name: Build & Smoke-Test Windows Portable ZIP
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm (reads packageManager from package.json)
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies with hoisted node-linker (zero pnpm symlinks)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm install --frozen-lockfile --config.node-linker=hoisted
+          if ($LASTEXITCODE -ne 0) {
+            throw "pnpm install (hoisted) failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Build packages, run tests & materialize workspace links for Next.js standalone
+        shell: pwsh
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm --filter @course-notes/core build
+          if ($LASTEXITCODE -ne 0) {
+            throw "@course-notes/core build failed with exit code $LASTEXITCODE"
+          }
+          pnpm --filter @course-notes/cli build
+          if ($LASTEXITCODE -ne 0) {
+            throw "@course-notes/cli build failed with exit code $LASTEXITCODE"
+          }
+          pnpm test
+          if ($LASTEXITCODE -ne 0) {
+            throw "pnpm test failed with exit code $LASTEXITCODE"
+          }
+          node scripts/materialize-workspace-deps.mjs
+          if ($LASTEXITCODE -ne 0) {
+            throw "materialize-workspace-deps.mjs failed with exit code $LASTEXITCODE"
+          }
+          $env:TRACENOTE_STANDALONE = '1'
+          pnpm --filter @course-notes/web build
+          if ($LASTEXITCODE -ne 0) {
+            throw "Next.js standalone build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Download & SHA256-verify Node.js 22 and Poppler Windows runtimes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dlDir = Join-Path $env:RUNNER_TEMP 'tracenote-runtimes'
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+
+          $nodeZipName = "node-v$($env:NODE_PORTABLE_VERSION)-win-x64.zip"
+          $nodeUrl = "https://nodejs.org/dist/v$($env:NODE_PORTABLE_VERSION)/$nodeZipName"
+          $nodeZip = Join-Path $dlDir $nodeZipName
+          Write-Host "Downloading Node.js runtime: $nodeUrl"
+          Invoke-WebRequest -Uri $nodeUrl -OutFile $nodeZip -UseBasicParsing
+          $actualNodeHash = (Get-FileHash -Path $nodeZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualNodeHash -ne $env:NODE_PORTABLE_SHA256.ToLowerInvariant()) {
+            throw "Node.js SHA256 mismatch! Expected $($env:NODE_PORTABLE_SHA256), got $actualNodeHash"
+          }
+
+          $popplerUrl = "https://github.com/oschwartz10612/poppler-windows/releases/download/$($env:POPPLER_RELEASE_TAG)/$($env:POPPLER_ZIP_NAME)"
+          $popplerZip = Join-Path $dlDir $env:POPPLER_ZIP_NAME
+          Write-Host "Downloading Poppler Windows runtime: $popplerUrl"
+          Invoke-WebRequest -Uri $popplerUrl -OutFile $popplerZip -UseBasicParsing
+          $actualPopplerHash = (Get-FileHash -Path $popplerZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualPopplerHash -ne $env:POPPLER_ZIP_SHA256.ToLowerInvariant()) {
+            throw "Poppler SHA256 mismatch! Expected $($env:POPPLER_ZIP_SHA256), got $actualPopplerHash"
+          }
+
+          $nodeExtract = Join-Path $dlDir 'node-extracted'
+          $popplerExtract = Join-Path $dlDir 'poppler-extracted'
+          7z x -y "$nodeZip" "-o$nodeExtract" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract Node.js zip" }
+          7z x -y "$popplerZip" "-o$popplerExtract" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract Poppler zip" }
+
+          "NODE_EXTRACT_DIR=$nodeExtract" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "POPPLER_EXTRACT_DIR=$popplerExtract" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Assemble portable directory, pack ZIP via 7-Zip & smoke-test in Chinese space path
+        id: package
+        shell: pwsh
+        env:
+          INPUT_VERSION_TAG: ${{ inputs.version_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME) {
+            $env:GITHUB_REF_NAME
+          } elseif ($env:INPUT_VERSION_TAG) {
+            $env:INPUT_VERSION_TAG
+          } else {
+            'v0.2.0'
+          }
+
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'tracenote-stage'
+          $portableBundleDir = Join-Path $stageRoot 'TraceNote'
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+
+          node scripts/build-portable-win.mjs `
+            --node-dir "$($env:NODE_EXTRACT_DIR)" `
+            --poppler-dir "$($env:POPPLER_EXTRACT_DIR)" `
+            --out-dir "$portableBundleDir" `
+            --version "$ver"
+          if ($LASTEXITCODE -ne 0) {
+            throw "build-portable-win.mjs failed with exit code $LASTEXITCODE"
+          }
+
+          $releaseOut = Join-Path $PWD 'release-artifacts'
+          if (Test-Path $releaseOut) { Remove-Item -Recurse -Force $releaseOut }
+          New-Item -ItemType Directory -Force -Path $releaseOut | Out-Null
+
+          $zipName = "TraceNote-windows-portable-$ver.zip"
+          $zipPath = Join-Path $releaseOut $zipName
+          Push-Location $stageRoot
+          try {
+            7z a -tzip -mx=7 "$zipPath" 'TraceNote'
+            if ($LASTEXITCODE -ne 0) {
+              throw "7z archive creation failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            Pop-Location
+          }
+
+          $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = "$zipPath.sha256"
+          [System.IO.File]::WriteAllText($shaPath, "$sha  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+          Write-Host "Created $zipName (SHA256: $sha)"
+
+          # Extract the final ZIP into a long path with Chinese characters & spaces for isolated smoke verification
+          $smokeExtractRoot = Join-Path $env:RUNNER_TEMP '溯记 便携版 中文空格路径冒烟测试 (TraceNote Portable)'
+          if (Test-Path $smokeExtractRoot) { Remove-Item -Recurse -Force $smokeExtractRoot }
+          New-Item -ItemType Directory -Force -Path $smokeExtractRoot | Out-Null
+          7z x -y "$zipPath" "-o$smokeExtractRoot" | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to extract portable zip into Chinese smoke directory"
+          }
+
+          $extractedTraceNote = Join-Path $smokeExtractRoot 'TraceNote'
+          $batFile = Join-Path $extractedTraceNote '启动溯记.bat'
+          if (-not (Test-Path $batFile)) {
+            throw "Missing launcher batch file: $batFile"
+          }
+
+          node scripts/smoke-portable-win.mjs --portable-dir "$extractedTraceNote"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Isolated Chinese-path portable smoke test failed with exit code $LASTEXITCODE"
+          }
+
+          Remove-Item -Recurse -Force $smokeExtractRoot
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Upload portable archive as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.ZIP_NAME }}
+          path: |
+            release-artifacts/*.zip
+            release-artifacts/*.sha256
+          if-no-files-found: error
+
+      - name: Publish portable ZIP to GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-artifacts/*.zip
+            release-artifacts/*.sha256
+          generate_release_notes: true
+          body: |
+            ### 溯记 · TraceNote Windows 免安装便携版（内置 Node 22 + Poppler）
+
+            - **零环境依赖**：下载 `TraceNote-windows-portable-${{ github.ref_name }}.zip`，完整解压到任意目录（支持中文与带空格路径），双击 **`启动溯记.bat`** 即可在浏览器打开 `http://localhost:3000`。
+            - **开箱体验**：内置高等数学示例课免 API Key 直接阅读、刷题与 3D 翻卡；内置 Poppler（`pdftoppm`）开箱支持扫描页识图渲染。
+            - **升级不丢数据**：所有课程与错题记录均存于解压目录下的 `data/` 文件夹，升级新版只需将旧版 `data/` 复制过来即可无损继承。

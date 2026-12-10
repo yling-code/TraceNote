@@ -14,6 +14,16 @@ export const CourseStatusSchema = z.enum([
   'failed',
 ]);
 export const SourceKindSchema = z.enum(['pdf', 'srt', 'vtt', 'md', 'txt', 'pasted_text']);
+export const SourceContentModeSchema = z.enum(['auto', 'lecture', 'exercise']);
+export const ChapterKindSchema = z.enum(['lecture', 'exercise']);
+export const MasteryStatusSchema = z.enum(['mastered', 'review', 'wrong']);
+export const ExportFormatSchema = z.enum(['anki-csv', 'excel-csv']);
+export const PageRangeSchema = z
+  .object({
+    start: z.number().int().positive(),
+    end: z.number().int().positive(),
+  })
+  .refine((r) => r.start <= r.end, { message: '页码区间起始页不能大于结束页' });
 export const PageKindSchema = z.enum(['text', 'scanned', 'formula_dense']);
 export const CitationKindSchema = z.enum(['pdf', 'transcript', 'text', 'inferred']);
 export const ConfidenceLevelSchema = z.enum(['high', 'medium', 'low']);
@@ -96,8 +106,12 @@ export const PdfPageMetaSchema = z.object({
   mathSymbolCount: z.number().int().nonnegative(),
   garbledCount: z.number().int().nonnegative().default(0),
   ocrStatus: z
-    .enum(['not_needed', 'vlm_done', 'skipped_no_vlm', 'vlm_failed'])
+    .enum(['not_needed', 'vlm_done', 'skipped_no_vlm', 'vlm_failed', 'manual_override'])
     .default('not_needed'),
+  manualOverride: z.boolean().optional(),
+  isExercisePage: z.boolean().optional(),
+  isAnswerPage: z.boolean().optional(),
+  exerciseSignalScore: z.number().nonnegative().optional(),
   warning: z.string().optional(),
 });
 
@@ -116,6 +130,8 @@ export const SourceSchema = z.object({
   relativePath: z.string(),
   byteSize: z.number().int().nonnegative(),
   sha256: z.string(),
+  contentMode: SourceContentModeSchema.optional(),
+  exercisePageRanges: z.array(PageRangeSchema).optional(),
   pageCount: z.number().int().nonnegative().optional(),
   pages: z.array(PdfPageMetaSchema).optional(),
   outline: z.array(PdfOutlineItemSchema).optional(),
@@ -132,6 +148,9 @@ export const SegmentSchema = z.object({
   kind: z.enum(['pdf_page', 'transcript_cue', 'text_paragraph']),
   index: z.number().int().nonnegative(),
   text: z.string(),
+  originalText: z.string().optional(),
+  isManualOverride: z.boolean().optional(),
+  manualOverrideAt: z.string().optional(),
   page: z.number().int().positive().optional(),
   pageKind: PageKindSchema.optional(),
   startSec: z.number().nonnegative().optional(),
@@ -149,6 +168,8 @@ export const CostEstimateSchema = z.object({
   vlmPagesToProcess: z.number().int().nonnegative(),
   totalChars: z.number().int().nonnegative(),
   estimatedChapters: z.number().int().nonnegative(),
+  exerciseChapters: z.number().int().nonnegative().optional(),
+  estimatedExerciseBatches: z.number().int().nonnegative().optional(),
   estimatedInputTokens: z.number().int().nonnegative(),
   estimatedOutputTokens: z.number().int().nonnegative(),
   currency: CurrencySchema,
@@ -169,6 +190,8 @@ export const CourseSchema = z.object({
   title: z.string().min(1),
   description: z.string().optional(),
   isDemo: z.boolean().default(false),
+  chapterizerVersion: z.number().int().positive().optional(),
+  demoSeedVersion: z.number().int().positive().optional(),
   modality: CourseModalitySchema,
   status: CourseStatusSchema,
   sources: z.array(SourceSchema),
@@ -218,10 +241,12 @@ export const ChapterSchema = z.object({
   title: z.string(),
   parentTitle: z.string().optional(),
   level: z.number().int().nonnegative().default(0),
+  kind: ChapterKindSchema.default('lecture'),
   origin: z.enum(['pdf_outline', 'pdf_heading', 'semantic_chunk']),
   pdfSourceId: z.string().optional(),
   pageStart: z.number().int().positive().optional(),
   pageEnd: z.number().int().positive().optional(),
+  answerPageNumbers: z.array(z.number().int().positive()).optional(),
   pdfSegmentIds: z.array(z.string()).default([]),
   transcriptSourceId: z.string().optional(),
   transcriptSegmentIds: z.array(z.string()).default([]),
@@ -282,10 +307,22 @@ export const UsageStatsSchema = z.object({
   attempts: z.number().int().positive().optional(),
 });
 
+export const ExerciseChapterMetaSchema = z.object({
+  totalBatches: z.number().int().nonnegative(),
+  completedBatches: z.number().int().nonnegative(),
+  batchSize: z.number().int().positive(),
+  extractedCount: z.number().int().nonnegative(),
+  questionTypes: z.array(z.string()).default([]),
+  failedBatches: z.array(z.number().int().positive()).optional(),
+});
+
 export const ChapterNotesJSONSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
   promptVersion: z.string(),
   inputHash: z.string(),
+  hashModel: z.string().optional(),
+  chapterKind: ChapterKindSchema.optional(),
+  exerciseMeta: ExerciseChapterMetaSchema.optional(),
   courseId: z.string(),
   chapterId: z.string(),
   chapterTitle: z.string(),
@@ -313,6 +350,8 @@ export const QuestionSchema = z
     id: z.string(),
     courseId: z.string(),
     chapterId: z.string(),
+    sourceNumber: z.string().optional(),
+    answerInferred: z.boolean().optional(),
     type: QuestionTypeSchema,
     difficulty: DifficultyLevelSchema,
     stem: z.string(),
@@ -335,10 +374,73 @@ export const QuestionSchema = z
 export const ChapterQuestionsArtifactSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
   inputHash: z.string(),
+  hashModel: z.string().optional(),
   courseId: z.string(),
   chapterId: z.string(),
   generatedAt: z.string(),
   questions: z.array(QuestionSchema),
+});
+
+export const ChapterExtraQuestionsArtifactSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  courseId: z.string(),
+  chapterId: z.string(),
+  updatedAt: z.string(),
+  questions: z.array(QuestionSchema),
+});
+
+export const ExerciseAnswerEntrySchema = z.object({
+  sourceNumber: z.string().min(1),
+  answer: z.string().min(1),
+  citations: z.array(CitationSchema).default([]),
+});
+
+export const ExerciseBatchArtifactSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  promptVersion: z.string(),
+  inputHash: z.string(),
+  hashModel: z.string().optional(),
+  courseId: z.string(),
+  chapterId: z.string(),
+  batchIndex: z.number().int().positive(),
+  totalBatches: z.number().int().positive(),
+  pageStart: z.number().int().positive(),
+  pageEnd: z.number().int().positive(),
+  providerModel: z.string(),
+  generatedAt: z.string(),
+  usage: UsageStatsSchema,
+  questions: z.array(QuestionSchema),
+  answerEntries: z.array(ExerciseAnswerEntrySchema).default([]),
+  questionTypes: z.array(z.string()).default([]),
+  pitfalls: z.array(CitedPointSchema).default([]),
+  formulas: z.array(FormulaItemSchema).default([]),
+});
+
+export const QuestionMasteryEntrySchema = z.object({
+  questionId: z.string(),
+  chapterId: z.string(),
+  dedupeHash: z.string().optional(),
+  status: MasteryStatusSchema,
+  attempts: z.number().int().nonnegative().default(1),
+  lastAnswer: z.string().optional(),
+  updatedAt: z.string(),
+});
+
+export const MasteryLogRecordSchema = z.object({
+  op: z.enum(['set', 'delete', 'reset_scope']).default('set'),
+  questionId: z.string().optional(),
+  chapterId: z.string().optional(),
+  parentTitle: z.string().optional(),
+  entry: QuestionMasteryEntrySchema.optional(),
+  at: z.string(),
+});
+
+export const ManualPageOverrideSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  sourceId: z.string(),
+  page: z.number().int().positive(),
+  text: z.string(),
+  updatedAt: z.string(),
 });
 
 export const VlmPageArtifactSchema = z.object({
@@ -355,6 +457,8 @@ export const AnkiCardSchema = z.object({
   id: z.string(),
   courseId: z.string(),
   chapterId: z.string(),
+  questionId: z.string().optional(),
+  questionDedupeHash: z.string().optional(),
   kind: z.enum(['formula', 'concept', 'pitfall', 'question', 'supplement']),
   front: z.string(),
   back: z.string(),
@@ -364,6 +468,28 @@ export const AnkiCardSchema = z.object({
 });
 
 const Refs = z.array(z.string()).default([]);
+const LLMQuestionItemSchema = z
+  .object({
+    sourceNumber: z.string().optional(),
+    answerInferred: z.boolean().optional(),
+    type: QuestionTypeSchema,
+    difficulty: DifficultyLevelSchema.default('medium'),
+    stem: z.string().min(1),
+    options: z.array(z.string()).optional(),
+    answer: z.string().min(1),
+    explanation: z.string().min(1),
+    refs: Refs,
+  })
+  .superRefine((q, ctx) => {
+    if (q.type === 'choice' && (!q.options || q.options.length < 2)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['options'],
+        message: '选择题至少需要 2 个选项',
+      });
+    }
+  });
+
 export const LLMChapterOutputSchema = z.object({
   summary: z.object({
     overview: z.string().min(1),
@@ -422,30 +548,37 @@ export const LLMChapterOutputSchema = z.object({
     .array(z.object({ title: z.string().min(1), content: z.string().min(1), refs: Refs }))
     .default([])
     .transform((a) => a.slice(0, 4)),
-  questions: z
+  questions: z.array(LLMQuestionItemSchema).default([]),
+});
+
+export const LLMExerciseBatchOutputSchema = z.object({
+  questions: z.array(LLMQuestionItemSchema).default([]),
+  answerEntries: z
     .array(
-      z
-        .object({
-          type: QuestionTypeSchema,
-          difficulty: DifficultyLevelSchema.default('medium'),
-          stem: z.string().min(1),
-          options: z.array(z.string()).optional(),
-          answer: z.string().min(1),
-          explanation: z.string().min(1),
-          refs: Refs,
-        })
-        .superRefine((q, ctx) => {
-          if (q.type === 'choice' && (!q.options || q.options.length < 2)) {
-            ctx.addIssue({
-              code: z.ZodIssueCode.custom,
-              path: ['options'],
-              message: '选择题至少需要 2 个选项',
-            });
-          }
-        }),
+      z.object({
+        sourceNumber: z.string().min(1),
+        answer: z.string().min(1),
+        refs: Refs,
+      }),
     )
-    .default([])
-    .transform((a) => a.slice(0, 6)),
+    .default([]),
+  questionTypes: z.array(z.string().min(1)).default([]),
+  pitfalls: z.array(z.object({ text: z.string().min(1), refs: Refs })).default([]),
+  formulas: z
+    .array(
+      z.object({
+        name: z.string().min(1),
+        latex: z.string().min(1),
+        variables: z.string().default(''),
+        conditions: z.string().optional(),
+        refs: Refs,
+      }),
+    )
+    .default([]),
+});
+
+export const LLMMoreQuestionsOutputSchema = z.object({
+  questions: z.array(LLMQuestionItemSchema).default([]),
 });
 
 export const JobStageStateSchema = z.object({
@@ -500,6 +633,11 @@ export type Capabilities = z.infer<typeof CapabilitiesSchema>;
 export type CourseModality = z.infer<typeof CourseModalitySchema>;
 export type CourseStatus = z.infer<typeof CourseStatusSchema>;
 export type SourceKind = z.infer<typeof SourceKindSchema>;
+export type SourceContentMode = z.infer<typeof SourceContentModeSchema>;
+export type ChapterKind = z.infer<typeof ChapterKindSchema>;
+export type MasteryStatus = z.infer<typeof MasteryStatusSchema>;
+export type ExportFormat = z.infer<typeof ExportFormatSchema>;
+export type PageRange = z.infer<typeof PageRangeSchema>;
 export type PageKind = z.infer<typeof PageKindSchema>;
 export type ScanPageWarning = z.infer<typeof ScanPageWarningSchema>;
 export type PdfPageMeta = z.infer<typeof PdfPageMetaSchema>;
@@ -520,14 +658,23 @@ export type DerivationBlock = z.infer<typeof DerivationBlockSchema>;
 export type ExampleBlock = z.infer<typeof ExampleBlockSchema>;
 export type SupplementItem = z.infer<typeof SupplementItemSchema>;
 export type UsageStats = z.infer<typeof UsageStatsSchema>;
+export type ExerciseChapterMeta = z.infer<typeof ExerciseChapterMetaSchema>;
 export type ChapterNotesJSON = z.infer<typeof ChapterNotesJSONSchema>;
 export type QuestionType = z.infer<typeof QuestionTypeSchema>;
 export type DifficultyLevel = z.infer<typeof DifficultyLevelSchema>;
 export type Question = z.infer<typeof QuestionSchema>;
 export type ChapterQuestionsArtifact = z.infer<typeof ChapterQuestionsArtifactSchema>;
+export type ChapterExtraQuestionsArtifact = z.infer<typeof ChapterExtraQuestionsArtifactSchema>;
+export type ExerciseAnswerEntry = z.infer<typeof ExerciseAnswerEntrySchema>;
+export type ExerciseBatchArtifact = z.infer<typeof ExerciseBatchArtifactSchema>;
+export type QuestionMasteryEntry = z.infer<typeof QuestionMasteryEntrySchema>;
+export type MasteryLogRecord = z.infer<typeof MasteryLogRecordSchema>;
+export type ManualPageOverride = z.infer<typeof ManualPageOverrideSchema>;
 export type VlmPageArtifact = z.infer<typeof VlmPageArtifactSchema>;
 export type AnkiCard = z.infer<typeof AnkiCardSchema>;
 export type LLMChapterOutput = z.infer<typeof LLMChapterOutputSchema>;
+export type LLMExerciseBatchOutput = z.infer<typeof LLMExerciseBatchOutputSchema>;
+export type LLMMoreQuestionsOutput = z.infer<typeof LLMMoreQuestionsOutputSchema>;
 export type JobType = z.infer<typeof JobTypeSchema>;
 export type JobStage = z.infer<typeof JobStageSchema>;
 export type JobStatus = z.infer<typeof JobStatusSchema>;

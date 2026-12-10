@@ -1,5 +1,9 @@
 export const SCHEMA_VERSION = '1.0' as const;
 export const PROMPT_VERSION = 'v1.0' as const;
+export const EXERCISE_PROMPT_VERSION = 'v0.2-ex1' as const;
+export const CURRENT_CHAPTERIZER_VERSION = 2 as const;
+export const DEMO_SEED_VERSION = 2 as const;
+export const MANUAL_OVERRIDE_MAX_CHARS = 20_000 as const;
 
 export const SCAN_PAGE_WARNING_TEXT = '该页为扫描页，配置视觉模型（VLM）后可解析';
 export const FORMULA_DENSE_WARNING_TEXT =
@@ -17,6 +21,12 @@ export const CHAPTER_LIMITS = {
   maxChapterChars: 24_000,
   minChapterChars: 120,
   targetPdfPagesPerChunk: 4,
+  targetExerciseChapterPages: 10,
+  defaultExerciseBatchPages: 2,
+  maxExerciseBatchPages: 4,
+  longChapterCharThreshold: 8_000,
+  shortChapterQuestionRange: { min: 4, max: 6 },
+  longChapterQuestionRange: { min: 8, max: 10 },
   targetTranscriptChars: 2_600,
   maxTranscriptChars: 5_200,
 } as const;

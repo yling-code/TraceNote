@@ -1025,6 +1025,133 @@ button.cite-chip:hover {
   color: var(--muted);
 }
 
+.toc-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.toc-group-head {
+  width: 100%;
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: background 0.12s ease;
+}
+
+.toc-group-head:hover {
+  background: var(--surface-hover);
+}
+
+.toc-group-head.has-active .toc-item-title {
+  color: var(--brand-ink);
+  font-weight: 650;
+}
+
+.toc-chevron {
+  display: inline-block;
+  width: 12px;
+  font-size: 10px;
+  color: var(--muted);
+  transition: transform 0.14s ease;
+  flex-shrink: 0;
+}
+
+.toc-chevron.open {
+  transform: rotate(90deg);
+}
+
+.toc-group-children {
+  margin-left: 11px;
+  padding-left: 7px;
+  border-left: 1px solid var(--line-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.scan-override-block {
+  padding: 12px 0 14px;
+  margin-bottom: 18px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mastery-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  margin-top: 4px;
+  border-top: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+
+.mastery-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 5px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.mastery-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.mastery-btn.is-mastered {
+  background: var(--green-soft);
+  border-color: var(--green-border);
+  color: var(--green);
+  font-weight: 600;
+}
+
+.mastery-btn.is-review {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.mastery-btn.is-wrong {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.mastery-btn.is-recommended {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.anki-export-hint {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.5;
+  margin-top: -6px;
+}
+
 .toc-foot {
   padding: 9px 12px;
   border-top: 1px solid var(--line);

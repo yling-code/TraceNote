@@ -3,7 +3,7 @@ import type { LLMChapterOutput } from '../types/schemas.js';
 
 export const DEMO_COURSE_TITLE = '高等数学核心专题：微分中值定理与泰勒展开';
 export const DEMO_COURSE_DESC =
-  '开箱即用内置示例课（零 API Key 体验）：包含 6 页带书签目录/公式/模拟扫描页的讲义 PDF、14 分钟课堂逐字稿、三层可溯源笔记、12 道配套练习题与 35+ 张 Anki 卡片。';
+  '开箱即用内置示例课（零 API Key 体验）：包含 6 页带书签目录/公式/模拟扫描页的讲义 PDF、14 分钟课堂逐字稿、三层可溯源笔记、12 道配套练习题与 27 张高信号精炼闪卡。';
 
 export const DEMO_PDF_SPEC: BuildPdfInput = {
   title: DEMO_COURSE_TITLE,

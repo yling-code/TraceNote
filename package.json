@@ -1,6 +1,6 @@
 {
   "name": "course-notes-monorepo",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "课程笔记工厂 (course-notes) — PDF & 逐字稿转三层可溯源笔记、题库与 Anki CSV",
   "packageManager": "pnpm@12.6.0",

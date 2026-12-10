@@ -1,7 +1,10 @@
 import { NextResponse } from 'next/server';
+import type { MoreQuestionsFocus, SourceModeUpdateInput } from '@course-notes/core';
+import { parsePageRanges, type PageRange, type SourceContentMode } from '@course-notes/core/shared';
 import {
   ensureBootstrapped,
   getService,
+  isReadOnlyDemoMode,
   jsonError,
   readonlyDemoForbidden,
 } from '@/lib/core-bridge';
@@ -13,6 +16,13 @@ export async function GET(req: Request, ctx: Ctx): Promise<NextResponse> {
   try {
     const { id } = await ctx.params;
     const svc = await ensureBootstrapped();
+    if (isReadOnlyDemoMode()) {
+      const course = await svc.getCourse(id);
+      if (course && !course.isDemo) {
+        return NextResponse.json({ error: `课程不存在：${id}` }, { status: 404 });
+      }
+    }
+
     const sp = new URL(req.url).searchParams;
     const view = sp.get('view');
     if (view === 'chapter') {
@@ -33,8 +43,16 @@ export async function GET(req: Request, ctx: Ctx): Promise<NextResponse> {
       );
     }
     if (view === 'questions') {
+      const chapterId = sp.get('chapterId')?.trim() || undefined;
+      const parentTitle = sp.get('parentTitle')?.trim() || undefined;
+      const [questions, masteryRes] = await Promise.all([
+        svc.getCourseQuestions(id, { chapterId, parentTitle }),
+        svc.getCourseMastery(id, { chapterId, parentTitle }),
+      ]);
       return NextResponse.json({
-        questions: await svc.getCourseQuestions(id, sp.get('chapterId')?.trim() || undefined),
+        questions,
+        mastery: masteryRes.items,
+        summary: masteryRes.summary,
       });
     }
     const overview = await svc.getCourseOverview(id);
@@ -69,30 +87,97 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
       mode?: 'trial' | 'full';
       maxChapters?: number;
       maxPages?: number;
+      chapterId?: string;
+      chapterIds?: string[];
+      exerciseBatchSize?: number;
       useMock?: boolean;
       mockVlm?: boolean;
+      updates?: Array<{
+        sourceId: string;
+        contentMode?: SourceContentMode;
+        exercisePageRanges?: PageRange[] | string;
+      }>;
+      allowRechapterize?: boolean;
+      resetDerivedArtifacts?: boolean;
+      count?: number;
+      focus?: MoreQuestionsFocus;
     };
-    if (b.action === 'ingest')
+
+    if (b.action === 'ingest') {
       return NextResponse.json(
-        await svc.ingestCourse(id, { trialMaxChapters: b.maxChapters, trialMaxPages: b.maxPages }),
+        await svc.ingestCourse(id, {
+          trialMaxChapters: b.maxChapters,
+          trialMaxPages: b.maxPages,
+          exerciseBatchSize: b.exerciseBatchSize,
+        }),
       );
-    if (b.action === 'estimate')
+    }
+    if (b.action === 'estimate') {
       return NextResponse.json({
         estimate: await svc.estimateCourse(id, {
           trialMaxChapters: b.maxChapters,
           trialMaxPages: b.maxPages,
+          exerciseBatchSize: b.exerciseBatchSize,
         }),
       });
+    }
+    if (b.action === 'configure_sources') {
+      if (!Array.isArray(b.updates) || !b.updates.length) {
+        return NextResponse.json({ error: '缺少来源习题模式配置 updates' }, { status: 400 });
+      }
+      const updates: SourceModeUpdateInput[] = b.updates.map((u) => ({
+        sourceId: String(u.sourceId ?? '').trim(),
+        contentMode: u.contentMode,
+        exercisePageRanges:
+          typeof u.exercisePageRanges === 'string'
+            ? parsePageRanges(u.exercisePageRanges)
+            : u.exercisePageRanges,
+      }));
+      return NextResponse.json(
+        await svc.updateCourseSourceModes(id, updates, {
+          allowRechapterize: b.allowRechapterize,
+          resetDerivedArtifacts: b.resetDerivedArtifacts,
+          estimateOptions: {
+            trialMaxChapters: b.maxChapters,
+            trialMaxPages: b.maxPages,
+            exerciseBatchSize: b.exerciseBatchSize,
+          },
+        }),
+      );
+    }
     if (b.action === 'build') {
       const job = await svc.startBuildJob(id, {
         mode: b.mode ?? 'full',
         maxChapters: b.maxChapters,
         maxPages: b.maxPages,
+        chapterIds: b.chapterIds,
+        exerciseBatchSize: b.exerciseBatchSize,
         useMock: b.useMock,
         mockVlm: b.mockVlm,
         awaitCompletion: false,
       });
       return NextResponse.json({ job }, { status: 202 });
+    }
+    if (b.action === 'regenerate_chapter') {
+      const chId = b.chapterId?.trim();
+      if (!chId) return NextResponse.json({ error: '缺少 chapterId' }, { status: 400 });
+      const job = await svc.regenerateChapter(id, chId, {
+        exerciseBatchSize: b.exerciseBatchSize,
+        useMock: b.useMock,
+        mockVlm: b.mockVlm,
+        awaitCompletion: false,
+      });
+      return NextResponse.json({ job }, { status: 202 });
+    }
+    if (b.action === 'generate_more_questions') {
+      const chId = b.chapterId?.trim();
+      if (!chId) return NextResponse.json({ error: '缺少 chapterId' }, { status: 400 });
+      const res = await svc.generateMoreQuestions(id, chId, {
+        count: b.count,
+        focus: b.focus,
+        useMock: b.useMock,
+      });
+      return NextResponse.json(res);
     }
     return NextResponse.json({ error: '不支持的 action' }, { status: 400 });
   } catch (err) {

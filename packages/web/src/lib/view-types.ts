@@ -4,8 +4,10 @@ import type {
   ChapterNotesJSON,
   CostEstimate,
   Course,
+  ManualPageOverride,
   Question,
   Segment,
+  Source,
 } from '@course-notes/core/shared';
 
 export type WebChapterSummary = Chapter & { notesStatus: 'ready' | 'pending' };
@@ -15,6 +17,18 @@ export type WebCourseOverview = {
   questionCount: number;
   ankiCardCount: number;
 };
+export type WebMissingScanPageInfo = {
+  sourceId: string;
+  sourceName: string;
+  chapterId?: string;
+  chapterTitle?: string;
+  page: number;
+  kind: 'scanned' | 'formula_dense';
+  ocrStatus: NonNullable<Source['pages']>[number]['ocrStatus'];
+  hasManualOverride: boolean;
+  manualText?: string;
+  warning?: string;
+};
 export type WebChapterDetail = {
   chapter: Chapter;
   notes: ChapterNotesJSON | null;
@@ -22,5 +36,7 @@ export type WebChapterDetail = {
   ankiCards: AnkiCard[];
   pdfSegments: Segment[];
   transcriptSegments: Segment[];
+  missingScanPages: WebMissingScanPageInfo[];
+  manualOverrides: ManualPageOverride[];
 };
 export type WebIngestResponse = { course: Course; chapters: Chapter[]; estimate: CostEstimate };

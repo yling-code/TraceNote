@@ -1,23 +1,31 @@
 import { CHAPTER_LIMITS } from '../types/constants.js';
 import type {
   Chapter,
+  ChapterKind,
   PdfOutlineItem,
+  PdfPageMeta,
   ScanPageWarning,
   Segment,
   Source,
 } from '../types/schemas.js';
 import { extractTokens, jaccardSimilarity, selectDistinctKeywords } from '../utils/text-utils.js';
+import { classifySourceExercisePages, type PageExerciseSignal } from './exercise-detector.js';
 
 interface DraftPdfChapter {
   sourceId: string;
   title: string;
   parentTitle?: string;
   level: number;
+  kind: ChapterKind;
   origin: Chapter['origin'];
   pageStart: number;
   pageEnd: number;
+  answerPageNumbers?: number[];
 }
 
+const rawSegText = (s?: Segment) => s?.originalText ?? s?.text ?? '';
+const sumRawChars = (segs: Segment[]) =>
+  segs.reduce((a, s) => a + rawSegText(s).replace(/\s+/g, '').length, 0);
 const sumChars = (segs: Segment[]) =>
   segs.reduce((a, s) => a + s.text.replace(/\s+/g, '').length, 0);
 
@@ -37,7 +45,7 @@ function splitOversized(
 ): DraftPdfChapter[] {
   const rangeChars = (s: number, e: number) => {
     let n = 0;
-    for (let p = s; p <= e; p++) n += pageMap.get(p)?.text.replace(/\s+/g, '').length ?? 0;
+    for (let p = s; p <= e; p++) n += rawSegText(pageMap.get(p)).replace(/\s+/g, '').length;
     return n;
   };
   if (rangeChars(draft.pageStart, draft.pageEnd) <= maxChars || draft.pageStart >= draft.pageEnd) {
@@ -80,7 +88,7 @@ function splitOversized(
   let cur = 0;
   let part = 1;
   for (let p = draft.pageStart; p <= draft.pageEnd; p++) {
-    const c = pageMap.get(p)?.text.replace(/\s+/g, '').length ?? 0;
+    const c = rawSegText(pageMap.get(p)).replace(/\s+/g, '').length;
     if (cur > 0 && cur + c > maxChars) {
       out.push({
         ...draft,
@@ -107,10 +115,159 @@ function splitOversized(
   return out;
 }
 
-function chapterizePdf(source: Source, segments: Segment[], maxChars: number): DraftPdfChapter[] {
+function splitMixedExerciseRuns(
+  draft: DraftPdfChapter,
+  pageMetaMap: Map<number, PdfPageMeta>,
+  signalsByPage: Map<number, PageExerciseSignal>,
+  allowExerciseSplit: boolean,
+): DraftPdfChapter[] {
+  const pages: number[] = [];
+  for (let p = draft.pageStart; p <= draft.pageEnd; p++) pages.push(p);
+
+  const nonEmpty = pages.filter((p) => {
+    const m = pageMetaMap.get(p);
+    return (m?.charCount ?? 0) > 0 || m?.isExercisePage;
+  });
+  const exPages = nonEmpty.filter((p) => pageMetaMap.get(p)?.isExercisePage);
+  const lecPages = nonEmpty.filter((p) => !pageMetaMap.get(p)?.isExercisePage);
+  const ansPages = pages.filter((p) => pageMetaMap.get(p)?.isAnswerPage);
+  const exRatio = nonEmpty.length ? exPages.length / nonEmpty.length : 0;
+
+  // Legacy freeze mode (P0-1): strictly freeze legacy v0.1 chapters as lecture with zero split
+  if (!allowExerciseSplit) {
+    return [
+      {
+        ...draft,
+        kind: 'lecture',
+        answerPageNumbers: undefined,
+      },
+    ];
+  }
+
+  // No exercise pages -> pure lecture chapter
+  if (exPages.length === 0) {
+    return [{ ...draft, kind: 'lecture' }];
+  }
+
+  // Keep whole as kind='exercise' ONLY if there is no substantial lecture section (e.g. <= 1 non-exercise page)
+  if (lecPages.length === 0 || (lecPages.length === 1 && exRatio >= 0.75)) {
+    return [
+      {
+        ...draft,
+        kind: 'exercise',
+        answerPageNumbers: ansPages.length ? ansPages : undefined,
+      },
+    ];
+  }
+
+  // Partition into contiguous runs of exercise vs lecture pages
+  const runs: Array<{ isEx: boolean; start: number; end: number }> = [];
+  for (const p of pages) {
+    const isEx = Boolean(pageMetaMap.get(p)?.isExercisePage);
+    const last = runs[runs.length - 1];
+    if (last && last.isEx === isEx) last.end = p;
+    else runs.push({ isEx, start: p, end: p });
+  }
+
+  const hasSubstantialExRun = runs.some((r) => {
+    if (!r.isEx) return false;
+    const len = r.end - r.start + 1;
+    if (len >= 2) return true;
+    const sig = signalsByPage.get(r.start);
+    return Boolean(sig?.hasExerciseHeading || sig?.isAnswerPage);
+  });
+
+  if (!hasSubstantialExRun || runs.length <= 1) {
+    return [{ ...draft, kind: 'lecture' }];
+  }
+
+  // Merge single stray exercise page without explicit heading back into neighboring lecture run
+  const normalizedRuns: Array<{ isEx: boolean; start: number; end: number }> = [];
+  for (const r of runs) {
+    const len = r.end - r.start + 1;
+    const sig = signalsByPage.get(r.start);
+    const keepAsEx = r.isEx && (len >= 2 || Boolean(sig?.hasExerciseHeading || sig?.isAnswerPage));
+    const effIsEx = r.isEx ? keepAsEx : false;
+    const prev = normalizedRuns[normalizedRuns.length - 1];
+    if (prev && prev.isEx === effIsEx) prev.end = r.end;
+    else normalizedRuns.push({ isEx: effIsEx, start: r.start, end: r.end });
+  }
+
+  if (normalizedRuns.length <= 1) {
+    const isEx = normalizedRuns[0]?.isEx ?? false;
+    return [
+      {
+        ...draft,
+        kind: isEx ? 'exercise' : 'lecture',
+        answerPageNumbers: isEx && ansPages.length ? ansPages : undefined,
+      },
+    ];
+  }
+
+  const parent = draft.parentTitle ?? draft.title;
+  let exCounter = 0;
+  let lecCounter = 0;
+  const lecTotal = normalizedRuns.filter((r) => !r.isEx).length;
+  const exTotal = normalizedRuns.filter((r) => r.isEx).length;
+
+  return normalizedRuns.map((r) => {
+    if (!r.isEx) {
+      lecCounter++;
+      return {
+        ...draft,
+        title: lecTotal > 1 ? `${draft.title}（讲义 ${lecCounter}）` : draft.title,
+        parentTitle: parent,
+        level: 1,
+        kind: 'lecture' as const,
+        pageStart: r.start,
+        pageEnd: r.end,
+      };
+    }
+    exCounter++;
+    const heading = signalsByPage.get(r.start)?.extractedHeading;
+    const runAns: number[] = [];
+    for (let p = r.start; p <= r.end; p++) {
+      if (pageMetaMap.get(p)?.isAnswerPage) runAns.push(p);
+    }
+    const cleanHeading = heading && heading.length <= 36 ? heading : undefined;
+    const title = cleanHeading
+      ? `${draft.title} · ${cleanHeading}`
+      : exTotal > 1
+        ? `${draft.title} · 习题（${exCounter}）`
+        : `${draft.title} · 习题`;
+    return {
+      ...draft,
+      title,
+      parentTitle: parent,
+      level: 1,
+      kind: 'exercise' as const,
+      pageStart: r.start,
+      pageEnd: r.end,
+      answerPageNumbers: runAns.length ? runAns : undefined,
+    };
+  });
+}
+
+function chapterizePdf(
+  source: Source,
+  segments: Segment[],
+  maxChars: number,
+  allowExerciseSplit: boolean,
+): DraftPdfChapter[] {
   const pageCount = source.pageCount ?? segments.length;
   if (!pageCount) return [];
   const pageMap = new Map(segments.filter((s) => s.page !== undefined).map((s) => [s.page!, s]));
+  const { pages: classifiedPages, signalsByPage } = allowExerciseSplit
+    ? classifySourceExercisePages(source, segments)
+    : { pages: source.pages ?? [], signalsByPage: new Map<number, PageExerciseSignal>() };
+  const pageMetaMap = new Map(classifiedPages.map((p) => [p.page, p]));
+  const totalExPages = classifiedPages.filter((p) => p.isExercisePage).length;
+  const isWholeExerciseDoc = allowExerciseSplit
+    ? source.contentMode === 'exercise' && !source.exercisePageRanges?.length
+      ? true
+      : classifiedPages.length > 0 && totalExPages / classifiedPages.length >= 0.7
+    : false;
+
   const outline = source.outline ?? [];
   const rawTops = dedupByPage(
     outline.filter((o) => o.level === 0 && o.page >= 1 && o.page <= pageCount),
@@ -130,7 +287,7 @@ function chapterizePdf(source: Source, segments: Segment[], maxChars: number): D
       let chars = 0;
       let hasScan = false;
       for (let p = 1; p < tops[0]!.page; p++) {
-        chars += pageMap.get(p)?.text.replace(/\s+/g, '').length ?? 0;
+        chars += rawSegText(pageMap.get(p)).replace(/\s+/g, '').length;
         if (pageMap.get(p)?.pageKind === 'scanned') hasScan = true;
       }
       if (chars >= 400 || hasScan) {
@@ -139,6 +296,7 @@ function chapterizePdf(source: Source, segments: Segment[], maxChars: number): D
           title: '课程导言与目录概览',
           parentTitle: rootParentTitle,
           level: useLevel1 ? 1 : 0,
+          kind: 'lecture',
           origin: 'pdf_outline',
           pageStart: 1,
           pageEnd: tops[0]!.page - 1,
@@ -155,6 +313,7 @@ function chapterizePdf(source: Source, segments: Segment[], maxChars: number): D
           title: tops[i]!.title,
           parentTitle: rootParentTitle,
           level: useLevel1 ? 1 : 0,
+          kind: 'lecture',
           origin: 'pdf_outline',
           pageStart: tops[i]!.page,
           pageEnd: end,
@@ -182,6 +341,7 @@ function chapterizePdf(source: Source, segments: Segment[], maxChars: number): D
             sourceId: source.id,
             title: starts[i]!.title,
             level: 0,
+            kind: 'lecture',
             origin: 'pdf_heading',
             pageStart: starts[i]!.page,
             pageEnd: end,
@@ -189,14 +349,23 @@ function chapterizePdf(source: Source, segments: Segment[], maxChars: number): D
         }
       }
     } else {
+      const chunkPages = isWholeExerciseDoc
+        ? CHAPTER_LIMITS.targetExerciseChapterPages
+        : CHAPTER_LIMITS.targetPdfPagesPerChunk;
       let idx = 1;
-      for (let p = 1; p <= pageCount; p += CHAPTER_LIMITS.targetPdfPagesPerChunk) {
-        const end = Math.min(pageCount, p + CHAPTER_LIMITS.targetPdfPagesPerChunk - 1);
-        const first = pageMap.get(p)?.text.split('\n')[0]?.trim().slice(0, 28);
+      for (let p = 1; p <= pageCount; p += chunkPages) {
+        const end = Math.min(pageCount, p + chunkPages - 1);
+        const first = rawSegText(pageMap.get(p)).split('\n')[0]?.trim().slice(0, 28);
         drafts.push({
           sourceId: source.id,
-          title: first && first.length >= 4 ? first : `第 ${idx} 节（p${p}-p${end}）`,
+          title:
+            first && first.length >= 4
+              ? first
+              : isWholeExerciseDoc
+                ? `习题组 ${idx}（p${p}-p${end}）`
+                : `第 ${idx} 节（p${p}-p${end}）`,
           level: 0,
+          kind: isWholeExerciseDoc ? 'exercise' : 'lecture',
           origin: 'semantic_chunk',
           pageStart: p,
           pageEnd: end,
@@ -206,7 +375,13 @@ function chapterizePdf(source: Source, segments: Segment[], maxChars: number): D
     }
   }
 
+  // Classify & split mixed lecture/exercise sections first (preserving parentTitle)
+  drafts = drafts.flatMap((d) =>
+    splitMixedExerciseRuns(d, pageMetaMap, signalsByPage, allowExerciseSplit),
+  );
+  // Split oversized lecture/exercise chapters by maxChapterChars
   drafts = drafts.flatMap((d) => splitOversized(d, pageMap, useLevel1 ? [] : outline, maxChars));
+
   if (drafts.length > 1) {
     const merged: DraftPdfChapter[] = [];
     for (const d of drafts) {
@@ -216,9 +391,10 @@ function chapterizePdf(source: Source, segments: Segment[], maxChars: number): D
       const tiny =
         d.origin !== 'pdf_outline' &&
         d.pageStart === d.pageEnd &&
-        sumChars(segs) < CHAPTER_LIMITS.minChapterChars &&
+        sumRawChars(segs) < CHAPTER_LIMITS.minChapterChars &&
         !segs.some((s) => s.pageKind === 'scanned');
-      if (merged.length && tiny) merged[merged.length - 1]!.pageEnd = d.pageEnd;
+      const prev = merged[merged.length - 1];
+      if (prev && tiny && prev.kind === d.kind) prev.pageEnd = d.pageEnd;
       else merged.push(d);
     }
     drafts = merged;
@@ -351,6 +527,7 @@ function chapterizeTranscriptOnly(
       title: g.title ?? (top.length ? `第 ${idx + 1} 讲：${top.join(' · ')}` : `第 ${idx + 1} 讲`),
       parentTitle: g.parentTitle,
       level: g.level ?? 0,
+      kind: 'lecture' as const,
       origin: 'semantic_chunk',
       pdfSegmentIds: [],
       transcriptSourceId: g.segs[0]?.sourceId,
@@ -368,8 +545,10 @@ export function chapterizeCourse(params: {
   segmentsBySource: Map<string, Segment[]>;
   scanWarnings: ScanPageWarning[];
   maxChapterChars?: number;
+  allowExerciseSplit?: boolean;
 }): Chapter[] {
   const maxChars = params.maxChapterChars ?? CHAPTER_LIMITS.maxChapterChars;
+  const allowExerciseSplit = params.allowExerciseSplit ?? true;
   const sorted = [...params.sources].sort((a, b) => a.order - b.order);
   const pdfs = sorted.filter((s) => s.kind === 'pdf');
   if (!pdfs.length) {
@@ -377,7 +556,7 @@ export function chapterizeCourse(params: {
   }
 
   const drafts = pdfs.flatMap((pdf) =>
-    chapterizePdf(pdf, params.segmentsBySource.get(pdf.id) ?? [], maxChars),
+    chapterizePdf(pdf, params.segmentsBySource.get(pdf.id) ?? [], maxChars, allowExerciseSplit),
   );
   return drafts.map((d, idx) => {
     const segs = (params.segmentsBySource.get(d.sourceId) ?? []).filter(
@@ -390,10 +569,12 @@ export function chapterizeCourse(params: {
       title: d.title,
       parentTitle: d.parentTitle,
       level: d.level,
+      kind: d.kind,
       origin: d.origin,
       pdfSourceId: d.sourceId,
       pageStart: d.pageStart,
       pageEnd: d.pageEnd,
+      answerPageNumbers: d.answerPageNumbers,
       pdfSegmentIds: segs.map((s) => s.id),
       transcriptSegmentIds: [],
       alignment: null,

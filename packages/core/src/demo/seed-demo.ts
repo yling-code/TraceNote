@@ -8,7 +8,12 @@ import { buildChapterRefContext } from '../pipeline/citation-validator.js';
 import { estimateCourseCost } from '../pipeline/estimator.js';
 import { deduplicateQuestions } from '../pipeline/question-deduper.js';
 import { FSStore, sha256Hex } from '../storage/fs-store.js';
-import { DEMO_COURSE_ID, SCHEMA_VERSION } from '../types/constants.js';
+import {
+  CURRENT_CHAPTERIZER_VERSION,
+  DEMO_COURSE_ID,
+  DEMO_SEED_VERSION,
+  SCHEMA_VERSION,
+} from '../types/constants.js';
 import {
   AppConfigSchema,
   type ChapterNotesJSON,
@@ -28,7 +33,13 @@ import { buildSyntheticPdf } from './pdf-builder.js';
 
 export async function seedDemoCourseIfNeeded(store: FSStore): Promise<Course> {
   const existing = await store.loadCourse(DEMO_COURSE_ID);
-  if (existing && existing.status === 'ready') return existing;
+  if (
+    existing &&
+    existing.status === 'ready' &&
+    (existing.demoSeedVersion ?? 1) >= DEMO_SEED_VERSION
+  ) {
+    return existing;
+  }
 
   await store.ensureBaseDirs();
   const now = new Date().toISOString();
@@ -57,6 +68,7 @@ export async function seedDemoCourseIfNeeded(store: FSStore): Promise<Course> {
       relativePath: pdfRel,
       byteSize: pdfBuf.length,
       sha256: sha256Hex(pdfBuf),
+      contentMode: 'lecture',
       pageCount: parsedPdf.pageCount,
       pages: parsedPdf.pages,
       outline: parsedPdf.outline,
@@ -152,6 +164,8 @@ export async function seedDemoCourseIfNeeded(store: FSStore): Promise<Course> {
     title: DEMO_COURSE_TITLE,
     description: DEMO_COURSE_DESC,
     isDemo: true,
+    chapterizerVersion: CURRENT_CHAPTERIZER_VERSION,
+    demoSeedVersion: DEMO_SEED_VERSION,
     modality: 'mixed',
     status: 'ready',
     sources,

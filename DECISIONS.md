@@ -66,3 +66,42 @@
 ## D-12：废止 7,000 行硬上限，恢复标准 Prettier 格式与全量透明统计（v0.1.1 修订）
 - **决策**：废止 D-11 中的「7,000 行硬上限」；全仓恢复标准 `.prettierrc`（`printWidth: 100`）并通过 `pnpm format:check` 强制门禁；`scripts/count-loc.mjs` 不再做任何隐藏排除，分项透明打印生产源码、内置示例静态数据与测试/夹具的真实 LOC / SLOC。
 - **原因**：在完成 C1–L3 终审修复、全套回归测试与 TraceNote Web UI 重构后，强守 7,000 行人为红线只会导致删注释、挤压单行等损害可维护性的反模式；保持可读性与测试完备度远优于凑行数指标。
+
+---
+
+## D-13：章节结构冻结（`chapterizerVersion`）与手动补录文本后置叠加（v0.2）
+- **决策**：`Course` 新增可选字段 `chapterizerVersion`（新建课写入 `2`，旧 `./data` 课程缺省视为 `1`）。旧课在 `auto` 模式下冻结原有切章结构（不自动拆出习题子章导致后续 `ch_XX` 错位），仅在用户显式 `updateCourseSourceModes(..., { allowRechapterize: true })` 时才重切。同时，切章永远基于 PDF 原始文本层，`artifacts/manual-pages/` 的手动补录文本在切章完成后通过幂等 `reconcileManualOverrides()` 叠加，绝不因补录字数触发 `splitOversized` 破坏章节 ID。
+- **原因**：杜绝升级或手动补录后 `notes/ch_XX.json` 与 `mastery.jsonl` 指向错位章节。
+
+## D-14：统一文本水合优先级（`hydrateSegmentText`）与 `hashModel` 锚定（v0.2）
+- **决策**：
+  1. 抽取唯一共享函数 `hydrateSegmentText(seg, pageMeta, vlmArtifact, manualOverride)`，在 `JobEngine`、`getCourseOverview`、`generateMoreQuestions` 与 `citation-validator` 四处统一生效，优先级严格为：**手动补录 > VLM 识图 > PDF 文本层**；VLM 阶段自动跳过已补录页。
+  2. 新落盘的 `ChapterNotesJSON` / `ChapterQuestionsArtifact` / `ExerciseBatchArtifact` 记录可选字段 `hashModel`（计算 `inputHash` 时使用的配置模型名），消除 OpenAI/Gemini 返回带版本后缀 `data.model` 导致的哈希假失效。普通讲义章的 `computeChapterInputHash` 负载字段与 v0.1.0 保持完全一致。
+  3. 纯扫描占位章（`skipped-unreadable-scan`）在概览中通过检测章内是否已有可读页（`manual_override` / `vlm_done`）判定 `ready` 或 `pending`，不拿占位模型名重算哈希。
+  4. 说明：`PdfPageMeta.ocrStatus` 新增 `'manual_override'` 枚举值（同时附可选 `manualOverride: true`），v0.2 100% 向前兼容读取 v0.1 `./data`，但已写入补录数据的课程目录不支持回退至 v0.1 二进制运行。
+
+## D-15：习题模式无损分批拆题、前后页衔接与习题专用去重（v0.2）
+- **决策**：
+  1. `kind='exercise'` 章节按可配每 2 页（`1..4`）切分批次，批产物落盘至 `artifacts/exercise-batches/<chId>_bXX.json` 并携带独立 `inputHash`（含前页末 350 字与下页首 600 字哈希），断点续跑与重试严格跳过已落盘批次（零重复 LLM 调用）。
+  2. 跨页断题按「题干起始页归属本批」原则提取，截断采用三级降级（2 页完整 → 单页完整 → 单页精简解析），单批失败不丢弃同章已完成批次；合并严格按 `b01..bM` 精确加载，拒绝目录通配符防孤儿文件污染。
+  3. 识别书末/章末答案页并按归一化 `sourceNumber` 回填原书答案与答案页引用；无原书答案由模型自行求解的题标 `answerInferred: true`。
+  4. 习题章禁用整章范围的 3-gram Jaccard 去重（防止相似公式小题被误删），仅按归一化 `sourceNumber`、精确哈希（含选项）及相邻批边界包含率去重。普通讲义章与「再来一组」改用数学符号保留型 3-gram 去重。
+
+## D-16：错题持久化采用 `mastery.jsonl` + 内容哈希重绑，补题独立落盘 `questions-extra/`（v0.2）
+- **决策**：
+  1. 题目掌握状态（`mastered | review | wrong`）以 append-only `data/courses/<courseId>/mastery.jsonl` 持久化（多进程 CLI/Web 并发安全，崩溃最多丢末行，超阈值自动持锁压缩），并快照题目 `dedupeHash`；读取时按 `questionId` 优先、`dedupeHash` 兜底重绑，避免单章重建后错题进度丢失。
+  2. 按章「再来一组（`generateMoreQuestions`）」追加的题目独立落盘于 `artifacts/questions-extra/<chId>.json`（稳定哈希 ID），章节重建时不覆盖，读取与导出时与主 `questions/<chId>.json` 自动合并。
+  3. `generateMoreQuestions`、`saveManualPageText`、`updateCourseSourceModes` 全部通过 `withCourseLock` 排他持锁并维持 5 秒心跳，消除 30 秒锁超时与 TOCTOU 竞态。
+
+## D-17：闪卡去水提纯、双格式导出与全掌握空集兼容（v0.2）
+- **决策**：
+  1. 永久移除 `anki-builder.ts` 中「本章第 N 条核心结论是什么」「考前必须确认的关键考点是什么」两类凑数摘要卡；默认仅由 `formula + pitfall + question + supplement` 派生高信号卡，提供 `includeConcepts`（默认 `false`）与 `onlyUnmastered`（默认 `false`）两枚可选开关。
+  2. 保留无 BOM UTF-8 `anki-csv`（Anki 2.1.55+），新增 `excel-csv`（UTF-8 BOM `\uFEFF` + CRLF、绝不加 `sep=,`、中文三列表头、清理 HTML 标签、防公式注入同时保留 `-1/2` 等负数答案）。导出默认不覆盖 `exports/anki.csv`，按格式分文件保存。
+  3. 当 `onlyUnmastered=true` 且全部题目均已掌握时，返回合法的仅表头 0 卡 CSV，不抛 400 错误。
+  4. 内置示例课引入 `DEMO_SEED_VERSION = 2`（并固定 `contentMode: 'lecture'`），旧目录自动刷新精炼卡片同时保留 `mastery.jsonl`。
+
+## D-18：核心层 `readOnly` 纵深防御与 Windows 便携包工程约束（v0.2）
+- **决策**：
+  1. `CourseNotesServiceOptions` 新增 `readOnly?: boolean`，启用后核心层所有写方法统一抛 `ReadOnlyDemoError`（HTTP 403, `code: 'READONLY_DEMO'`），与 Web 路由守卫形成双层防线；所有 GET 路径保持内存纯计算零磁盘写操作。
+  2. `renderPdfPageToPng` 在 Windows 非 ASCII 路径下自动借道 ASCII 临时副本调用 `pdftoppm`，规避中文路径解析失败。
+  3. 后续 Web/CI 阶段打包 Windows 免安装便携包时，遵循 `hoisted` 依赖安装、保留完整 Poppler `Library/` 结构、极简 ASCII `启动溯记.bat` 经内嵌 Node 拉起 `launcher.mjs` 并显式传入 `--env-file-if-exists` 与绝对路径，以及中文长路径隔离冒烟验证。

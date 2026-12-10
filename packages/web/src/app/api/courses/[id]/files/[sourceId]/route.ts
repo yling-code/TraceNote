@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { Readable } from 'node:stream';
 import { NextResponse } from 'next/server';
-import { ensureBootstrapped, jsonError } from '@/lib/core-bridge';
+import { ensureBootstrapped, isReadOnlyDemoMode, jsonError } from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 type Ctx = { params: Promise<{ id: string; sourceId: string }> };
@@ -10,7 +10,14 @@ type Ctx = { params: Promise<{ id: string; sourceId: string }> };
 export async function GET(req: Request, ctx: Ctx): Promise<Response> {
   try {
     const { id, sourceId } = await ctx.params;
-    const found = await (await ensureBootstrapped()).getSourceFilePath(id, sourceId);
+    const svc = await ensureBootstrapped();
+    if (isReadOnlyDemoMode()) {
+      const course = await svc.getCourse(id);
+      if (!course || !course.isDemo) {
+        return NextResponse.json({ error: `原文文件不存在：${sourceId}` }, { status: 404 });
+      }
+    }
+    const found = await svc.getSourceFilePath(id, sourceId);
     if (!found) return NextResponse.json({ error: `原文文件不存在：${sourceId}` }, { status: 404 });
     const total = (await fs.stat(found.filePath)).size;
     const ct = found.source.kind === 'pdf' ? 'application/pdf' : 'text/plain; charset=utf-8';

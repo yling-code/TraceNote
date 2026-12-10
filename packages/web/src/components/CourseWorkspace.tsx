@@ -1,9 +1,16 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Capabilities, Citation, Job } from '@course-notes/core/shared';
-import type { WebChapterDetail, WebCourseOverview } from '@/lib/view-types';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  groupChaptersByParent,
+  type Capabilities,
+  type Citation,
+  type Job,
+  type PageRange,
+  type SourceContentMode,
+} from '@course-notes/core/shared';
+import type { WebChapterDetail, WebCourseOverview, WebIngestResponse } from '@/lib/view-types';
 import { AnkiPanel } from './AnkiPanel';
 import { IconSidebar, ThemeToggleButton, TraceNoteMark } from './BrandIcons';
 import { EstimateCard } from './EstimateCard';
@@ -44,6 +51,8 @@ export function CourseWorkspace({
   const hasBothModalities = pdfSources.length > 0 && textSources.length > 0;
 
   const [chapterId, setChapterId] = useState(chapters[0]?.id ?? '');
+  const [quizFocusChapterId, setQuizFocusChapterId] = useState<string | null>(null);
+  const [detailVersion, setDetailVersion] = useState(0);
   const prevChapterRef = useRef(chapterId);
   const [detail, setDetail] = useState<WebChapterDetail | null>(initialDetail);
   const [sourceTab, setSourceTab] = useState<'pdf' | 'transcript'>(
@@ -54,6 +63,11 @@ export function CourseWorkspace({
   const [trSourceId, setTrSourceId] = useState(textSources[0]?.id ?? '');
   const [hitSegId, setHitSegId] = useState<string | null>(null);
   const [jumpNotice, setJumpNotice] = useState<string | null>(null);
+  const [externalEditTarget, setExternalEditTarget] = useState<{
+    sourceId: string;
+    page: number;
+    nonce: number;
+  } | null>(null);
   const [activeJobId, setActiveJobId] = useState<string | null>(initialJobs[0]?.id ?? null);
   const [jobRunning, setJobRunning] = useState(
     initialJobs[0]?.status === 'queued' ||
@@ -64,9 +78,33 @@ export function CourseWorkspace({
   const [buildErr, setBuildErr] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
 
+  const tocGroups = useMemo(() => groupChaptersByParent(chapters), [chapters]);
+  const chapterIndexMap = useMemo(
+    () => new Map(chapters.map((c, idx) => [c.id, idx + 1])),
+    [chapters],
+  );
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+
+  // Auto-expand the parent group containing the active chapter
+  useEffect(() => {
+    const activeGroup = tocGroups.find((g) => g.isGroup && g.chapterIds.includes(chapterId));
+    if (activeGroup) {
+      setExpandedGroups((prev) =>
+        prev[activeGroup.key] ? prev : { ...prev, [activeGroup.key]: true },
+      );
+    }
+  }, [tocGroups, chapterId]);
+
   useEffect(() => {
     setOverview(initialOverview);
   }, [initialOverview]);
+
+  // Keep selected chapter valid if chapters are re-chunked via configure_sources
+  useEffect(() => {
+    if (chapters.length > 0 && !chapters.some((c) => c.id === chapterId)) {
+      setChapterId(chapters[0]!.id);
+    }
+  }, [chapters, chapterId]);
 
   const refresh = useCallback(async () => {
     const r = await fetch(`/api/courses/${encodeURIComponent(course.id)}`);
@@ -85,6 +123,7 @@ export function CourseWorkspace({
       } else {
         setJobRunning(false);
       }
+      setDetailVersion((v) => v + 1);
     }
   }, [course.id]);
 
@@ -133,7 +172,7 @@ export function CourseWorkspace({
     return () => {
       dead = true;
     };
-  }, [course.id, chapterId, overview.course.stats.completedChapterCount]);
+  }, [course.id, chapterId, overview.course.stats.completedChapterCount, detailVersion]);
 
   const syncQuestionCount = useCallback((total: number) => {
     setOverview((prev) =>
@@ -183,6 +222,60 @@ export function CourseWorkspace({
     }
   };
 
+  const triggerRegenerateChapter = async (targetChapterId: string) => {
+    setBuildErr(null);
+    try {
+      const r = await fetch(`/api/courses/${encodeURIComponent(course.id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'regenerate_chapter',
+          chapterId: targetChapterId,
+          useMock,
+        }),
+      });
+      const d = (await r.json()) as { job?: Job; error?: string };
+      if (!r.ok || !d.job) throw new Error(d.error || '启动单章重建失败');
+      setActiveJobId(d.job.id);
+      setJobRunning(true);
+    } catch (e) {
+      setBuildErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const reconfigureCourseSources = async (
+    updates: Array<{
+      sourceId: string;
+      contentMode: SourceContentMode;
+      exercisePageRanges: PageRange[];
+    }>,
+  ) => {
+    const send = async (resetDerivedArtifacts: boolean) => {
+      const r = await fetch(`/api/courses/${encodeURIComponent(course.id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'configure_sources',
+          updates,
+          allowRechapterize: true,
+          resetDerivedArtifacts,
+        }),
+      });
+      return { ok: r.ok, data: (await r.json()) as WebIngestResponse & { error?: string } };
+    };
+
+    let res = await send(false);
+    if (!res.ok && res.data.error?.includes('resetDerivedArtifacts')) {
+      const confirmed = window.confirm(
+        '修改习题模式将改变章节划分，需清理已生成的旧章节笔记（您的刷题掌握与错题记录仍会按题目内容自动保留）。是否确认重新切章？',
+      );
+      if (!confirmed) return;
+      res = await send(true);
+    }
+    if (!res.ok) throw new Error(res.data.error || '更新来源解析模式失败');
+    await refresh();
+  };
+
   const statusDotCls =
     capabilities.mode === 'multimodal'
       ? 'green'
@@ -191,6 +284,44 @@ export function CourseWorkspace({
         : 'amber';
 
   const readyChapters = chapters.filter((c) => c.notesStatus === 'ready').length;
+  const activeChapterSummary = chapters.find((c) => c.id === chapterId);
+
+  const renderTocChapterButton = (ch: (typeof chapters)[number], displayTitle?: string) => {
+    const active = ch.id === chapterId;
+    const idx = chapterIndexMap.get(ch.id) ?? 1;
+    return (
+      <button
+        key={ch.id}
+        type="button"
+        className={`toc-item${active ? ' active' : ''}`}
+        onClick={() => {
+          setChapterId(ch.id);
+          setJumpNotice(null);
+          setHitSegId(null);
+        }}
+      >
+        <div className="toc-item-top">
+          <span className="toc-item-title">{displayTitle ?? ch.title}</span>
+          <span className="toc-item-idx">{String(idx).padStart(2, '0')}</span>
+        </div>
+        <div className="toc-item-meta">
+          <span>
+            {ch.pageStart ? `p.${ch.pageStart}–${ch.pageEnd}` : '逐字稿'}
+            {ch.kind === 'exercise' ? ' · 习题' : ''}
+          </span>
+          <span>
+            {ch.warnings.length > 0 ? (
+              <span style={{ color: 'var(--amber)' }}>含提示</span>
+            ) : ch.notesStatus === 'ready' ? (
+              '就绪'
+            ) : (
+              '待生成'
+            )}
+          </span>
+        </div>
+      </button>
+    );
+  };
 
   return (
     <div>
@@ -229,7 +360,10 @@ export function CourseWorkspace({
               role="tab"
               aria-selected={tab === 'quiz'}
               className={`seg-btn${tab === 'quiz' ? ' active' : ''}`}
-              onClick={() => setTab('quiz')}
+              onClick={() => {
+                setQuizFocusChapterId(null);
+                setTab('quiz');
+              }}
             >
               <span>刷题</span>
               <span className="seg-count">{overview.questionCount}</span>
@@ -310,36 +444,58 @@ export function CourseWorkspace({
               </div>
 
               <div className="toc-list">
-                {chapters.map((ch, idx) => {
-                  const active = ch.id === chapterId;
+                {tocGroups.map((group) => {
+                  if (!group.isGroup) {
+                    return renderTocChapterButton(group.chapters[0]!);
+                  }
+                  const isOpen = Boolean(expandedGroups[group.key]);
+                  const hasActive = group.chapterIds.includes(chapterId);
                   return (
-                    <button
-                      key={ch.id}
-                      type="button"
-                      className={`toc-item${active ? ' active' : ''}`}
-                      onClick={() => {
-                        setChapterId(ch.id);
-                        setJumpNotice(null);
-                        setHitSegId(null);
-                      }}
-                    >
-                      <div className="toc-item-top">
-                        <span className="toc-item-title">{ch.title}</span>
-                        <span className="toc-item-idx">{String(idx + 1).padStart(2, '0')}</span>
-                      </div>
-                      <div className="toc-item-meta">
-                        <span>{ch.pageStart ? `p.${ch.pageStart}–${ch.pageEnd}` : '逐字稿'}</span>
-                        <span>
-                          {ch.warnings.length > 0 ? (
-                            <span style={{ color: 'var(--amber)' }}>含提示</span>
-                          ) : ch.notesStatus === 'ready' ? (
-                            '就绪'
-                          ) : (
-                            '待生成'
-                          )}
-                        </span>
-                      </div>
-                    </button>
+                    <div key={group.key} className="toc-group" data-testid="toc-parent-group">
+                      <button
+                        type="button"
+                        aria-expanded={isOpen}
+                        className={`toc-group-head${hasActive ? ' has-active' : ''}`}
+                        onClick={() =>
+                          setExpandedGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))
+                        }
+                      >
+                        <div className="toc-item-top">
+                          <span className="row" style={{ gap: 4, flexWrap: 'nowrap', minWidth: 0 }}>
+                            <span className={`toc-chevron${isOpen ? ' open' : ''}`}>▸</span>
+                            <span className="toc-item-title">{group.title}</span>
+                          </span>
+                          <span className="toc-item-idx">
+                            {group.readyCount}/{group.chapters.length}
+                          </span>
+                        </div>
+                        <div className="toc-item-meta" style={{ paddingLeft: 16 }}>
+                          <span>
+                            {group.pageStart ? `p.${group.pageStart}–${group.pageEnd}` : '逐字稿'}
+                            {group.hasExercise ? ' · 含习题' : ''}
+                          </span>
+                          <span>
+                            {group.hasWarnings ? (
+                              <span style={{ color: 'var(--amber)' }}>含提示</span>
+                            ) : (
+                              `${group.chapters.length} 节`
+                            )}
+                          </span>
+                        </div>
+                      </button>
+
+                      {isOpen && (
+                        <div className="toc-group-children">
+                          {group.chapters.map((ch) => {
+                            const prefix = `${group.title} — `;
+                            const subTitle = ch.title.startsWith(prefix)
+                              ? ch.title.slice(prefix.length)
+                              : ch.title;
+                            return renderTocChapterButton(ch, subTitle);
+                          })}
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -372,6 +528,24 @@ export function CourseWorkspace({
                   setPdfPage(p);
                   setJumpNotice(null);
                 }}
+                onRequestManualOverride={
+                  !readOnlyDemo && !course.isDemo
+                    ? (sid, p) => {
+                        const owner = chapters.find(
+                          (c) =>
+                            c.pdfSourceId === sid &&
+                            c.pageStart !== undefined &&
+                            c.pageEnd !== undefined &&
+                            p >= c.pageStart &&
+                            p <= c.pageEnd,
+                        );
+                        if (owner && owner.id !== chapterId) {
+                          setChapterId(owner.id);
+                        }
+                        setExternalEditTarget({ sourceId: sid, page: p, nonce: Date.now() });
+                      }
+                    : undefined
+                }
               />
             ) : (
               <TranscriptPane
@@ -392,10 +566,38 @@ export function CourseWorkspace({
           <section className="notes-pane" aria-label="三层精读笔记">
             {detail ? (
               <NotesLayerView
+                courseId={course.id}
                 chapter={detail.chapter}
                 notes={detail.notes}
+                notesStatus={activeChapterSummary?.notesStatus}
+                questionCount={detail.questions.length}
+                missingScanPages={detail.missingScanPages}
+                manualOverrides={detail.manualOverrides}
                 modality={course.modality}
+                readOnlyDemo={readOnlyDemo}
+                isDemo={course.isDemo}
+                useMock={useMock}
+                regenerating={jobRunning}
+                externalEditTarget={externalEditTarget}
                 onJump={jump}
+                onOpenQuizForChapter={(chId) => {
+                  setQuizFocusChapterId(chId);
+                  setTab('quiz');
+                }}
+                onSelectPdfPage={(sid, p) => {
+                  setSourceTab('pdf');
+                  setPdfSourceId(sid);
+                  setPdfPage(p);
+                  setJumpNotice(`已定位至第 ${p} 页`);
+                }}
+                onManualOverrideSaved={({ job }) => {
+                  if (job) {
+                    setActiveJobId(job.id);
+                    setJobRunning(true);
+                  }
+                  void refresh();
+                }}
+                onRegenerateChapter={triggerRegenerateChapter}
               />
             ) : (
               <div className="notes-scroll">
@@ -410,31 +612,41 @@ export function CourseWorkspace({
         <QuizPanel
           courseId={course.id}
           chapters={chapters}
+          isDemo={course.isDemo}
+          readOnlyDemo={readOnlyDemo}
+          useMock={useMock}
+          initialChapterId={quizFocusChapterId}
           onJump={jump}
           onTotalCountChange={syncQuestionCount}
+          onCourseStatsUpdated={refresh}
         />
       )}
 
       {tab === 'anki' && (
         <AnkiPanel
           courseId={course.id}
+          courseTitle={course.title}
           chapters={chapters}
+          readOnlyDemo={readOnlyDemo}
           onJump={jump}
           onTotalCountChange={syncAnkiCount}
         />
       )}
 
-      {tab === 'build' && !course.isDemo && (
+      {tab === 'build' && !course.isDemo && !readOnlyDemo && (
         <div className="page-wrap stack" style={{ maxWidth: 920 }}>
           {course.estimate && (
             <EstimateCard
               estimate={course.estimate}
               chapterCount={chapters.length}
+              course={course}
+              chapters={chapters}
               useMock={useMock}
               busy={starting}
               error={buildErr}
               onToggleMock={setUseMock}
               onStartBuild={triggerBuild}
+              onReconfigureSources={reconfigureCourseSources}
             />
           )}
           {activeJobId && <JobMonitor jobId={activeJobId} onJobDone={refresh} />}

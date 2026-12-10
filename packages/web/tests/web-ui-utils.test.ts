@@ -1,14 +1,27 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import type { AnkiCard } from '@course-notes/core/shared';
+import {
+  filterAndSortFlashcardsForReview,
+  formatAnkiDeckName,
+  type AnkiCard,
+  type Source,
+} from '@course-notes/core/shared';
 import { parseCardForDisplay } from '@/components/AnkiPanel';
+import { summarizeExerciseDetection } from '@/components/EstimateCard';
 import {
   MathFormula,
   MathText,
   normalizeMalformedDisplayBlocks,
   upgradeBareMath,
 } from '@/components/MathText';
+import {
+  clearLocalMasteryScope,
+  getLocalMasteryStorageKey,
+  loadLocalMasteryMap,
+  updateLocalQuestionMastery,
+  updateLocalQuestionMasteryWithStatus,
+} from '@/lib/local-mastery';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 
@@ -75,7 +88,7 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
     expect(cardHtml).not.toContain('katex-error');
   });
 
-  it('strips noisy bracket prefixes and parses formula/question Anki cards for clean tactile rendering', () => {
+  it('strips noisy bracket prefixes and parses formula/question/exercise Anki cards for clean tactile rendering', () => {
     const chMap = new Map([['ch_01', '第 1 节（p1-p4）']]);
     const formulaCard: AnkiCard = {
       id: 'card_1',
@@ -114,5 +127,219 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
     expect(parsedQ.options).toEqual(['A. 结构简单', 'B. 负反馈调节']);
     expect(parsedQ.answerLine).toBe('B');
     expect(parsedQ.explanationLine).toBe('利用偏差信号调节。');
+
+    const exerciseCard: AnkiCard = {
+      id: 'card_3',
+      courseId: 'crs_1',
+      chapterId: 'ch_01',
+      kind: 'question',
+      front: '[习题1-24 · 计算题 · hard]\n求极限 $\\lim_{x \\to 0} \\frac{\\sin x}{x}$。',
+      back: '答案：1（模型解答）\n解析：由重要极限直接得 1。',
+      tags: ['course-notes', 'ch_01', 'question', 'calculation', 'wrong'],
+      citations: [],
+      dedupeHash: 'fedcba0987654321',
+    };
+    const parsedEx = parseCardForDisplay(exerciseCard, chMap);
+    expect(parsedEx.badge).toBe('习题1-24 · 计算题');
+    expect(parsedEx.answerLine).toBe('1（模型解答）');
+  });
+
+  it('summarizes detected exercise/answer page ranges and persists readonly localStorage mastery cleanly', () => {
+    const fakePdfSource: Source = {
+      id: 'src_pdf_1',
+      courseId: 'crs_1',
+      order: 0,
+      kind: 'pdf',
+      name: 'workbook.pdf',
+      relativePath: 'raw/01_workbook.pdf',
+      byteSize: 1024,
+      sha256: 'abc',
+      charCount: 500,
+      createdAt: new Date().toISOString(),
+      pages: [
+        {
+          page: 1,
+          charCount: 100,
+          imageOps: 0,
+          mathDensity: 0,
+          kind: 'text',
+          ocrStatus: 'not_needed',
+        },
+        {
+          page: 2,
+          charCount: 100,
+          imageOps: 0,
+          mathDensity: 0,
+          kind: 'text',
+          ocrStatus: 'not_needed',
+          isExercisePage: true,
+        },
+        {
+          page: 3,
+          charCount: 100,
+          imageOps: 0,
+          mathDensity: 0,
+          kind: 'text',
+          ocrStatus: 'not_needed',
+          isExercisePage: true,
+        },
+        {
+          page: 4,
+          charCount: 80,
+          imageOps: 0,
+          mathDensity: 0,
+          kind: 'text',
+          ocrStatus: 'not_needed',
+          isAnswerPage: true,
+        },
+      ],
+    };
+    const detection = summarizeExerciseDetection([fakePdfSource]);
+    expect(detection.hasDetectedPages).toBe(true);
+    expect(detection.items[0]?.exerciseRangeText).toBe('2-3');
+    expect(detection.items[0]?.answerRangeText).toBe('4');
+
+    // Mock browser window.localStorage for readonly mastery fallback verification
+    const mem = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          mem.set(k, v);
+        },
+      },
+    };
+    try {
+      const m1 = updateLocalQuestionMastery(
+        'crs_demo_calculus',
+        { id: 'q_1', chapterId: 'ch_01', dedupeHash: 'h_1' },
+        'wrong',
+        'B',
+      );
+      expect(m1['q_1']?.status).toBe('wrong');
+      expect(loadLocalMasteryMap('crs_demo_calculus')['q_1']?.lastAnswer).toBe('B');
+
+      updateLocalQuestionMastery(
+        'crs_demo_calculus',
+        { id: 'q_2', chapterId: 'ch_02', dedupeHash: 'h_2' },
+        'mastered',
+      );
+      const afterScopeClear = clearLocalMasteryScope('crs_demo_calculus', new Set(['ch_01']));
+      expect(afterScopeClear['q_1']).toBeUndefined();
+      expect(afterScopeClear['q_2']?.status).toBe('mastered');
+
+      // Audit #6: guard against prototype pollution keys in localStorage JSON
+      mem.set(
+        getLocalMasteryStorageKey('crs_proto'),
+        JSON.stringify({
+          __proto__: { status: 'wrong', chapterId: 'ch_01' },
+          constructor: { status: 'wrong', chapterId: 'ch_01' },
+          safe_q1: { status: 'mastered', chapterId: 'ch_01', attempts: 1 },
+        }),
+      );
+      const safeLoaded = loadLocalMasteryMap('crs_proto');
+      expect(Object.getPrototypeOf(safeLoaded)).toBeNull();
+      expect(safeLoaded['safe_q1']?.status).toBe('mastered');
+      expect(({} as Record<string, unknown>)['status']).toBeUndefined();
+
+      // Audit #6: report persisted: false when localStorage throws (private mode / quota exceeded)
+      (globalThis as { window?: unknown }).window = {
+        localStorage: {
+          getItem: () => null,
+          setItem: () => {
+            throw new Error('QuotaExceededError');
+          },
+        },
+      };
+      const quotaRes = updateLocalQuestionMasteryWithStatus(
+        'crs_demo_calculus',
+        { id: 'q_3', chapterId: 'ch_01', dedupeHash: 'h_3' },
+        'wrong',
+      );
+      expect(quotaRes.persisted).toBe(false);
+      expect(quotaRes.items['q_3']?.status).toBe('wrong');
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
+    }
+
+    // P3: Shared core helpers for review ordering and human-readable Anki deck naming
+    expect(
+      formatAnkiDeckName('高等数学', { chapterId: 'ch_01', chapterTitle: '第一章 微分中值定理' }),
+    ).toBe('高等数学::第一章 微分中值定理');
+    const sampleCards: AnkiCard[] = [
+      {
+        id: 'c_f',
+        courseId: 'crs_1',
+        chapterId: 'ch_01',
+        kind: 'formula',
+        front: 'F',
+        back: 'B',
+        tags: [],
+        citations: [],
+        dedupeHash: 'hf',
+      },
+      {
+        id: 'c_q1',
+        courseId: 'crs_1',
+        chapterId: 'ch_01',
+        questionId: 'q1',
+        kind: 'question',
+        front: 'Q1',
+        back: 'A1',
+        tags: [],
+        citations: [],
+        dedupeHash: 'hq1',
+      },
+      {
+        id: 'c_q2',
+        courseId: 'crs_1',
+        chapterId: 'ch_01',
+        questionId: 'q2',
+        kind: 'question',
+        front: 'Q2',
+        back: 'A2',
+        tags: [],
+        citations: [],
+        dedupeHash: 'hq2',
+      },
+      {
+        id: 'c_q3',
+        courseId: 'crs_1',
+        chapterId: 'ch_01',
+        questionId: 'q3',
+        kind: 'question',
+        front: 'Q3',
+        back: 'A3',
+        tags: [],
+        citations: [],
+        dedupeHash: 'hq3',
+      },
+    ];
+    const sortedReview = filterAndSortFlashcardsForReview(sampleCards, {
+      q1: {
+        questionId: 'q1',
+        chapterId: 'ch_01',
+        status: 'mastered',
+        attempts: 1,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+      q2: {
+        questionId: 'q2',
+        chapterId: 'ch_01',
+        status: 'review',
+        attempts: 1,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+      q3: {
+        questionId: 'q3',
+        chapterId: 'ch_01',
+        status: 'wrong',
+        attempts: 1,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    expect(sortedReview.map((c) => c.questionId)).toEqual(['q3', 'q2']);
   });
 });

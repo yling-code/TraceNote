@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build, Test, Lint & Format (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install lightweight Poppler utilities (for PDF-to-PNG VLM tests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils poppler-data fonts-wqy-zenhei
+
+      - name: Setup pnpm (reads packageManager from package.json)
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages
+        run: pnpm build
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+
+      - name: Run unit & integration test suite
+        run: pnpm test
+
+      - name: Run ESLint
+        run: pnpm lint
+
+      - name: Check Prettier formatting
+        run: pnpm format:check
+
+  verify-windows:
+    name: Build & Test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm (reads packageManager from package.json)
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) {
+            throw "pnpm install failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Build, test, lint & format check on Windows
+        shell: pwsh
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm build failed with exit code $LASTEXITCODE" }
+          pnpm test
+          if ($LASTEXITCODE -ne 0) { throw "pnpm test failed with exit code $LASTEXITCODE" }
+          pnpm lint
+          if ($LASTEXITCODE -ne 0) { throw "pnpm lint failed with exit code $LASTEXITCODE" }
+          pnpm format:check
+          if ($LASTEXITCODE -ne 0) { throw "pnpm format:check failed with exit code $LASTEXITCODE" }
+
+  docker:
+    name: Docker Build & Container Health Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build production Docker image
+        run: docker build -t tracenote:ci .
+
+      - name: Smoke-test container /api/health & bundled Poppler
+        run: |
+          docker run -d --name tracenote-ci -p 127.0.0.1:3000:3000 tracenote:ci
+          trap 'docker logs tracenote-ci || true; docker rm -f tracenote-ci || true' EXIT
+
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/health -o /tmp/tracenote-health.json 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "Container failed to pass /api/health within 30s"
+            exit 1
+          fi
+
+          cat /tmp/tracenote-health.json
+          node -e "
+            const fs = require('node:fs');
+            const h = JSON.parse(fs.readFileSync('/tmp/tracenote-health.json', 'utf8'));
+            if (!h.ok || h.demoCourseId !== 'crs_demo_calculus' || !h.capabilities?.hasPdftoppm) {
+              console.error('Unexpected health payload:', h);
+              process.exit(1);
+            }
+          "

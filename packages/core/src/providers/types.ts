@@ -16,6 +16,12 @@ export interface TextCompletionRequest {
     pdfRefs: string[];
     transcriptRefs: string[];
     textRefs: string[];
+    taskKind?: 'lecture_chapter' | 'exercise_batch' | 'more_questions';
+    unitKey?: string;
+    batchIndex?: number;
+    targetQuestionCount?: number;
+    existingStemCount?: number;
+    pageRange?: { start: number; end: number };
   };
 }
 

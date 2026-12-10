@@ -69,7 +69,16 @@ describe('Built-in pre-generated Demo Course (zero API key)', () => {
     expect(demo1.status).toBe('ready');
     expect(demo1.stats.chapterCount).toBe(3);
     expect(demo1.stats.questionCount).toBe(12);
-    expect(demo1.stats.ankiCardCount).toBeGreaterThanOrEqual(30);
+    // v0.2 purified high-signal cards: 6 formula + 6 pitfall + 12 question + 3 supplement = 27
+    expect(demo1.stats.ankiCardCount).toBeGreaterThanOrEqual(25);
+    expect(demo1.stats.ankiCardCount).toBe(27);
+    const demoWithConcepts = await svc.getCourseAnkiCards(DEMO_COURSE_ID, {
+      includeConcepts: true,
+    });
+    expect(demoWithConcepts.length).toBe(33);
+    expect(
+      demoWithConcepts.some((c) => c.tags.includes('summary') || c.tags.includes('exam-focus')),
+    ).toBe(false);
     expect(
       demo1.scanWarnings.some((w) => w.page === 6 && w.message.includes(SCAN_PAGE_WARNING_TEXT)),
     ).toBe(true);

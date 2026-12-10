@@ -4,6 +4,7 @@
  */
 export * from './types/constants.js';
 export * from './types/schemas.js';
+export * from './utils/chapter-groups.js';
 export * from './utils/citation-format.js';
 export * from './utils/csv.js';
 export * from './utils/json-repair.js';

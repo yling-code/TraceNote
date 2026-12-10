@@ -31,6 +31,7 @@ export function PdfPane({
   hasVlm,
   onChangeSource,
   onChangePage,
+  onRequestManualOverride,
 }: {
   courseId: string;
   pdfSources: Source[];
@@ -44,6 +45,7 @@ export function PdfPane({
   hasVlm: boolean;
   onChangeSource: (id: string) => void;
   onChangePage: (p: number) => void;
+  onRequestManualOverride?: (sourceId: string, page: number) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const docRef = useRef<PdfDocProxy | null>(null);
@@ -270,11 +272,23 @@ export function PdfPane({
 
       {warn && (
         <div
-          className="pane-inline-strip"
+          className="pane-inline-strip row-between"
           style={{ background: 'var(--amber-soft)', color: 'var(--amber)' }}
           data-testid="pdf-page-warning"
         >
-          第 {page} 页：{warn}
+          <span>
+            第 {page} 页：{warn}
+          </span>
+          {onRequestManualOverride && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ height: 24, padding: '0 8px', fontSize: 12 }}
+              onClick={() => onRequestManualOverride(source.id, page)}
+            >
+              手动补录本页
+            </button>
+          )}
         </div>
       )}
 

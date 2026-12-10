@@ -1,7 +1,18 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import type { AnkiCard, Chapter, Citation } from '@course-notes/core/shared';
+import {
+  filterAndSortFlashcardsForReview,
+  formatAnkiCsv,
+  formatAnkiDeckName,
+  formatExcelCsv,
+  groupChaptersByParent,
+  type AnkiCard,
+  type Chapter,
+  type Citation,
+  type ExportFormat,
+} from '@course-notes/core/shared';
+import { loadLocalMasteryMap } from '@/lib/local-mastery';
 import { IconDownload, IconFlip } from './BrandIcons';
 import { CitationBadgeList } from './CitationBadge';
 import { MathFormula, MathText } from './MathText';
@@ -38,8 +49,20 @@ function deriveSubtypeBadge(card: AnkiCard, bracketHeader: string): string {
   if (card.kind === 'pitfall') return '易错警示';
   if (card.kind === 'supplement') return '课堂补充';
   if (card.kind === 'question') {
-    const firstPart = bracketHeader.split('·')[0]?.trim();
-    if (firstPart && /题$/.test(firstPart)) return firstPart;
+    const parts = bracketHeader
+      .split('·')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const qType = parts.find((p) => /题$/.test(p));
+    if (
+      parts.length >= 2 &&
+      parts[0] &&
+      parts[0] !== qType &&
+      !/^(easy|medium|hard)$/i.test(parts[0])
+    ) {
+      return qType ? `${parts[0]} · ${qType}` : parts[0];
+    }
+    if (qType) return qType;
     return '习题';
   }
   return '核心概念';
@@ -174,24 +197,37 @@ function CardBackContent({ parsed }: { parsed: ParsedDisplayCard }) {
   return <MathText text={parsed.plainBack} />;
 }
 
+function parseScopeValue(scope: string): { chapterId?: string; parentTitle?: string } {
+  if (scope.startsWith('ch:')) return { chapterId: scope.slice(3) };
+  if (scope.startsWith('parent:')) return { parentTitle: scope.slice(7) };
+  return {};
+}
+
 export function AnkiPanel({
   courseId,
+  courseTitle,
   chapters,
+  readOnlyDemo = false,
   onJump,
   onTotalCountChange,
 }: {
   courseId: string;
+  courseTitle?: string;
   chapters: Chapter[];
+  readOnlyDemo?: boolean;
   onJump: (c: Citation) => void;
   onTotalCountChange?: (total: number) => void;
 }) {
-  const [chapterId, setChapterId] = useState('all');
+  const [scope, setScope] = useState('all');
+  const [includeConcepts, setIncludeConcepts] = useState(false);
+  const [onlyUnmastered, setOnlyUnmastered] = useState(false);
+  const [previewFormat, setPreviewFormat] = useState<ExportFormat>('anki-csv');
   const [kindFilter, setKindFilter] = useState<'all' | AnkiCard['kind']>('all');
   const [viewMode, setViewMode] = useState<'focus' | 'grid'>('focus');
   const [showCsv, setShowCsv] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const [data, setData] = useState<{
+  const [rawServerData, setRawServerData] = useState<{
     filename: string;
     cardCount: number;
     csv: string;
@@ -204,14 +240,26 @@ export function AnkiPanel({
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const chapterGroups = useMemo(() => groupChaptersByParent(chapters), [chapters]);
   const chapterMap = useMemo(() => new Map(chapters.map((c) => [c.id, c.title])), [chapters]);
+  const parsedScope = useMemo(() => parseScopeValue(scope), [scope]);
+
+  const buildQueryParams = (format: ExportFormat, isPreview: boolean): string => {
+    const sp = new URLSearchParams();
+    if (isPreview) sp.set('preview', '1');
+    sp.set('format', format);
+    if (parsedScope.chapterId) sp.set('chapterId', parsedScope.chapterId);
+    if (parsedScope.parentTitle) sp.set('parentTitle', parsedScope.parentTitle);
+    if (includeConcepts) sp.set('includeConcepts', '1');
+    if (onlyUnmastered) sp.set('onlyUnmastered', '1');
+    return `?${sp.toString()}`;
+  };
 
   useEffect(() => {
     let dead = false;
     setLoading(true);
     setError(null);
-    const qs =
-      chapterId === 'all' ? '?preview=1' : `?preview=1&chapterId=${encodeURIComponent(chapterId)}`;
+    const qs = buildQueryParams(previewFormat, true);
     fetch(`/api/courses/${encodeURIComponent(courseId)}/export${qs}`)
       .then(async (r) => {
         const j = (await r.json()) as {
@@ -225,13 +273,15 @@ export function AnkiPanel({
         if (!dead) {
           const cards = j.cards ?? [];
           const count = j.cardCount ?? cards.length;
-          setData({
+          setRawServerData({
             filename: j.filename!,
             cardCount: count,
             csv: j.csv!,
             cards,
           });
-          if (chapterId === 'all') onTotalCountChange?.(count);
+          if (scope === 'all' && !includeConcepts && !onlyUnmastered) {
+            onTotalCountChange?.(count);
+          }
           setFocusIdx(0);
           setFocusFlipped(false);
           setGridLimit(24);
@@ -247,7 +297,33 @@ export function AnkiPanel({
     return () => {
       dead = true;
     };
-  }, [courseId, chapterId, onTotalCountChange]);
+  }, [courseId, scope, includeConcepts, onlyUnmastered, previewFormat, onTotalCountChange]);
+
+  const deckName = useMemo(() => {
+    const chapterTitle = parsedScope.chapterId ? chapterMap.get(parsedScope.chapterId) : undefined;
+    return formatAnkiDeckName(courseTitle || 'course-notes', {
+      chapterId: parsedScope.chapterId,
+      chapterTitle,
+      parentTitle: parsedScope.parentTitle,
+    });
+  }, [courseTitle, parsedScope.chapterId, parsedScope.parentTitle, chapterMap]);
+
+  // Apply browser-side localStorage mastery filtering via shared core helper when readOnlyDemo && onlyUnmastered
+  const data = useMemo(() => {
+    if (!rawServerData) return null;
+    if (!readOnlyDemo || !onlyUnmastered) return rawServerData;
+
+    const localMap = loadLocalMasteryMap(courseId);
+    const cards = filterAndSortFlashcardsForReview(rawServerData.cards, localMap);
+    const csv =
+      previewFormat === 'excel-csv' ? formatExcelCsv(cards) : formatAnkiCsv(cards, deckName);
+    return {
+      filename: rawServerData.filename,
+      cardCount: cards.length,
+      csv,
+      cards,
+    };
+  }, [rawServerData, readOnlyDemo, onlyUnmastered, courseId, previewFormat, deckName]);
 
   const kindCounts = useMemo(() => {
     const acc: Record<string, number> = {};
@@ -256,6 +332,12 @@ export function AnkiPanel({
     }
     return acc;
   }, [data?.cards]);
+
+  useEffect(() => {
+    if (kindFilter !== 'all' && data && !kindCounts[kindFilter]) {
+      setKindFilter('all');
+    }
+  }, [kindFilter, kindCounts, data]);
 
   const filteredCards = useMemo(() => {
     const all = data?.cards ?? [];
@@ -291,9 +373,33 @@ export function AnkiPanel({
     return () => window.removeEventListener('keydown', onKey);
   }, [viewMode, filteredCards.length]);
 
-  const downloadHref = `/api/courses/${encodeURIComponent(courseId)}/export${
-    chapterId === 'all' ? '' : `?chapterId=${encodeURIComponent(chapterId)}`
-  }`;
+  const buildDownloadFilename = (targetFormat: ExportFormat): string => {
+    const base = data?.filename
+      ? data.filename.replace(/_(anki|excel)\.csv$/i, '')
+      : (courseTitle || courseId).replace(/[^\w\u4e00-\u9fff-]+/g, '_').slice(0, 40);
+    return `${base}_${targetFormat === 'excel-csv' ? 'excel' : 'anki'}.csv`;
+  };
+
+  const handleClientBlobExport = (targetFormat: ExportFormat) => {
+    if (!data) return;
+    const csvText =
+      targetFormat === 'excel-csv'
+        ? formatExcelCsv(data.cards)
+        : formatAnkiCsv(data.cards, deckName);
+    const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = buildDownloadFilename(targetFormat);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const ankiDownloadHref = `/api/courses/${encodeURIComponent(courseId)}/export${buildQueryParams('anki-csv', false)}`;
+  const excelDownloadHref = `/api/courses/${encodeURIComponent(courseId)}/export${buildQueryParams('excel-csv', false)}`;
+  const useBlobExport = readOnlyDemo && onlyUnmastered;
 
   const copyCsv = async () => {
     if (!data?.csv) return;
@@ -310,50 +416,38 @@ export function AnkiPanel({
   const activeParsed = activeCard ? parseCardForDisplay(activeCard, chapterMap) : null;
 
   return (
-    <div className="page-wrap-wide stack" style={{ gap: 18 }}>
-      <div className="anki-toolbar">
+    <div className="page-wrap-wide stack" style={{ gap: 14 }}>
+      <div className="anki-toolbar" style={{ paddingBottom: 12 }}>
         <div className="row" style={{ gap: 10 }}>
           <strong style={{ fontSize: 16 }}>记忆闪卡与导出</strong>
           <select
             className="select"
-            style={{ width: 'auto', height: 32, padding: '4px 10px' }}
-            value={chapterId}
-            onChange={(e) => setChapterId(e.target.value)}
+            style={{ width: 'auto', maxWidth: 260, height: 32, padding: '4px 10px' }}
+            value={scope}
+            onChange={(e) => setScope(e.target.value)}
             aria-label="选择导出章节范围"
+            data-testid="anki-scope-select"
           >
             <option value="all">全部章节（{chapters.length} 章）</option>
-            {chapters.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.title}
-              </option>
-            ))}
+            {chapterGroups.map((node) =>
+              node.isGroup ? (
+                <optgroup key={node.key} label={`父章：${node.title}`}>
+                  <option value={`parent:${node.title}`}>
+                    {node.title}（全部 {node.chapters.length} 节）
+                  </option>
+                  {node.chapters.map((c) => (
+                    <option key={c.id} value={`ch:${c.id}`}>
+                      {c.title}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : (
+                <option key={node.chapters[0]!.id} value={`ch:${node.chapters[0]!.id}`}>
+                  {node.chapters[0]!.title}
+                </option>
+              ),
+            )}
           </select>
-
-          {data && (
-            <div className="anki-filter-bar" role="group" aria-label="按题型筛选闪卡">
-              <button
-                type="button"
-                className={`filter-chip${kindFilter === 'all' ? ' active' : ''}`}
-                onClick={() => setKindFilter('all')}
-              >
-                <span>全部</span>
-                <span className="mono num">{data.cardCount}</span>
-              </button>
-              {(['formula', 'concept', 'pitfall', 'question', 'supplement'] as const).map((k) =>
-                kindCounts[k] ? (
-                  <button
-                    key={k}
-                    type="button"
-                    className={`filter-chip${kindFilter === k ? ' active' : ''}`}
-                    onClick={() => setKindFilter(k)}
-                  >
-                    <span>{KIND_LABEL[k]}</span>
-                    <span className="mono num">{kindCounts[k]}</span>
-                  </button>
-                ) : null,
-              )}
-            </div>
-          )}
         </div>
 
         <div className="row" style={{ gap: 8 }}>
@@ -384,16 +478,107 @@ export function AnkiPanel({
           </button>
 
           <a
-            href={downloadHref}
-            download={data?.filename || 'anki.csv'}
+            href={useBlobExport ? '#export-anki' : ankiDownloadHref}
+            download={useBlobExport ? undefined : buildDownloadFilename('anki-csv')}
             className="btn btn-primary"
             style={{ height: 32 }}
+            aria-disabled={useBlobExport && !data ? true : undefined}
+            onClick={
+              useBlobExport
+                ? (e) => {
+                    e.preventDefault();
+                    if (data) handleClientBlobExport('anki-csv');
+                  }
+                : undefined
+            }
             data-testid="anki-download-btn"
           >
             <IconDownload />
-            <span>导出 CSV</span>
+            <span>导出 Anki 专用 CSV</span>
+          </a>
+          <a
+            href={useBlobExport ? '#export-excel' : excelDownloadHref}
+            download={useBlobExport ? undefined : buildDownloadFilename('excel-csv')}
+            className="btn"
+            style={{ height: 32 }}
+            aria-disabled={useBlobExport && !data ? true : undefined}
+            onClick={
+              useBlobExport
+                ? (e) => {
+                    e.preventDefault();
+                    if (data) handleClientBlobExport('excel-csv');
+                  }
+                : undefined
+            }
+            data-testid="excel-download-btn"
+          >
+            <IconDownload />
+            <span>导出 Excel 可读 CSV（带 BOM）</span>
           </a>
         </div>
+      </div>
+
+      <div className="row-between" style={{ gap: 12 }}>
+        <div className="anki-filter-bar" role="group" aria-label="闪卡范围与题型筛选">
+          <button
+            type="button"
+            aria-pressed={includeConcepts}
+            className={`filter-chip${includeConcepts ? ' active' : ''}`}
+            disabled={onlyUnmastered}
+            title={
+              onlyUnmastered
+                ? '「仅错题/未掌握」模式下仅导出习题卡'
+                : '默认仅导出高信号公式、易错点、习题与口头补充；开启后纳入核心概念卡'
+            }
+            onClick={() => setIncludeConcepts((v) => !v)}
+            data-testid="anki-toggle-concepts"
+          >
+            <span>{includeConcepts ? '✓ 含核心概念' : '含核心概念'}</span>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={onlyUnmastered}
+            className={`filter-chip${onlyUnmastered ? ' active' : ''}`}
+            title="仅筛选未标记为「已掌握」的习题闪卡，并按错题优先排序"
+            onClick={() => setOnlyUnmastered((v) => !v)}
+            data-testid="anki-toggle-unmastered"
+          >
+            <span>{onlyUnmastered ? '✓ 仅错题/未掌握' : '仅错题/未掌握'}</span>
+          </button>
+
+          {data && data.cardCount > 0 && (
+            <>
+              <span className="topbar-divider" style={{ margin: '0 3px' }} aria-hidden="true" />
+              <button
+                type="button"
+                className={`filter-chip${kindFilter === 'all' ? ' active' : ''}`}
+                onClick={() => setKindFilter('all')}
+              >
+                <span>全部</span>
+                <span className="mono num">{data.cardCount}</span>
+              </button>
+              {(['formula', 'concept', 'pitfall', 'question', 'supplement'] as const).map((k) =>
+                kindCounts[k] ? (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`filter-chip${kindFilter === k ? ' active' : ''}`}
+                    onClick={() => setKindFilter(k)}
+                  >
+                    <span>{KIND_LABEL[k]}</span>
+                    <span className="mono num">{kindCounts[k]}</span>
+                  </button>
+                ) : null,
+              )}
+            </>
+          )}
+        </div>
+
+        <span className="muted" style={{ fontSize: 12.5 }} data-testid="anki-export-hint">
+          Anki 专用版无 BOM（含牌组指令与 MathJax，直导 Anki 2.1.55+） · Excel 版带 UTF-8
+          BOM（Windows 双击零乱码）
+        </span>
       </div>
 
       {showCsv && data && (
@@ -401,11 +586,33 @@ export function AnkiPanel({
           <div className="row-between">
             <div className="row" style={{ gap: 8 }}>
               <strong style={{ fontSize: 13.5 }} className="mono">
-                {data.filename}
+                {buildDownloadFilename(previewFormat)}
               </strong>
-              <span className="tag mono">Anki 2.1.55+ · UTF-8 · RFC 4180</span>
+              <span className="tag mono">
+                {previewFormat === 'excel-csv'
+                  ? 'UTF-8 BOM · 中文三列表头 · 纯文本防注入'
+                  : 'Anki 2.1.55+ · 无 BOM UTF-8 · MathJax'}
+              </span>
             </div>
             <div className="row" style={{ gap: 6 }}>
+              <div className="segmented" role="group" aria-label="CSV 预览格式切换">
+                <button
+                  type="button"
+                  className={`seg-btn${previewFormat === 'anki-csv' ? ' active' : ''}`}
+                  style={{ height: 25, fontSize: 12, padding: '0 9px' }}
+                  onClick={() => setPreviewFormat('anki-csv')}
+                >
+                  Anki 格式
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn${previewFormat === 'excel-csv' ? ' active' : ''}`}
+                  style={{ height: 25, fontSize: 12, padding: '0 9px' }}
+                  onClick={() => setPreviewFormat('excel-csv')}
+                >
+                  Excel 格式
+                </button>
+              </div>
               <button type="button" className="btn btn-sm" onClick={copyCsv}>
                 {copied ? '已复制' : '复制全文'}
               </button>
@@ -419,9 +626,13 @@ export function AnkiPanel({
             </div>
           </div>
           <pre className="csv-preview mono" data-testid="anki-csv-preview">
-            {data.csv.split('\n').slice(0, 24).join('\n')}
-            {data.csv.split('\n').length > 24
-              ? `\n…（共 ${data.cardCount} 张卡片，点击「导出 CSV」下载完整牌组文件）`
+            {data.csv
+              .replace(/^\uFEFF/, '')
+              .split(/\r?\n/)
+              .slice(0, 24)
+              .join('\n')}
+            {data.csv.split(/\r?\n/).length > 24
+              ? `\n…（共 ${data.cardCount} 张卡片，点击上方导出按钮下载完整文件）`
               : ''}
           </pre>
         </div>
@@ -431,7 +642,18 @@ export function AnkiPanel({
       {error && <div className="notice-strip notice-amber">{error}</div>}
 
       {!loading && data && filteredCards.length === 0 && (
-        <div className="surface-sheet muted">当前筛选条件下暂无闪卡。</div>
+        <div className="surface-sheet row-between">
+          <span className="muted">
+            {onlyUnmastered
+              ? '当前范围内全部习题均已标记为「已掌握」（0 张待复习卡）。'
+              : '当前筛选条件下暂无闪卡。'}
+          </span>
+          {onlyUnmastered && (
+            <button type="button" className="btn btn-sm" onClick={() => setOnlyUnmastered(false)}>
+              显示全部高信号闪卡
+            </button>
+          )}
+        </div>
       )}
 
       {!loading && data && viewMode === 'focus' && activeCard && activeParsed && (

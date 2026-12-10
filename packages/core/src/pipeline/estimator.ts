@@ -1,4 +1,5 @@
 import {
+  CHAPTER_LIMITS,
   FORMULA_DENSE_WARNING_TEXT,
   PROVIDER_PRESETS,
   SCAN_PAGE_WARNING_TEXT,
@@ -9,6 +10,7 @@ import { resolveEffectiveLlm, resolveEffectiveVlm } from '../storage/config-stor
 export interface EstimateOptions {
   trialMaxChapters?: number;
   trialMaxPages?: number;
+  exerciseBatchSize?: number;
 }
 
 const USD_TO_CNY_REF = 7.2;
@@ -29,6 +31,46 @@ export function selectTrialChapters(
 
 const round4 = (v: number) => Math.round(v * 10000) / 10000;
 
+function chapterBatchCount(ch: Chapter, batchSize: number): number {
+  if (ch.kind !== 'exercise') return 1;
+  const pages =
+    ch.pageStart && ch.pageEnd
+      ? ch.pageEnd - ch.pageStart + 1
+      : Math.max(1, ch.pdfSegmentIds.length);
+  return Math.max(1, Math.ceil(pages / batchSize));
+}
+
+function estimateChapterTokens(
+  chs: Chapter[],
+  charsPerToken: number,
+  batchSize: number,
+): {
+  inputTokens: number;
+  outputTokens: number;
+  exerciseChapters: number;
+  exerciseBatches: number;
+} {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let exerciseChapters = 0;
+  let exerciseBatches = 0;
+
+  for (const ch of chs) {
+    if (ch.kind === 'exercise') {
+      exerciseChapters++;
+      const batches = chapterBatchCount(ch, batchSize);
+      exerciseBatches += batches;
+      // Include cross-page lookahead overlap + 1.15x retry headroom
+      inputTokens += Math.ceil((ch.charCount / charsPerToken + batches * 1050) * 1.15);
+      outputTokens += Math.ceil(batches * 2800 * 1.15);
+    } else {
+      inputTokens += Math.ceil(ch.charCount / charsPerToken) + 950;
+      outputTokens += ch.charCount >= CHAPTER_LIMITS.longChapterCharThreshold ? 3200 : 2400;
+    }
+  }
+  return { inputTokens, outputTokens, exerciseChapters, exerciseBatches };
+}
+
 export function estimateCourseCost(
   course: Course,
   chapters: Chapter[],
@@ -39,6 +81,10 @@ export function estimateCourseCost(
   const vlm = resolveEffectiveVlm(config);
   const hasVlm = vlm !== null;
   const pricing = llm?.pricing ?? PROVIDER_PRESETS.deepseek.pricing;
+  const batchSize = Math.min(
+    CHAPTER_LIMITS.maxExerciseBatchPages,
+    Math.max(1, Math.round(opts?.exerciseBatchSize ?? CHAPTER_LIMITS.defaultExerciseBatchPages)),
+  );
   const rawImgPrice = vlm?.pricing.imagePerPage ?? pricing.imagePerPage;
   const vlmCurrency = vlm?.pricing.currency ?? pricing.currency;
   const currencyMismatch = hasVlm && vlmCurrency !== pricing.currency;
@@ -56,18 +102,32 @@ export function estimateCourseCost(
     if (src.kind !== 'pdf' || !src.pages) continue;
     totalPdfPages += src.pages.length;
     for (const p of src.pages) {
-      if (p.kind === 'scanned') detectedScanPages++;
-      else if (p.kind === 'formula_dense') detectedFormulaPages++;
-      else textPdfPages++;
+      if (p.ocrStatus === 'manual_override' || p.manualOverride) {
+        textPdfPages++;
+      } else if (p.kind === 'scanned') {
+        detectedScanPages++;
+      } else if (p.kind === 'formula_dense') {
+        detectedFormulaPages++;
+      } else {
+        textPdfPages++;
+      }
     }
   }
 
   const vlmPagesToProcess = hasVlm ? detectedScanPages + detectedFormulaPages : 0;
   const totalChars = course.sources.reduce((a, s) => a + s.charCount, 0);
   const estimatedChapters = Math.max(1, chapters.length);
-  const estimatedInputTokens =
-    Math.ceil(totalChars / pricing.charsPerToken) + estimatedChapters * 950;
-  const estimatedOutputTokens = estimatedChapters * 2400;
+
+  const fullTok = chapters.length
+    ? estimateChapterTokens(chapters, pricing.charsPerToken, batchSize)
+    : {
+        inputTokens: Math.ceil(totalChars / pricing.charsPerToken) + 950,
+        outputTokens: 2400,
+        exerciseChapters: 0,
+        exerciseBatches: 0,
+      };
+  const estimatedInputTokens = fullTok.inputTokens;
+  const estimatedOutputTokens = fullTok.outputTokens;
   const estimatedCost = round4(
     (estimatedInputTokens / 1e6) * pricing.inputPerMTok +
       (estimatedOutputTokens / 1e6) * pricing.outputPerMTok +
@@ -89,16 +149,19 @@ export function estimateCourseCost(
           ? a
           : a +
               src.pages.filter(
-                (p) => p.page >= c.pageStart! && p.page <= c.pageEnd! && p.kind !== 'text',
+                (p) =>
+                  p.page >= c.pageStart! &&
+                  p.page <= c.pageEnd! &&
+                  p.kind !== 'text' &&
+                  p.ocrStatus !== 'manual_override' &&
+                  !p.manualOverride,
               ).length;
       }, 0)
     : 0;
-  const trialIn =
-    Math.ceil(trialChs.reduce((a, c) => a + c.charCount, 0) / pricing.charsPerToken) +
-    trialChs.length * 950;
+  const trialTok = estimateChapterTokens(trialChs, pricing.charsPerToken, batchSize);
   const trialCost = round4(
-    (trialIn / 1e6) * pricing.inputPerMTok +
-      ((trialChs.length * 2400) / 1e6) * pricing.outputPerMTok +
+    (trialTok.inputTokens / 1e6) * pricing.inputPerMTok +
+      (trialTok.outputTokens / 1e6) * pricing.outputPerMTok +
       trialVlmPages * imgPriceInLlmCurrency,
   );
 
@@ -111,6 +174,11 @@ export function estimateCourseCost(
   if (!hasVlm && detectedFormulaPages > 0) {
     warnings.push(
       `检测到 ${detectedFormulaPages} 页公式/图表密集页：${FORMULA_DENSE_WARNING_TEXT}`,
+    );
+  }
+  if (fullTok.exerciseChapters > 0) {
+    warnings.push(
+      `检测到 ${fullTok.exerciseChapters} 个习题拆解章（预计分 ${fullTok.exerciseBatches} 批、每批 ${batchSize} 页无损提取原题，费用估算已含批处理与重试余量）。`,
     );
   }
   if (currencyMismatch) {
@@ -128,6 +196,8 @@ export function estimateCourseCost(
     vlmPagesToProcess,
     totalChars,
     estimatedChapters,
+    exerciseChapters: fullTok.exerciseChapters,
+    estimatedExerciseBatches: fullTok.exerciseBatches,
     estimatedInputTokens,
     estimatedOutputTokens,
     currency: pricing.currency,

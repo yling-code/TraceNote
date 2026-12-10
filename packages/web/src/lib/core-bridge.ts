@@ -4,7 +4,7 @@ import { NextResponse } from 'next/server';
 import { CourseNotesError, CourseNotesService, resolveDefaultDataDir } from '@course-notes/core';
 
 const g = globalThis as typeof globalThis & {
-  __cnSvc?: { dir: string; svc: CourseNotesService };
+  __cnSvc?: { dir: string; readOnly: boolean; svc: CourseNotesService };
   __cnBoot?: Map<string, Promise<void>>;
 };
 
@@ -37,8 +37,9 @@ export function readonlyDemoForbidden(): NextResponse | null {
 
 export function getService(): CourseNotesService {
   const dir = resolveWebDataDir();
-  if (!g.__cnSvc || g.__cnSvc.dir !== dir) {
-    g.__cnSvc = { dir, svc: new CourseNotesService({ dataDir: dir }) };
+  const readOnly = isReadOnlyDemoMode();
+  if (!g.__cnSvc || g.__cnSvc.dir !== dir || g.__cnSvc.readOnly !== readOnly) {
+    g.__cnSvc = { dir, readOnly, svc: new CourseNotesService({ dataDir: dir, readOnly }) };
   }
   return g.__cnSvc.svc;
 }
@@ -46,19 +47,21 @@ export function getService(): CourseNotesService {
 export async function ensureBootstrapped(): Promise<CourseNotesService> {
   const svc = getService();
   const dir = resolveWebDataDir();
+  const readOnly = isReadOnlyDemoMode();
+  const bootKey = `${dir}:${readOnly ? 'ro' : 'rw'}`;
   g.__cnBoot ??= new Map();
-  let pending = g.__cnBoot.get(dir);
+  let pending = g.__cnBoot.get(bootKey);
   if (!pending) {
     pending = (async () => {
       await svc.ensureDemoCourse();
-      if (!isReadOnlyDemoMode()) {
+      if (!readOnly) {
         await svc.resumeInterruptedJobs({ autoResume: true, awaitCompletion: false });
       }
     })().catch((err) => {
-      g.__cnBoot?.delete(dir);
+      g.__cnBoot?.delete(bootKey);
       throw err;
     });
-    g.__cnBoot.set(dir, pending);
+    g.__cnBoot.set(bootKey, pending);
   }
   await pending;
   return svc;

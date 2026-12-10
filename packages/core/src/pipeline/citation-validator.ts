@@ -122,9 +122,11 @@ function toCitation(entry: RefEntry, ctx: ChapterRefContext, isFormula: boolean)
   const quote = seg.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined;
   if (seg.kind === 'pdf_page') {
     const page = seg.page ?? seg.index + 1;
-    const visualVerified = ctx.vlmVerifiedPages
-      ? ctx.vlmVerifiedPages.has(`${entry.source.id}:${page}`)
-      : !ctx.pureTextMode;
+    const visualVerified = seg.isManualOverride
+      ? true
+      : ctx.vlmVerifiedPages
+        ? ctx.vlmVerifiedPages.has(`${entry.source.id}:${page}`)
+        : !ctx.pureTextMode;
     const confidence: ConfidenceLevel =
       seg.pageKind === 'scanned'
         ? visualVerified
