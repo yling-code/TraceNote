@@ -176,7 +176,8 @@ function verifyStandaloneRuntimeResolution(appDir) {
     'react/package.json',
     'react-dom/package.json',
     'zod/package.json',
-    '@course-notes/core/package.json',
+    '@course-notes/core',
+    '@course-notes/core/shared',
     'pdfjs-dist/legacy/build/pdf.mjs',
   ]) {
     assertInApp(serverReq, spec, `server:${spec}`);
