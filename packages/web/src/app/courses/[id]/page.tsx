@@ -1,0 +1,35 @@
+import { notFound } from 'next/navigation';
+import { CourseWorkspace } from '@/components/CourseWorkspace';
+import { ensureBootstrapped } from '@/lib/core-bridge';
+
+export const dynamic = 'force-dynamic';
+
+interface Props {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ tab?: string }>;
+}
+
+export default async function CourseDetailPage({ params, searchParams }: Props) {
+  const { id } = await params;
+  const { tab } = await searchParams;
+  const svc = await ensureBootstrapped();
+  const overview = await svc.getCourseOverview(id);
+  if (!overview) notFound();
+
+  const firstCh = overview.chapters[0]?.id;
+  const [initialDetail, jobs, capabilities] = await Promise.all([
+    firstCh ? svc.getChapterDetail(id, firstCh) : Promise.resolve(null),
+    svc.listJobs(id),
+    svc.checkCapabilities(),
+  ]);
+
+  return (
+    <CourseWorkspace
+      initialOverview={overview}
+      initialDetail={initialDetail}
+      initialJobs={jobs}
+      capabilities={capabilities}
+      initialTab={tab}
+    />
+  );
+}

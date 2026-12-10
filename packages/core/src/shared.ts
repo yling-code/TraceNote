@@ -1,0 +1,10 @@
+/**
+ * Browser-safe entrypoint (@course-notes/core/shared).
+ * MUST NEVER import Node built-ins (fs, path, crypto, child_process, etc.).
+ */
+export * from './types/constants.js';
+export * from './types/schemas.js';
+export * from './utils/citation-format.js';
+export * from './utils/csv.js';
+export * from './utils/json-repair.js';
+export * from './utils/text-utils.js';

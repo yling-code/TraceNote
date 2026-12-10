@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.next/
+packages/web/public/pdfjs/
+packages/web/next-env.d.ts
+coverage/
+data/
+data-*/
+.env
+.env.local
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db

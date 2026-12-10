@@ -1,0 +1,154 @@
+import { PROMPT_VERSION, SCHEMA_VERSION } from '../types/constants.js';
+import {
+  ChapterNotesJSONSchema, ChapterQuestionsArtifactSchema, LLMChapterOutputSchema,
+  type Chapter, type ChapterNotesJSON, type ChapterQuestionsArtifact,
+  type CourseModality, type LLMChapterOutput, type Question, type Segment, type Source, type UsageStats,
+} from '../types/schemas.js';
+import { sha256Hex } from '../storage/fs-store.js';
+import type { LLMProvider } from '../providers/types.js';
+import { formatTimestamp } from '../utils/citation-format.js';
+import { repairAndParseJson } from '../utils/json-repair.js';
+import { buildChapterRefContext, expandAndValidateRefs, validateSupplements, type ChapterRefContext } from './citation-validator.js';
+import { computeQuestionDedupeHash } from './question-deduper.js';
+
+export function computeChapterInputHash(params: {
+  chapter: Chapter; segments: Segment[]; providerModel: string; pureTextMode: boolean;
+}): string {
+  return sha256Hex(
+    JSON.stringify({
+      schemaVersion: SCHEMA_VERSION, promptVersion: PROMPT_VERSION, chapterId: params.chapter.id,
+      title: params.chapter.title, providerModel: params.providerModel, pureTextMode: params.pureTextMode,
+      alignment: params.chapter.alignment?.segmentIds ?? [],
+      segments: params.segments.map((s) => ({ id: s.id, pageKind: s.pageKind, text: s.text })),
+    }),
+    16,
+  );
+}
+
+/** Shared mapper used by both LLM generation and Demo Course seeding (zero duplication). */
+export function materializeChapterOutput(params: {
+  courseId: string; chapter: Chapter; parsed: LLMChapterOutput; ctx: ChapterRefContext;
+  inputHash: string; providerModel: string; usage: UsageStats; generatedAt?: string;
+}): { notes: ChapterNotesJSON; questionsArtifact: ChapterQuestionsArtifact } {
+  const { courseId, chapter, parsed, ctx, inputHash, providerModel, usage } = params;
+  const now = params.generatedAt ?? new Date().toISOString();
+  const cite = (refs: string[], isFormula = false) => expandAndValidateRefs(refs, ctx, { isFormula });
+
+  const notes = ChapterNotesJSONSchema.parse({
+    schemaVersion: SCHEMA_VERSION, promptVersion: PROMPT_VERSION, inputHash,
+    courseId, chapterId: chapter.id, chapterTitle: chapter.title,
+    generatedAt: now, providerModel, usage,
+    summary: {
+      overview: parsed.summary.overview,
+      keyTakeaways: parsed.summary.keyTakeaways.map((p) => ({ text: p.text, ...cite(p.refs) })),
+      examFocus: parsed.summary.examFocus.map((p) => ({ text: p.text, ...cite(p.refs) })),
+    },
+    formulas: parsed.formulas.map((f, i) => ({
+      id: `${chapter.id}_f${i + 1}`, name: f.name, latex: f.latex,
+      variables: f.variables, conditions: f.conditions, ...cite(f.refs, true),
+    })),
+    full: {
+      concepts: parsed.full.concepts.map((c) => ({ title: c.title, explanation: c.explanation, ...cite(c.refs) })),
+      derivations: parsed.full.derivations.map((d) => ({ title: d.title, steps: d.steps, ...cite(d.refs) })),
+      examples: parsed.full.examples.map((e) => ({ title: e.title, problem: e.problem, solution: e.solution, ...cite(e.refs) })),
+      pitfalls: parsed.full.pitfalls.map((p) => ({ text: p.text, ...cite(p.refs) })),
+    },
+    supplements: validateSupplements(parsed.supplements, ctx),
+    warnings: chapter.warnings.map((w) => w.message),
+  });
+
+  const questions: Question[] = parsed.questions.map((q, i) => ({
+    id: `${chapter.id}_q${i + 1}`, courseId, chapterId: chapter.id,
+    type: q.type, difficulty: q.difficulty, stem: q.stem,
+    options: q.type === 'choice' ? q.options : undefined,
+    answer: q.answer, explanation: q.explanation,
+    ...cite(q.refs, q.type === 'calculation'),
+    dedupeHash: computeQuestionDedupeHash(q.stem, q.answer),
+  }));
+
+  const questionsArtifact = ChapterQuestionsArtifactSchema.parse({
+    schemaVersion: SCHEMA_VERSION, inputHash, courseId, chapterId: chapter.id, generatedAt: now, questions,
+  });
+  return { notes, questionsArtifact };
+}
+
+const SYSTEM_PROMPT = [
+  '你是严谨的大学课程学习资料架构师。仅通过这一次调用输出合法 JSON，一次生成本章三层笔记与配套练习题。',
+  '1. 正文用「纯文本 + $...$ / $$...$$ LaTeX + \\n 换行」，JSON 字符串内反斜杠双写（如 \\\\frac）。',
+  '2. 每条内容必须填 refs 数组，且只能引用输入给定短号（如 ["P3"],["T002"],["§5"]），严禁编造编号。',
+  '3. supplements（老师口头补充）：仅当提供了对齐逐字稿且确为讲义所无的额外解释时输出，refs 只能引逐字稿短号；无对齐或无新增时必须返回 []。',
+  '4. 上限：keyTakeaways≤6, examFocus≤4, formulas≤8, concepts≤6, derivations≤3, examples≤3, pitfalls≤5, supplements≤4, questions 4-6 题（覆盖 choice/fill_blank/short_answer/calculation）。',
+  '5. JSON 键：summary{overview,keyTakeaways[{text,refs}],examFocus[{text,refs}]}, formulas[{name,latex,variables,conditions,refs}], full{concepts[{title,explanation,refs}],derivations[{title,steps,refs}],examples[{title,problem,solution,refs}],pitfalls[{text,refs}]}, supplements[{title,content,refs}], questions[{type,difficulty,stem,options,answer,explanation,refs}]。',
+].join('\n');
+
+function buildUserPrompt(ctx: ChapterRefContext): string {
+  const lines = [
+    `# 章节：${ctx.chapter.title}${ctx.chapter.parentTitle ? `（${ctx.chapter.parentTitle}）` : ''}`,
+    `模态：${ctx.modality}；模式：${ctx.pureTextMode ? '纯文本模式(无VLM)' : '多模态模式'}`,
+  ];
+  if (ctx.pdfRefs.length) {
+    lines.push('\n## PDF 原文（短号 P*）');
+    for (const ref of ctx.pdfRefs) {
+      const seg = ctx.refMap.get(ref.toUpperCase())!.segment;
+      lines.push(`[${ref}] ${seg.text.trim() || `[无文本层，类型=${seg.pageKind ?? 'scanned'}，勿编造]`}`);
+    }
+  }
+  const oralRefs = [...ctx.transcriptRefs, ...ctx.textRefs];
+  if (oralRefs.length) {
+    lines.push(ctx.modality === 'mixed' ? '\n## 已对齐课堂逐字稿（短号 T*/§*，可提炼讲义所无的口头补充）' : '\n## 逐字稿/文本（短号 T*/§*）');
+    for (const ref of oralRefs) {
+      const seg = ctx.refMap.get(ref.toUpperCase())!.segment;
+      lines.push(`[${ref}${seg.startSec !== undefined ? ` ${formatTimestamp(seg.startSec)}` : ''}] ${seg.text.trim()}`);
+    }
+  } else if (ctx.modality === 'mixed') {
+    lines.push('\n## 逐字稿对齐结果：未达阈值，supplements 必须返回 []。');
+  }
+  lines.push('\n请仅输出完整合法 JSON。');
+  return lines.join('\n');
+}
+
+export interface GenerateChapterResult {
+  notes: ChapterNotesJSON; questionsArtifact: ChapterQuestionsArtifact; attempts: number;
+}
+
+export async function generateChapterArtifacts(params: {
+  courseId: string; chapter: Chapter; modality: CourseModality; pureTextMode: boolean;
+  sources: Source[]; segmentMap: Map<string, Segment>; llm: LLMProvider;
+  jsonMode: 'json_object' | 'prompt_only'; maxOutputTokens: number; inputHash: string; signal?: AbortSignal;
+}): Promise<GenerateChapterResult> {
+  const ctx = buildChapterRefContext(params);
+  const baseUserPrompt = buildUserPrompt(ctx);
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const userPrompt = attempt === 1
+      ? baseUserPrompt
+      : `${baseUserPrompt}\n\n[重试提示] 上次输出失败（${String(lastError)}），请精简文本并输出完整闭合 JSON。`;
+
+    const res = await params.llm.completeJson({
+      systemPrompt: SYSTEM_PROMPT, userPrompt, jsonMode: params.jsonMode,
+      maxOutputTokens: params.maxOutputTokens, signal: params.signal,
+      meta: {
+        courseId: params.courseId, chapterId: params.chapter.id, chapterTitle: params.chapter.title,
+        hasAlignment: params.chapter.alignment !== null,
+        pdfRefs: ctx.pdfRefs, transcriptRefs: ctx.transcriptRefs, textRefs: ctx.textRefs,
+      },
+    });
+    if (res.finishReason === 'length') {
+      lastError = new Error('LLM 输出触发长度截断 (finish_reason=length)');
+      continue;
+    }
+    try {
+      const parsed = LLMChapterOutputSchema.parse(repairAndParseJson(res.content));
+      const materialized = materializeChapterOutput({
+        courseId: params.courseId, chapter: params.chapter, parsed, ctx,
+        inputHash: params.inputHash, providerModel: res.model,
+        usage: { inputTokens: res.inputTokens, outputTokens: res.outputTokens, estimatedCost: res.estimatedCost, currency: res.currency },
+      });
+      return { ...materialized, attempts: attempt };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw new Error(`章节 ${params.chapter.id}（${params.chapter.title}）单次结构化生成失败：${String(lastError)}`);
+}

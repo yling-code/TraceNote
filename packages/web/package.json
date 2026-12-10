@@ -1,0 +1,27 @@
+{
+  "name": "@course-notes/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "prepare-assets": "node scripts/copy-pdfjs.mjs",
+    "dev": "node scripts/copy-pdfjs.mjs && next dev -H 127.0.0.1 -p 3000",
+    "build": "node scripts/copy-pdfjs.mjs && next build",
+    "start": "next start -H 127.0.0.1 -p 3000",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@course-notes/core": "workspace:*",
+    "katex": "^0.16.22",
+    "next": "^15.5.0",
+    "pdfjs-dist": "4.10.38",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/katex": "^0.16.8",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0"
+  }
+}

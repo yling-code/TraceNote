@@ -1,0 +1,17 @@
+services:
+  course-notes:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: course-notes
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./data:/app/data
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - COURSE_NOTES_DATA_DIR=/app/data
+      - NODE_ENV=production
+    restart: unless-stopped

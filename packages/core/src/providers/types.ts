@@ -1,0 +1,55 @@
+import type { Currency } from '../types/schemas.js';
+
+export interface TextCompletionRequest {
+  systemPrompt: string;
+  userPrompt: string;
+  jsonMode: 'json_object' | 'prompt_only';
+  maxOutputTokens: number;
+  temperature?: number;
+  signal?: AbortSignal;
+  /** Optional metadata used by MockProvider / call ledger */
+  meta?: {
+    courseId: string;
+    chapterId: string;
+    chapterTitle: string;
+    hasAlignment: boolean;
+    pdfRefs: string[];
+    transcriptRefs: string[];
+    textRefs: string[];
+  };
+}
+
+export interface TextCompletionResponse {
+  content: string;
+  model: string;
+  finishReason: string;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedCost: number;
+  currency: Currency;
+}
+
+export interface VisionOcrRequest {
+  pngBuffer: Buffer;
+  page: number;
+  sourceId: string;
+  prompt?: string;
+  signal?: AbortSignal;
+}
+
+export interface VisionOcrResponse {
+  text: string;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface LLMProvider {
+  readonly modelName: string;
+  completeJson(req: TextCompletionRequest): Promise<TextCompletionResponse>;
+}
+
+export interface VLMProvider {
+  readonly modelName: string;
+  ocrPage(req: VisionOcrRequest): Promise<VisionOcrResponse>;
+}

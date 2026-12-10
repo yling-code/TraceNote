@@ -1,0 +1,75 @@
+import { sha256Hex } from '../storage/fs-store.js';
+import type { AnkiCard, ChapterNotesJSON, Question } from '../types/schemas.js';
+import { formatAnkiCsv } from '../utils/csv.js';
+import { normalizeForDedupe } from '../utils/text-utils.js';
+
+const TYPE_LABELS: Record<Question['type'], string> = {
+  choice: '选择题', fill_blank: '填空题', short_answer: '简答题', calculation: '计算题',
+};
+
+export function buildAnkiCards(params: {
+  courseId: string; notesList: ChapterNotesJSON[]; questions: Question[];
+}): AnkiCard[] {
+  const seen = new Set<string>();
+  const cards: AnkiCard[] = [];
+  const add = (c: Omit<AnkiCard, 'id' | 'dedupeHash'>) => {
+    const hash = sha256Hex(`${normalizeForDedupe(c.front)}|${normalizeForDedupe(c.back)}`, 16);
+    if (seen.has(hash)) return;
+    seen.add(hash);
+    cards.push({ ...c, id: `card_${hash.slice(0, 10)}`, dedupeHash: hash });
+  };
+
+  for (const n of params.notesList) {
+    const tag = n.chapterId;
+    for (const f of n.formulas) {
+      add({
+        courseId: params.courseId, chapterId: tag, kind: 'formula',
+        front: `[必背公式 · ${n.chapterTitle}]\n请写出「${f.name}」的数学表达式与适用条件。`,
+        back: `$$${f.latex}$$\n符号说明：${f.variables}${f.conditions ? `\n适用条件：${f.conditions}` : ''}`,
+        tags: ['course-notes', tag, 'formula'], citations: f.citations,
+      });
+    }
+    for (const c of n.full.concepts) {
+      add({
+        courseId: params.courseId, chapterId: tag, kind: 'concept',
+        front: `[核心概念 · ${n.chapterTitle}]\n请解释「${c.title}」。`,
+        back: c.explanation, tags: ['course-notes', tag, 'concept'], citations: c.citations,
+      });
+    }
+    n.summary.keyTakeaways.forEach((kp, i) => add({
+      courseId: params.courseId, chapterId: tag, kind: 'concept',
+      front: `[速览要点 ${i + 1} · ${n.chapterTitle}]\n本章第 ${i + 1} 条核心结论是什么？`,
+      back: kp.text, tags: ['course-notes', tag, 'summary'], citations: kp.citations,
+    }));
+    n.summary.examFocus.forEach((ef, i) => add({
+      courseId: params.courseId, chapterId: tag, kind: 'concept',
+      front: `[高频考点 ${i + 1} · ${n.chapterTitle}]\n考前必须确认的关键考点是什么？`,
+      back: ef.text, tags: ['course-notes', tag, 'exam-focus'], citations: ef.citations,
+    }));
+    n.full.pitfalls.forEach((pf, i) => add({
+      courseId: params.courseId, chapterId: tag, kind: 'pitfall',
+      front: `[易错点 ${i + 1} · ${n.chapterTitle}]\n做题时容易忽略什么陷阱？`,
+      back: pf.text, tags: ['course-notes', tag, 'pitfall'], citations: pf.citations,
+    }));
+    for (const sup of n.supplements) {
+      add({
+        courseId: params.courseId, chapterId: tag, kind: 'supplement',
+        front: `[课堂口头补充 · ${n.chapterTitle}]\n${sup.title}`,
+        back: sup.content, tags: ['course-notes', tag, 'supplement'], citations: sup.citations,
+      });
+    }
+  }
+
+  for (const q of params.questions) {
+    add({
+      courseId: params.courseId, chapterId: q.chapterId, kind: 'question',
+      front: `[${TYPE_LABELS[q.type]} · ${q.difficulty}]\n${q.stem}${q.options?.length ? `\n${q.options.join('\n')}` : ''}`,
+      back: `答案：${q.answer}\n解析：${q.explanation}`,
+      tags: ['course-notes', q.chapterId, 'question', q.type], citations: q.citations,
+    });
+  }
+  return cards;
+}
+
+export const exportCardsToAnkiCsv = (cards: AnkiCard[], deckName: string): string =>
+  formatAnkiCsv(cards, deckName);

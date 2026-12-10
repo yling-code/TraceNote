@@ -1,0 +1,387 @@
+import { z } from 'zod';
+import { SCHEMA_VERSION } from './constants.js';
+
+export const CurrencySchema = z.enum(['CNY', 'USD']);
+export const ProviderPresetSchema = z.enum(['deepseek', 'qwen', 'gemini', 'openai', 'custom']);
+export const CourseModalitySchema = z.enum(['pdf_only', 'transcript_only', 'mixed']);
+export const CourseStatusSchema = z.enum(['draft', 'ingesting', 'estimated', 'building', 'partial', 'ready', 'failed']);
+export const SourceKindSchema = z.enum(['pdf', 'srt', 'vtt', 'md', 'txt', 'pasted_text']);
+export const PageKindSchema = z.enum(['text', 'scanned', 'formula_dense']);
+export const CitationKindSchema = z.enum(['pdf', 'transcript', 'text', 'inferred']);
+export const ConfidenceLevelSchema = z.enum(['high', 'medium', 'low']);
+export const QuestionTypeSchema = z.enum(['choice', 'fill_blank', 'short_answer', 'calculation']);
+export const DifficultyLevelSchema = z.enum(['easy', 'medium', 'hard']);
+export const JobTypeSchema = z.enum(['ingest', 'build']);
+export const JobStageSchema = z.enum(['parse', 'chapterize', 'align', 'estimate', 'vlm_ocr', 'generate_chapters', 'build_anki']);
+export const JobStatusSchema = z.enum(['queued', 'running', 'interrupted', 'cancelled', 'failed', 'completed']);
+export const BuildModeSchema = z.enum(['trial', 'full']);
+
+export const ProviderPricingSchema = z.object({
+  inputPerMTok: z.number().nonnegative().default(2.0),
+  outputPerMTok: z.number().nonnegative().default(8.0),
+  imagePerPage: z.number().nonnegative().default(0.015),
+  currency: CurrencySchema.default('CNY'),
+  charsPerToken: z.number().positive().default(1.6),
+});
+
+export const ProviderConfigSchema = z.object({
+  preset: ProviderPresetSchema.default('custom'),
+  baseUrl: z.string().min(1),
+  apiKey: z.string().default(''),
+  model: z.string().min(1),
+  supportsVision: z.boolean().default(false),
+  jsonMode: z.enum(['json_object', 'prompt_only']).default('json_object'),
+  maxOutputTokens: z.number().int().min(1024).max(16384).default(6144),
+  timeoutMs: z.number().int().min(5_000).max(300_000).default(90_000),
+  concurrency: z.number().int().min(1).max(6).default(2),
+  pricing: ProviderPricingSchema.default({}),
+});
+
+export const AppConfigSchema = z.object({
+  llm: ProviderConfigSchema.nullable().default(null),
+  vlm: z.union([ProviderConfigSchema, z.literal('same')]).nullable().default(null),
+  pdftoppmPath: z.string().optional(),
+});
+
+export const CapabilitiesSchema = z.object({
+  hasTextLLM: z.boolean(),
+  hasVLM: z.boolean(),
+  hasPdftoppm: z.boolean(),
+  mode: z.enum(['unconfigured', 'text_only', 'multimodal']),
+  llmModel: z.string().optional(),
+  vlmModel: z.string().optional(),
+  pdftoppmHint: z.string().optional(),
+});
+
+export const ScanPageWarningSchema = z.object({
+  sourceId: z.string(),
+  sourceName: z.string(),
+  page: z.number().int().positive(),
+  kind: z.enum(['scanned', 'formula_dense']),
+  reason: z.enum(['scanned_no_vlm', 'formula_no_vlm', 'vlm_failed', 'pdftoppm_missing']),
+  message: z.string(),
+});
+
+export const PdfPageMetaSchema = z.object({
+  page: z.number().int().positive(),
+  kind: PageKindSchema,
+  charCount: z.number().int().nonnegative(),
+  imageOpCount: z.number().int().nonnegative(),
+  mathSymbolCount: z.number().int().nonnegative(),
+  garbledCount: z.number().int().nonnegative().default(0),
+  ocrStatus: z.enum(['not_needed', 'vlm_done', 'skipped_no_vlm', 'vlm_failed']).default('not_needed'),
+  warning: z.string().optional(),
+});
+
+export const PdfOutlineItemSchema = z.object({
+  title: z.string().min(1),
+  page: z.number().int().positive(),
+  level: z.number().int().nonnegative(),
+});
+
+export const SourceSchema = z.object({
+  id: z.string(),
+  courseId: z.string(),
+  order: z.number().int().nonnegative().default(0),
+  kind: SourceKindSchema,
+  name: z.string(),
+  relativePath: z.string(),
+  byteSize: z.number().int().nonnegative(),
+  sha256: z.string(),
+  pageCount: z.number().int().nonnegative().optional(),
+  pages: z.array(PdfPageMetaSchema).optional(),
+  outline: z.array(PdfOutlineItemSchema).optional(),
+  hasTimestamps: z.boolean().optional(),
+  durationSec: z.number().nonnegative().optional(),
+  paragraphCount: z.number().int().nonnegative().optional(),
+  charCount: z.number().int().nonnegative(),
+  createdAt: z.string(),
+});
+
+export const SegmentSchema = z.object({
+  id: z.string(),
+  sourceId: z.string(),
+  kind: z.enum(['pdf_page', 'transcript_cue', 'text_paragraph']),
+  index: z.number().int().nonnegative(),
+  text: z.string(),
+  page: z.number().int().positive().optional(),
+  pageKind: PageKindSchema.optional(),
+  startSec: z.number().nonnegative().optional(),
+  endSec: z.number().nonnegative().optional(),
+  paragraphIndex: z.number().int().positive().optional(),
+  headingCandidates: z.array(z.string()).optional(),
+  warning: z.string().optional(),
+});
+
+export const CostEstimateSchema = z.object({
+  totalPdfPages: z.number().int().nonnegative(),
+  textPdfPages: z.number().int().nonnegative(),
+  detectedScanPages: z.number().int().nonnegative(),
+  detectedFormulaPages: z.number().int().nonnegative(),
+  vlmPagesToProcess: z.number().int().nonnegative(),
+  totalChars: z.number().int().nonnegative(),
+  estimatedChapters: z.number().int().nonnegative(),
+  estimatedInputTokens: z.number().int().nonnegative(),
+  estimatedOutputTokens: z.number().int().nonnegative(),
+  currency: CurrencySchema,
+  estimatedCost: z.number().nonnegative(),
+  pricingAssumption: z.string(),
+  trialScope: z.object({
+    chapters: z.number().int().nonnegative(),
+    pages: z.number().int().nonnegative(),
+    vlmPages: z.number().int().nonnegative(),
+    estimatedCost: z.number().nonnegative(),
+  }),
+  mode: z.enum(['text_only', 'multimodal']),
+  warnings: z.array(z.string()),
+});
+
+export const CourseSchema = z.object({
+  id: z.string(),
+  title: z.string().min(1),
+  description: z.string().optional(),
+  isDemo: z.boolean().default(false),
+  modality: CourseModalitySchema,
+  status: CourseStatusSchema,
+  sources: z.array(SourceSchema),
+  scanWarnings: z.array(ScanPageWarningSchema).default([]),
+  estimate: CostEstimateSchema.optional(),
+  latestJobId: z.string().optional(),
+  stats: z.object({
+    chapterCount: z.number().int().nonnegative().default(0),
+    completedChapterCount: z.number().int().nonnegative().default(0),
+    questionCount: z.number().int().nonnegative().default(0),
+    ankiCardCount: z.number().int().nonnegative().default(0),
+  }),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const CitationSchema = z.object({
+  kind: CitationKindSchema,
+  label: z.string(),
+  sourceId: z.string().optional(),
+  segmentId: z.string().optional(),
+  page: z.number().int().positive().optional(),
+  startSec: z.number().nonnegative().optional(),
+  endSec: z.number().nonnegative().optional(),
+  paragraphIndex: z.number().int().positive().optional(),
+  quote: z.string().optional(),
+  confidence: ConfidenceLevelSchema,
+});
+
+const TimeRangeSchema = z.object({ startSec: z.number(), endSec: z.number() });
+const ParaRangeSchema = z.object({ start: z.number().int(), end: z.number().int() });
+
+export const AlignmentEvidenceSchema = z.object({
+  matchedKeywords: z.array(z.string()),
+  titleMatched: z.boolean(),
+  score: z.number().min(0).max(1),
+  timeRange: TimeRangeSchema.optional(),
+  paragraphRange: ParaRangeSchema.optional(),
+  segmentIds: z.array(z.string()),
+  reason: z.string(),
+});
+
+export const ChapterSchema = z.object({
+  id: z.string(),
+  courseId: z.string(),
+  index: z.number().int().positive(),
+  title: z.string(),
+  parentTitle: z.string().optional(),
+  level: z.number().int().nonnegative().default(0),
+  origin: z.enum(['pdf_outline', 'pdf_heading', 'semantic_chunk']),
+  pdfSourceId: z.string().optional(),
+  pageStart: z.number().int().positive().optional(),
+  pageEnd: z.number().int().positive().optional(),
+  pdfSegmentIds: z.array(z.string()).default([]),
+  transcriptSourceId: z.string().optional(),
+  transcriptSegmentIds: z.array(z.string()).default([]),
+  alignment: AlignmentEvidenceSchema.nullable().default(null),
+  charCount: z.number().int().nonnegative().default(0),
+  warnings: z.array(ScanPageWarningSchema).default([]),
+});
+
+const CitedBase = {
+  citations: z.array(CitationSchema),
+  inferred: z.boolean(),
+  confidence: ConfidenceLevelSchema,
+};
+
+export const CitedPointSchema = z.object({ text: z.string(), ...CitedBase });
+export const FormulaItemSchema = z.object({
+  id: z.string(), name: z.string(), latex: z.string(), variables: z.string(), conditions: z.string().optional(), ...CitedBase,
+});
+export const ConceptBlockSchema = z.object({ title: z.string(), explanation: z.string(), ...CitedBase });
+export const DerivationBlockSchema = z.object({ title: z.string(), steps: z.array(z.string()), ...CitedBase });
+export const ExampleBlockSchema = z.object({ title: z.string(), problem: z.string(), solution: z.string(), ...CitedBase });
+export const SupplementItemSchema = z.object({
+  title: z.string(),
+  content: z.string(),
+  citations: z.array(CitationSchema).min(1),
+  evidence: z.object({
+    matchedKeywords: z.array(z.string()),
+    timeRange: TimeRangeSchema.optional(),
+    paragraphRange: ParaRangeSchema.optional(),
+    transcriptExcerpt: z.string(),
+  }),
+  confidence: ConfidenceLevelSchema,
+});
+
+export const UsageStatsSchema = z.object({
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  estimatedCost: z.number().nonnegative(),
+  currency: CurrencySchema,
+});
+
+export const ChapterNotesJSONSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  promptVersion: z.string(),
+  inputHash: z.string(),
+  courseId: z.string(),
+  chapterId: z.string(),
+  chapterTitle: z.string(),
+  generatedAt: z.string(),
+  providerModel: z.string(),
+  usage: UsageStatsSchema,
+  summary: z.object({
+    overview: z.string(),
+    keyTakeaways: z.array(CitedPointSchema),
+    examFocus: z.array(CitedPointSchema),
+  }),
+  formulas: z.array(FormulaItemSchema),
+  full: z.object({
+    concepts: z.array(ConceptBlockSchema),
+    derivations: z.array(DerivationBlockSchema),
+    examples: z.array(ExampleBlockSchema),
+    pitfalls: z.array(CitedPointSchema),
+  }),
+  supplements: z.array(SupplementItemSchema),
+  warnings: z.array(z.string()),
+});
+
+export const QuestionSchema = z.object({
+  id: z.string(), courseId: z.string(), chapterId: z.string(),
+  type: QuestionTypeSchema, difficulty: DifficultyLevelSchema,
+  stem: z.string(), options: z.array(z.string()).optional(),
+  answer: z.string(), explanation: z.string(), ...CitedBase, dedupeHash: z.string(),
+});
+
+export const ChapterQuestionsArtifactSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  inputHash: z.string(), courseId: z.string(), chapterId: z.string(),
+  generatedAt: z.string(), questions: z.array(QuestionSchema),
+});
+
+export const VlmPageArtifactSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  inputHash: z.string(), sourceId: z.string(), page: z.number().int().positive(),
+  providerModel: z.string(), text: z.string(), createdAt: z.string(),
+});
+
+export const AnkiCardSchema = z.object({
+  id: z.string(), courseId: z.string(), chapterId: z.string(),
+  kind: z.enum(['formula', 'concept', 'pitfall', 'question', 'supplement']),
+  front: z.string(), back: z.string(), tags: z.array(z.string()),
+  citations: z.array(CitationSchema), dedupeHash: z.string(),
+});
+
+const Refs = z.array(z.string()).default([]);
+export const LLMChapterOutputSchema = z.object({
+  summary: z.object({
+    overview: z.string().min(1),
+    keyTakeaways: z.array(z.object({ text: z.string().min(1), refs: Refs })).transform((a) => a.slice(0, 6)),
+    examFocus: z.array(z.object({ text: z.string().min(1), refs: Refs })).default([]).transform((a) => a.slice(0, 4)),
+  }),
+  formulas: z
+    .array(z.object({ name: z.string().min(1), latex: z.string().min(1), variables: z.string().default(''), conditions: z.string().optional(), refs: Refs }))
+    .default([]).transform((a) => a.slice(0, 8)),
+  full: z.object({
+    concepts: z.array(z.object({ title: z.string().min(1), explanation: z.string().min(1), refs: Refs })).default([]).transform((a) => a.slice(0, 6)),
+    derivations: z.array(z.object({ title: z.string().min(1), steps: z.array(z.string().min(1)).min(1), refs: Refs })).default([]).transform((a) => a.slice(0, 3)),
+    examples: z.array(z.object({ title: z.string().min(1), problem: z.string().min(1), solution: z.string().min(1), refs: Refs })).default([]).transform((a) => a.slice(0, 3)),
+    pitfalls: z.array(z.object({ text: z.string().min(1), refs: Refs })).default([]).transform((a) => a.slice(0, 5)),
+  }),
+  supplements: z.array(z.object({ title: z.string().min(1), content: z.string().min(1), refs: Refs })).default([]).transform((a) => a.slice(0, 4)),
+  questions: z
+    .array(z.object({
+      type: QuestionTypeSchema, difficulty: DifficultyLevelSchema.default('medium'),
+      stem: z.string().min(1), options: z.array(z.string()).optional(),
+      answer: z.string().min(1), explanation: z.string().min(1), refs: Refs,
+    }))
+    .default([]).transform((a) => a.slice(0, 6)),
+});
+
+export const JobStageStateSchema = z.object({
+  stage: JobStageSchema,
+  status: z.enum(['pending', 'running', 'completed', 'skipped', 'failed']),
+  totalUnits: z.number().int().nonnegative(),
+  completedUnits: z.number().int().nonnegative(),
+  startedAt: z.string().optional(),
+  finishedAt: z.string().optional(),
+  error: z.string().optional(),
+});
+
+export const JobLogEntrySchema = z.object({
+  at: z.string(), level: z.enum(['info', 'warn', 'error']),
+  stage: JobStageSchema.optional(), message: z.string(),
+});
+
+export const JobSchema = z.object({
+  id: z.string(), courseId: z.string(), type: JobTypeSchema,
+  mode: BuildModeSchema.default('full'), useMock: z.boolean().default(false),
+  trialConfig: z.object({ maxChapters: z.number().int().positive().default(1), maxPages: z.number().int().positive().optional() }).optional(),
+  targetChapterIds: z.array(z.string()).default([]),
+  status: JobStatusSchema, currentStage: JobStageSchema,
+  progressPercent: z.number().min(0).max(100),
+  stages: z.array(JobStageStateSchema),
+  failedUnits: z.array(z.object({ unitKey: z.string(), stage: JobStageSchema, error: z.string() })),
+  bootId: z.string().optional(), heartbeatAt: z.string().optional(),
+  createdAt: z.string(), updatedAt: z.string(), finishedAt: z.string().optional(),
+});
+
+export type Currency = z.infer<typeof CurrencySchema>;
+export type ProviderPreset = z.infer<typeof ProviderPresetSchema>;
+export type ProviderPricing = z.infer<typeof ProviderPricingSchema>;
+export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
+export type AppConfig = z.infer<typeof AppConfigSchema>;
+export type Capabilities = z.infer<typeof CapabilitiesSchema>;
+export type CourseModality = z.infer<typeof CourseModalitySchema>;
+export type CourseStatus = z.infer<typeof CourseStatusSchema>;
+export type SourceKind = z.infer<typeof SourceKindSchema>;
+export type PageKind = z.infer<typeof PageKindSchema>;
+export type ScanPageWarning = z.infer<typeof ScanPageWarningSchema>;
+export type PdfPageMeta = z.infer<typeof PdfPageMetaSchema>;
+export type PdfOutlineItem = z.infer<typeof PdfOutlineItemSchema>;
+export type Source = z.infer<typeof SourceSchema>;
+export type Segment = z.infer<typeof SegmentSchema>;
+export type CostEstimate = z.infer<typeof CostEstimateSchema>;
+export type Course = z.infer<typeof CourseSchema>;
+export type CitationKind = z.infer<typeof CitationKindSchema>;
+export type ConfidenceLevel = z.infer<typeof ConfidenceLevelSchema>;
+export type Citation = z.infer<typeof CitationSchema>;
+export type AlignmentEvidence = z.infer<typeof AlignmentEvidenceSchema>;
+export type Chapter = z.infer<typeof ChapterSchema>;
+export type CitedPoint = z.infer<typeof CitedPointSchema>;
+export type FormulaItem = z.infer<typeof FormulaItemSchema>;
+export type ConceptBlock = z.infer<typeof ConceptBlockSchema>;
+export type DerivationBlock = z.infer<typeof DerivationBlockSchema>;
+export type ExampleBlock = z.infer<typeof ExampleBlockSchema>;
+export type SupplementItem = z.infer<typeof SupplementItemSchema>;
+export type UsageStats = z.infer<typeof UsageStatsSchema>;
+export type ChapterNotesJSON = z.infer<typeof ChapterNotesJSONSchema>;
+export type QuestionType = z.infer<typeof QuestionTypeSchema>;
+export type DifficultyLevel = z.infer<typeof DifficultyLevelSchema>;
+export type Question = z.infer<typeof QuestionSchema>;
+export type ChapterQuestionsArtifact = z.infer<typeof ChapterQuestionsArtifactSchema>;
+export type VlmPageArtifact = z.infer<typeof VlmPageArtifactSchema>;
+export type AnkiCard = z.infer<typeof AnkiCardSchema>;
+export type LLMChapterOutput = z.infer<typeof LLMChapterOutputSchema>;
+export type JobType = z.infer<typeof JobTypeSchema>;
+export type JobStage = z.infer<typeof JobStageSchema>;
+export type JobStatus = z.infer<typeof JobStatusSchema>;
+export type BuildMode = z.infer<typeof BuildModeSchema>;
+export type JobStageState = z.infer<typeof JobStageStateSchema>;
+export type JobLogEntry = z.infer<typeof JobLogEntrySchema>;
+export type Job = z.infer<typeof JobSchema>;
