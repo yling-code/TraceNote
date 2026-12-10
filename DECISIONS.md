@@ -61,4 +61,8 @@
 ## D-11：内置示例课策略与源码行数统计口径
 - **决策**：
   - 内置示例课（《高等数学核心专题：微分中值定理与泰勒展开》，`crs_demo_calculus`，只读不可重复触发构建）的 PDF 由纯 TS PDF 生成器确定性构建（含目录书签、中英公式文本与 1 页真实光栅扫描页），笔记/题库/卡片使用手写高质量预生成结构化数据，并由自动化单元测试断言所有非推断引用 100% 能在生成的 PDF 与逐字稿中反查命中。
-  - **源码行数统计口径**（由 `scripts/count-loc.mjs` 强制度量）：计入 `packages/*/src/**/*.{ts,tsx,css}`、`packages/*/tests/**/*.ts`、`scripts/*.{mjs,ts}`、`一键启动.bat`、`Dockerfile`、`docker-compose.yml`；排除 `node_modules`、`dist`、`.next`、锁文件、`fixtures`、`demo-data.ts`（手写示例课程内容数据）、`docs/`、运行产物 `data/`。总硬上限 7,000 行。
+  - **源码行数统计口径**（由 `scripts/count-loc.mjs` 强制度量）：计入 `packages/*/src/**/*.{ts,tsx,css}`、`packages/*/tests/**/*.ts`、`scripts/*.{mjs,ts}`、`一键启动.bat`、`Dockerfile`、`docker-compose.yml`；排除 `node_modules`、`dist`、`.next`、锁文件、`fixtures`、`demo-data.ts`（手写示例课程内容数据）、`docs/`、运行产物 `data/`。~~总硬上限 7,000 行。~~（已由下方 **D-12** 废止）
+
+## D-12：废止 7,000 行硬上限，恢复标准 Prettier 格式与全量透明统计（v0.1.1 修订）
+- **决策**：废止 D-11 中的「7,000 行硬上限」；全仓恢复标准 `.prettierrc`（`printWidth: 100`）并通过 `pnpm format:check` 强制门禁；`scripts/count-loc.mjs` 不再做任何隐藏排除，分项透明打印生产源码、内置示例静态数据与测试/夹具的真实 LOC / SLOC。
+- **原因**：在完成 C1–L3 终审修复、全套回归测试与 TraceNote Web UI 重构后，强守 7,000 行人为红线只会导致删注释、挤压单行等损害可维护性的反模式；保持可读性与测试完备度远优于凑行数指标。
