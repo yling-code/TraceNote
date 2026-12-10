@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getService, jsonError } from '@/lib/core-bridge';
+import { ensureBootstrapped, jsonError } from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 type Ctx = { params: Promise<{ id: string }> };
@@ -10,7 +10,7 @@ export async function GET(req: Request, ctx: Ctx): Promise<Response> {
     const url = new URL(req.url);
     const chapterId = url.searchParams.get('chapterId')?.trim() || undefined;
     const preview = url.searchParams.get('preview') === '1';
-    const svc = getService();
+    const svc = await ensureBootstrapped();
     const res = await svc.exportAnkiCsv(id, { chapterId, writeFile: false });
     if (preview) {
       const cards = await svc.getCourseAnkiCards(id, chapterId);

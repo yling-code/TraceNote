@@ -13,7 +13,7 @@ import {
 } from '@/app/api/courses/[id]/route';
 import { GET as getCourseFile } from '@/app/api/courses/[id]/files/[sourceId]/route';
 import { GET as getAnkiExport } from '@/app/api/courses/[id]/export/route';
-import { GET as getJob } from '@/app/api/jobs/[jobId]/route';
+import { GET as getJob, POST as postJob } from '@/app/api/jobs/[jobId]/route';
 
 describe('packages/web thin API routes (delegating strictly to @course-notes/core)', () => {
   let tmpDir = '';
@@ -154,9 +154,81 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
     expect(cfg.config.llm.apiKey).toContain('****');
 
     const delRes = await deleteCourse(
-      new Request(`http://localhost/api/courses/${created.course.id}`),
+      new Request(`http://localhost/api/courses/${created.course.id}`, { method: 'DELETE' }),
       { params: Promise.resolve({ id: created.course.id }) },
     );
     expect(delRes.status).toBe(200);
+  });
+
+  it('enforces COURSE_NOTES_READONLY_DEMO=1 (allows demo reads, blocks all write endpoints with 403)', async () => {
+    const prevFlag = process.env.COURSE_NOTES_READONLY_DEMO;
+    process.env.COURSE_NOTES_READONLY_DEMO = '1';
+    try {
+      const hRes = await getHealth();
+      expect(hRes.status).toBe(200);
+      const h = (await hRes.json()) as { ok: boolean; readOnlyDemo: boolean };
+      expect(h.ok).toBe(true);
+      expect(h.readOnlyDemo).toBe(true);
+
+      const listRes = await listCourses();
+      expect(listRes.status).toBe(200);
+      const list = (await listRes.json()) as { courses: Array<{ id: string; isDemo: boolean }> };
+      expect(list.courses.length).toBeGreaterThanOrEqual(1);
+      expect(list.courses.every((c) => c.isDemo)).toBe(true);
+
+      const expRes = await getAnkiExport(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/export`),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+      );
+      expect(expRes.status).toBe(200);
+
+      const blockedCreate = await createCourse(
+        new Request('http://localhost/api/courses', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: 'Blocked', pastedText: 'test' }),
+        }),
+      );
+      expect(blockedCreate.status).toBe(403);
+      expect(((await blockedCreate.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+
+      const blockedBuild = await postCourseAction(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'build', useMock: true }),
+        }),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+      );
+      expect(blockedBuild.status).toBe(403);
+
+      const blockedDelete = await deleteCourse(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}`, { method: 'DELETE' }),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+      );
+      expect(blockedDelete.status).toBe(403);
+
+      const blockedPut = await putConfig(
+        new Request('http://localhost/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ vlm: null }),
+        }),
+      );
+      expect(blockedPut.status).toBe(403);
+
+      const blockedJob = await postJob(
+        new Request('http://localhost/api/jobs/job_fake', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'cancel' }),
+        }),
+        { params: Promise.resolve({ jobId: 'job_fake' }) },
+      );
+      expect(blockedJob.status).toBe(403);
+    } finally {
+      if (prevFlag === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
+      else process.env.COURSE_NOTES_READONLY_DEMO = prevFlag;
+    }
   });
 });

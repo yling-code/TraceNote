@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import './globals.css';
 import { TopNav } from '@/components/TopNav';
-import { ensureBootstrapped } from '@/lib/core-bridge';
+import { ensureBootstrapped, isReadOnlyDemoMode } from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 
@@ -16,6 +16,7 @@ const themeInitScript = `try{const t=localStorage.getItem('cn_theme');if(t==='da
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
   const svc = await ensureBootstrapped();
   const capabilities = await svc.checkCapabilities();
+  const readOnlyDemo = isReadOnlyDemoMode();
 
   return (
     <html lang="zh-CN" suppressHydrationWarning>
@@ -27,6 +28,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
           mode={capabilities.mode}
           llmModel={capabilities.llmModel}
           vlmModel={capabilities.vlmModel}
+          readOnlyDemo={readOnlyDemo}
         />
         <main>{children}</main>
       </body>

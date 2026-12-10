@@ -1,18 +1,28 @@
 import { NextResponse } from 'next/server';
 import type { CreateSourceFileInput } from '@course-notes/core';
-import { ensureBootstrapped, getService, jsonError } from '@/lib/core-bridge';
+import {
+  ensureBootstrapped,
+  getService,
+  isReadOnlyDemoMode,
+  jsonError,
+  readonlyDemoForbidden,
+} from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(): Promise<NextResponse> {
   try {
-    return NextResponse.json({ courses: await (await ensureBootstrapped()).listCourses() });
+    const all = await (await ensureBootstrapped()).listCourses();
+    const courses = isReadOnlyDemoMode() ? all.filter((c) => c.isDemo) : all;
+    return NextResponse.json({ courses });
   } catch (err) {
     return jsonError(err);
   }
 }
 
 export async function POST(req: Request): Promise<NextResponse> {
+  const blocked = readonlyDemoForbidden();
+  if (blocked) return blocked;
   try {
     const svc = getService();
     let title = '',

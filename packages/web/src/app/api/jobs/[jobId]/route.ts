@@ -1,5 +1,10 @@
 import { NextResponse } from 'next/server';
-import { getService, jsonError } from '@/lib/core-bridge';
+import {
+  ensureBootstrapped,
+  getService,
+  jsonError,
+  readonlyDemoForbidden,
+} from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 type Ctx = { params: Promise<{ jobId: string }> };
@@ -7,7 +12,7 @@ type Ctx = { params: Promise<{ jobId: string }> };
 export async function GET(_req: Request, ctx: Ctx): Promise<NextResponse> {
   try {
     const { jobId } = await ctx.params;
-    const svc = getService();
+    const svc = await ensureBootstrapped();
     const job = await svc.getJob(jobId);
     if (!job) return NextResponse.json({ error: `任务不存在：${jobId}` }, { status: 404 });
     return NextResponse.json({ job, logs: await svc.getJobLogs(jobId, job.courseId, 100) });
@@ -17,6 +22,8 @@ export async function GET(_req: Request, ctx: Ctx): Promise<NextResponse> {
 }
 
 export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
+  const blocked = readonlyDemoForbidden();
+  if (blocked) return blocked;
   try {
     const { jobId } = await ctx.params;
     const svc = getService();

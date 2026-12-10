@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "prepare-assets": "node scripts/copy-pdfjs.mjs",
     "dev": "node scripts/copy-pdfjs.mjs && next dev -H 127.0.0.1 -p 3000",

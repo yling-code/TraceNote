@@ -1,5 +1,10 @@
 import { NextResponse } from 'next/server';
-import { getService, jsonError } from '@/lib/core-bridge';
+import {
+  ensureBootstrapped,
+  getService,
+  jsonError,
+  readonlyDemoForbidden,
+} from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 type Ctx = { params: Promise<{ id: string }> };
@@ -7,7 +12,7 @@ type Ctx = { params: Promise<{ id: string }> };
 export async function GET(req: Request, ctx: Ctx): Promise<NextResponse> {
   try {
     const { id } = await ctx.params;
-    const svc = getService();
+    const svc = await ensureBootstrapped();
     const sp = new URL(req.url).searchParams;
     const view = sp.get('view');
     if (view === 'chapter') {
@@ -41,6 +46,8 @@ export async function GET(req: Request, ctx: Ctx): Promise<NextResponse> {
 }
 
 export async function DELETE(_req: Request, ctx: Ctx): Promise<NextResponse> {
+  const blocked = readonlyDemoForbidden();
+  if (blocked) return blocked;
   try {
     const { id } = await ctx.params;
     return (await getService().deleteCourse(id))
@@ -52,6 +59,8 @@ export async function DELETE(_req: Request, ctx: Ctx): Promise<NextResponse> {
 }
 
 export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
+  const blocked = readonlyDemoForbidden();
+  if (blocked) return blocked;
   try {
     const { id } = await ctx.params;
     const svc = getService();

@@ -1,23 +1,31 @@
 import { NextResponse } from 'next/server';
 import type { AppConfig } from '@course-notes/core/shared';
-import { getService, jsonError } from '@/lib/core-bridge';
+import {
+  ensureBootstrapped,
+  getService,
+  isReadOnlyDemoMode,
+  jsonError,
+  readonlyDemoForbidden,
+} from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(): Promise<NextResponse> {
   try {
-    const svc = getService();
+    const svc = await ensureBootstrapped();
     const [config, capabilities] = await Promise.all([
       svc.getMaskedConfig(),
       svc.checkCapabilities(),
     ]);
-    return NextResponse.json({ config, capabilities });
+    return NextResponse.json({ config, capabilities, readOnlyDemo: isReadOnlyDemoMode() });
   } catch (err) {
     return jsonError(err);
   }
 }
 
 export async function PUT(req: Request): Promise<NextResponse> {
+  const blocked = readonlyDemoForbidden();
+  if (blocked) return blocked;
   try {
     const svc = getService();
     const patch = (await req.json()) as Partial<AppConfig>;

@@ -1,3 +1,5 @@
+import os from 'node:os';
+import path from 'node:path';
 import { NextResponse } from 'next/server';
 import { CourseNotesError, CourseNotesService, resolveDefaultDataDir } from '@course-notes/core';
 
@@ -6,8 +8,35 @@ const g = globalThis as typeof globalThis & {
   __cnBoot?: Map<string, Promise<void>>;
 };
 
+export function isReadOnlyDemoMode(): boolean {
+  const flag = process.env.COURSE_NOTES_READONLY_DEMO?.trim().toLowerCase();
+  if (flag === '1' || flag === 'true') return true;
+  if (flag === '0' || flag === 'false') return false;
+  return process.env.VERCEL === '1';
+}
+
+export function resolveWebDataDir(): string {
+  const explicit = process.env.COURSE_NOTES_DATA_DIR?.trim();
+  if (explicit) return resolveDefaultDataDir();
+  if (isReadOnlyDemoMode() || process.env.VERCEL === '1') {
+    return path.join(os.tmpdir(), 'tracenote-demo-data');
+  }
+  return resolveDefaultDataDir();
+}
+
+export function readonlyDemoForbidden(): NextResponse | null {
+  if (!isReadOnlyDemoMode()) return null;
+  return NextResponse.json(
+    {
+      error: '当前为在线只读演示模式，如需导入自己的 PDF 与配置模型 Key，请在本地运行 TraceNote。',
+      code: 'READONLY_DEMO',
+    },
+    { status: 403 },
+  );
+}
+
 export function getService(): CourseNotesService {
-  const dir = resolveDefaultDataDir();
+  const dir = resolveWebDataDir();
   if (!g.__cnSvc || g.__cnSvc.dir !== dir) {
     g.__cnSvc = { dir, svc: new CourseNotesService({ dataDir: dir }) };
   }
@@ -16,13 +45,15 @@ export function getService(): CourseNotesService {
 
 export async function ensureBootstrapped(): Promise<CourseNotesService> {
   const svc = getService();
-  const dir = resolveDefaultDataDir();
+  const dir = resolveWebDataDir();
   g.__cnBoot ??= new Map();
   let pending = g.__cnBoot.get(dir);
   if (!pending) {
     pending = (async () => {
       await svc.ensureDemoCourse();
-      await svc.resumeInterruptedJobs({ autoResume: true, awaitCompletion: false });
+      if (!isReadOnlyDemoMode()) {
+        await svc.resumeInterruptedJobs({ autoResume: true, awaitCompletion: false });
+      }
     })().catch((err) => {
       g.__cnBoot?.delete(dir);
       throw err;

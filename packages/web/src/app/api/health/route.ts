@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { DEMO_COURSE_ID } from '@course-notes/core/shared';
-import { ensureBootstrapped, jsonError } from '@/lib/core-bridge';
+import { ensureBootstrapped, isReadOnlyDemoMode, jsonError } from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,6 +11,7 @@ export async function GET(): Promise<NextResponse> {
     return NextResponse.json({
       ok: true,
       demoCourseId: DEMO_COURSE_ID,
+      readOnlyDemo: isReadOnlyDemoMode(),
       capabilities,
       time: new Date().toISOString(),
     });

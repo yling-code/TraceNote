@@ -1,6 +1,6 @@
 import { notFound } from 'next/navigation';
 import { CourseWorkspace } from '@/components/CourseWorkspace';
-import { ensureBootstrapped } from '@/lib/core-bridge';
+import { ensureBootstrapped, isReadOnlyDemoMode } from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 
@@ -13,8 +13,9 @@ export default async function CourseDetailPage({ params, searchParams }: Props) 
   const { id } = await params;
   const { tab } = await searchParams;
   const svc = await ensureBootstrapped();
+  const readOnlyDemo = isReadOnlyDemoMode();
   const overview = await svc.getCourseOverview(id);
-  if (!overview) notFound();
+  if (!overview || (readOnlyDemo && !overview.course.isDemo)) notFound();
 
   const firstCh = overview.chapters[0]?.id;
   const [initialDetail, jobs, capabilities] = await Promise.all([
@@ -30,6 +31,7 @@ export default async function CourseDetailPage({ params, searchParams }: Props) 
       initialJobs={jobs}
       capabilities={capabilities}
       initialTab={tab}
+      readOnlyDemo={readOnlyDemo}
     />
   );
 }

@@ -17,9 +17,11 @@ const STATUS_TAG: Record<Course['status'], { label: string; cls: string } | null
 export function HomeClient({
   initialCourses,
   capabilities,
+  readOnlyDemo = false,
 }: {
   initialCourses: Course[];
   capabilities: Capabilities;
+  readOnlyDemo?: boolean;
 }) {
   const [courses, setCourses] = useState(initialCourses);
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -50,19 +52,44 @@ export function HomeClient({
           </p>
         </div>
         <div className="row">
-          <Link href="/import" className="btn btn-primary">
-            导入课程
-          </Link>
+          {readOnlyDemo ? (
+            <a
+              href="https://github.com/yling-code/TraceNote"
+              target="_blank"
+              rel="noreferrer"
+              className="btn btn-primary"
+            >
+              本地部署完整版
+            </a>
+          ) : (
+            <Link href="/import" className="btn btn-primary">
+              导入课程
+            </Link>
+          )}
         </div>
       </div>
 
-      {capabilities.mode === 'unconfigured' && (
+      {readOnlyDemo ? (
         <div className="notice-strip">
-          <span>当前为免 Key 体验模式，可直接阅读示例课，或导入资料进行免费切章与离线演练。</span>
-          <Link href="/settings" className="btn btn-sm">
-            配置模型
-          </Link>
+          <span>
+            当前为在线只读演示版，可直接体验 PDF 跳页、KaTeX 三层笔记、按章刷题与 3D
+            闪卡；导入自己的讲义请下载本地运行。
+          </span>
+          {demo && (
+            <Link href={`/courses/${demo.id}`} className="btn btn-sm">
+              立即试玩
+            </Link>
+          )}
         </div>
+      ) : (
+        capabilities.mode === 'unconfigured' && (
+          <div className="notice-strip">
+            <span>当前为免 Key 体验模式，可直接阅读示例课，或导入资料进行免费切章与离线演练。</span>
+            <Link href="/settings" className="btn btn-sm">
+              配置模型
+            </Link>
+          </div>
+        )
       )}
 
       <section className="course-grid" aria-label="课程列表">
@@ -163,22 +190,43 @@ export function HomeClient({
           );
         })}
 
-        {mine.length === 0 && (
-          <div className="course-invite-card">
-            <div>
-              <h2 className="course-card-title">导入你的第一门课程</h2>
-              <p className="muted" style={{ margin: '8px 0 0', lineHeight: 1.65 }}>
-                上传 PDF 讲义、SRT/VTT
-                字幕或粘贴课堂逐字稿。本地免费完成切章与费用预估，满意后再生成笔记。
-              </p>
+        {mine.length === 0 &&
+          (readOnlyDemo ? (
+            <div className="course-invite-card">
+              <div>
+                <h2 className="course-card-title">用你自己的 PDF 讲义跑起来</h2>
+                <p className="muted" style={{ margin: '8px 0 0', lineHeight: 1.65 }}>
+                  本地纯文件系统存储，数据不出本机。只需 1 个 DeepSeek 文本 Key 即可开始，Windows
+                  支持双击一键启动，亦支持 Docker Compose。
+                </p>
+              </div>
+              <div className="row" style={{ paddingTop: 12 }}>
+                <a
+                  href="https://github.com/yling-code/TraceNote"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn-sm"
+                >
+                  前往 GitHub 获取本地版
+                </a>
+              </div>
             </div>
-            <div className="row" style={{ paddingTop: 12 }}>
-              <Link href="/import" className="btn btn-sm">
-                上传讲义或逐字稿
-              </Link>
+          ) : (
+            <div className="course-invite-card">
+              <div>
+                <h2 className="course-card-title">导入你的第一门课程</h2>
+                <p className="muted" style={{ margin: '8px 0 0', lineHeight: 1.65 }}>
+                  上传 PDF 讲义、SRT/VTT
+                  字幕或粘贴课堂逐字稿。本地免费完成切章与费用预估，满意后再生成笔记。
+                </p>
+              </div>
+              <div className="row" style={{ paddingTop: 12 }}>
+                <Link href="/import" className="btn btn-sm">
+                  上传讲义或逐字稿
+                </Link>
+              </div>
             </div>
-          </div>
-        )}
+          ))}
       </section>
     </div>
   );

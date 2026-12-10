@@ -21,16 +21,18 @@ export function CourseWorkspace({
   initialJobs,
   capabilities,
   initialTab,
+  readOnlyDemo = false,
 }: {
   initialOverview: WebCourseOverview;
   initialDetail: WebChapterDetail | null;
   initialJobs: Job[];
   capabilities: Capabilities;
   initialTab?: string;
+  readOnlyDemo?: boolean;
 }) {
   const [overview, setOverview] = useState(initialOverview);
   const [tab, setTab] = useState<MainTab>(
-    initialTab === 'quiz' || initialTab === 'anki' || initialTab === 'build'
+    initialTab === 'quiz' || initialTab === 'anki' || (initialTab === 'build' && !readOnlyDemo)
       ? initialTab
       : 'reader',
   );
@@ -242,7 +244,7 @@ export function CourseWorkspace({
               <span>闪卡</span>
               <span className="seg-count">{overview.ankiCardCount}</span>
             </button>
-            {!course.isDemo && (
+            {!course.isDemo && !readOnlyDemo && (
               <button
                 type="button"
                 role="tab"
@@ -258,13 +260,28 @@ export function CourseWorkspace({
         </div>
 
         <div className="topbar-right">
-          <Link href="/import" className="nav-link" style={{ fontSize: 13 }}>
-            导入
-          </Link>
-          <Link href="/settings" className="status-dot-link" title="模型与环境设置">
-            <span className={`status-dot ${statusDotCls}`} />
-            <span>设置</span>
-          </Link>
+          {readOnlyDemo ? (
+            <a
+              href="https://github.com/yling-code/TraceNote"
+              target="_blank"
+              rel="noreferrer"
+              className="status-dot-link"
+              title="前往 GitHub 本地部署完整版"
+            >
+              <span className="status-dot brand" />
+              <span>GitHub</span>
+            </a>
+          ) : (
+            <>
+              <Link href="/import" className="nav-link" style={{ fontSize: 13 }}>
+                导入
+              </Link>
+              <Link href="/settings" className="status-dot-link" title="模型与环境设置">
+                <span className={`status-dot ${statusDotCls}`} />
+                <span>设置</span>
+              </Link>
+            </>
+          )}
           <ThemeToggleButton />
         </div>
       </header>
