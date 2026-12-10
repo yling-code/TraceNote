@@ -23,6 +23,27 @@ function findDirectoryNamed(root, targetName, maxDepth = 4) {
   return null;
 }
 
+function findPopplerShareDir(root, maxDepth = 5) {
+  if (!fs.existsSync(root)) return null;
+  const queue = [{ dir: root, depth: 0 }];
+  while (queue.length) {
+    const { dir, depth } = queue.shift();
+    if (
+      path.basename(dir).toLowerCase() === 'poppler' &&
+      path.basename(path.dirname(dir)).toLowerCase() === 'share'
+    ) {
+      return dir;
+    }
+    if (depth >= maxDepth) continue;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        queue.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+      }
+    }
+  }
+  return null;
+}
+
 function findFileNamed(root, targetFile, maxDepth = 4) {
   if (!fs.existsSync(root)) return null;
   const queue = [{ dir: root, depth: 0 }];
@@ -150,10 +171,15 @@ function main() {
   }
   const resolvedNodeRoot = path.dirname(nodeExeSrc);
 
-  const popplerLibrarySrc = findDirectoryNamed(popplerInputDir, 'Library');
-  if (!popplerLibrarySrc) {
-    throw new Error(`在 --poppler-dir (${popplerInputDir}) 中未找到 Poppler Library 目录`);
+  const pdftoppmSrc = findFileNamed(popplerInputDir, 'pdftoppm.exe', 5);
+  if (!pdftoppmSrc) {
+    throw new Error(`在 --poppler-dir (${popplerInputDir}) 中未找到 pdftoppm.exe`);
   }
+  const popplerBinSrc = path.dirname(pdftoppmSrc);
+  const popplerLibrarySrc =
+    findDirectoryNamed(popplerInputDir, 'Library') ?? path.dirname(popplerBinSrc);
+  const popplerRootSrc = path.dirname(popplerLibrarySrc);
+  const popplerShareSrc = findPopplerShareDir(popplerInputDir, 5);
 
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
@@ -200,14 +226,33 @@ function main() {
     throw new Error('runtime/node/node.exe 拷贝失败');
   }
 
-  console.log('[4/6] 正在嵌入完整 Poppler Library（含 pdftoppm.exe 与 ../share/poppler 编码表）…');
-  const runtimePopplerLib = path.join(outDir, 'runtime', 'poppler', 'Library');
+  console.log('[4/6] 正在嵌入完整 Poppler 运行时（含 pdftoppm.exe 与 poppler-data 编码表）…');
+  const runtimePopplerRoot = path.join(outDir, 'runtime', 'poppler');
+  const runtimePopplerLib = path.join(runtimePopplerRoot, 'Library');
   copyTreeDereferenced(popplerLibrarySrc, runtimePopplerLib);
+
+  // Copy sibling share/ and etc/ (oschwartz10612/poppler-windows puts share/poppler beside Library/)
+  for (const extraDir of ['share', 'etc']) {
+    const siblingSrc = path.join(popplerRootSrc, extraDir);
+    if (fs.existsSync(siblingSrc) && fs.statSync(siblingSrc).isDirectory()) {
+      copyTreeDereferenced(siblingSrc, path.join(runtimePopplerRoot, extraDir));
+    }
+  }
+
   const pdftoppmDest = path.join(runtimePopplerLib, 'bin', 'pdftoppm.exe');
-  const popplerShareDest = path.join(runtimePopplerLib, 'share', 'poppler');
-  if (!fs.existsSync(pdftoppmDest) || !fs.existsSync(popplerShareDest)) {
-    throw new Error(
-      `Poppler 目录结构不完整：需要同时包含 bin/pdftoppm.exe 与 share/poppler（实际：${runtimePopplerLib}）`,
+  if (!fs.existsSync(pdftoppmDest)) {
+    throw new Error(`Poppler 缺少核心可执行文件：${pdftoppmDest}`);
+  }
+  const popplerLibShareDest = path.join(runtimePopplerLib, 'share', 'poppler');
+  if (popplerShareSrc && !fs.existsSync(popplerLibShareDest)) {
+    copyTreeDereferenced(popplerShareSrc, popplerLibShareDest);
+  }
+  if (
+    !fs.existsSync(popplerLibShareDest) &&
+    !fs.existsSync(path.join(runtimePopplerRoot, 'share', 'poppler'))
+  ) {
+    console.warn(
+      `[提示] Poppler 包中未检测到独立 share/poppler 目录（将以随附 bin/DLLs 继续冒烟校验）。`,
     );
   }
 
