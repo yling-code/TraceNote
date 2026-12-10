@@ -1,9 +1,12 @@
 # 溯记 · TraceNote
 
-> **面向大学生、考研党与自学者的本地学术精读桌面级工作台——把「PDF 讲义 + 课堂逐字稿 / 字幕」炼成「句尾可点击溯源跳页的三层 KaTeX 笔记 + 按章题库 + 实体翻面 Anki 闪卡」。**  
-> 极低门槛 · 零音视频与原生编译依赖 · 纯本地文件系统存储（`./data`） · 严格可溯源 · 内置免 Key 示例课。
+**简体中文** · [English](./README_EN.md)
 
-[界面速览](#界面速览) · [核心特性](#核心特性) · [系统架构](#系统架构) · [5 分钟快速启动](#5-分钟快速启动) · [模型配置](#provider-配置指南纯-deepseek-可用) · [CLI 命令](#cli-命令行工具) · [FAQ](#常见问题-faq) · [English Overview](#english-overview--quick-start)
+> **面向大学生、考研党与自学者的本地学术精读桌面级工作台——把「PDF 讲义 + 课堂逐字稿 / 字幕」炼成「句尾可点击溯源跳页的三层 KaTeX 笔记 + 按章题库 + 实体翻面 Anki 闪卡」。**  
+> 极低门槛 · 零音视频与原生编译依赖 · 纯本地文件系统存储（`./data`） · 严格可溯源 · 内置免 Key 示例课。  
+> **协作致谢**：本项目由 **Gemini**、**Claude** 与 **DeepSeek** 合力完成（核心架构与全栈实现、跨模型代码审校、UI 视觉重设计与真实课程实测）。
+
+[界面速览](#界面速览) · [核心特性](#核心特性) · [系统架构](#系统架构) · [5 分钟快速启动](#5-分钟快速启动) · [模型配置](#provider-配置指南纯-deepseek-可用) · [CLI 命令](#cli-命令行工具) · [FAQ](#常见问题-faq) · [English README](./README_EN.md)
 
 ---
 
@@ -162,8 +165,8 @@ node scripts/e2e-real-api.mjs --pdf .\slides.pdf --transcript .\lecture.srt --tr
   系统不会崩溃，会在 PDF 查看器、章节列表和预估提示中显式标注 `该页为扫描页，配置视觉模型（VLM）后可解析`；对于纯文本模式下的公式密集页，也会将相关引用条目自动标记提醒核对原文。
 - **Q：构建中途关闭窗口或断电会重复扣费吗？**  
   不会。每个 VLM 页与章节产物落盘时均绑定 `inputHash`，重启服务后 `instrumentation.ts` 会自动检测中断任务并断点续跑，已完成单元调用次数严格为 `0`。
-- **Q：导出的 CSV 如何导入 Anki？**  
-  打开 Anki Desktop（2.1.55+）-> 点击「导入文件」-> 选择导出的 `.csv` -> Anki 会自动识别文件头部的 `#separator:Comma`、`#html:true`、`#tags column:3`、`#notetype:Basic` 与 `#deck:` 元数据，直接点击导入即可（公式已自动转换为 MathJax `\(...\)` / `\[...\]`）。
+- **Q：导出的 CSV 如何导入 Anki？用 Excel 打开为什么会乱码？**  
+  打开 Anki Desktop（2.1.55+）-> 点击「导入文件」-> 选择导出的 `.csv` -> Anki 会自动识别文件头部的 `#separator:Comma`、`#html:true`、`#tags column:3`、`#notetype:Basic` 与 `#deck:` 元数据，直接点击导入即可（公式已自动转换为 MathJax `\(...\)` / `\[...\]`）。注意：为兼容 Anki 头部指令，文件严格采用 **UTF-8（无 BOM）** 编码，Windows 下若直接用 Excel / WPS 双击会误按 GBK 解码显示乱码，请直接导入 Anki 或右键用记事本查看。
 
 ---
 
@@ -176,34 +179,8 @@ node scripts/e2e-real-api.mjs --pdf .\slides.pdf --transcript .\lecture.srt --tr
 
 ---
 
-## English Overview & Quick Start
+## 致谢与开源协议
 
-**TraceNote (`溯记`, monorepo `course-notes`)** is a local-first desktop-grade academic study workbench that transforms lecture **PDF handouts/textbooks** and **course transcripts** (`.srt`, `.vtt`, `.md`, `.txt`, or pasted notes) into **verifiable three-layer study notes (Summary / Formula Sheet / Full Notes with KaTeX)**, **chapter practice quizzes**, and **interactive flashcards with Anki 2.1.55+ RFC 4180 CSV export**.
-
-- **Zero audio/video or native C++ dependencies**: No `ffmpeg`, no Whisper downloads, pure local filesystem storage (`./data`).
-- **Strict clean architecture**: `packages/core` holds all domain logic, Zod schemas, deterministic alignment, citation validation, and crash-resilient `JobEngine`; `packages/web` (Next.js App Router) and `packages/cli` are thin shells calling `CourseNotesService` only.
-- **Crafted for 2–3 hour daily study**: Single 48px unified workspace bar, full-height split PDF/transcript + 3-layer notes reader with inline end-of-sentence source anchors, 3D tactile flashcard studio (Focus Deck + Grid Overview), and eye-friendly Light ("Alabaster & Pine Ink") / Dark ("Graphite Night Desk") themes.
-- **Cost-transparent & resumable**: Free local ingest & cost estimation before spending tokens; trial Chapter 1 first and upgrade to full build with zero duplicate LLM calls (`inputHash` product-as-truth).
-
-### Quick Start (English)
-
-```bash
-# Local (Node.js >= 22 + pnpm)
-pnpm install
-pnpm build
-pnpm web:start
-# Open http://localhost:3000  (On Windows, double-click 一键启动.bat)
-
-# Docker (includes lightweight poppler-utils, NO ffmpeg, bound to 127.0.0.1:3000)
-cp .env.example .env
-docker compose up -d --build
-
-# Run full build, test suite, lint, and format checks
-pnpm build && pnpm test && pnpm lint && pnpm format:check
-```
-
----
-
-## License
-
-MIT © [yling-code](https://github.com/yling-code) — see [LICENSE](./LICENSE) for details.
+- **多模型协作开发**：本项目由 **Gemini**、**Claude** 与 **DeepSeek** 合力完成。
+- **英文文档**：完整英文说明请见 [README_EN.md](./README_EN.md)。
+- **License**：MIT © [yling-code](https://github.com/yling-code) — 详见 [LICENSE](./LICENSE)。
