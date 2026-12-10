@@ -40,6 +40,51 @@ function findFileNamed(root, targetFile, maxDepth = 4) {
   return null;
 }
 
+function copyTreeDereferenced(src, dest, options = {}, activeAncestors = new Set()) {
+  const { skipDotBin = false } = options;
+  let lstat;
+  try {
+    lstat = fs.lstatSync(src);
+  } catch (err) {
+    throw new Error(`无法读取源路径 ${src}：${String(err)}`);
+  }
+
+  let stat = lstat;
+  if (lstat.isSymbolicLink()) {
+    try {
+      stat = fs.statSync(src);
+    } catch {
+      // Skip dangling symlinks inside node_modules
+      return;
+    }
+  }
+
+  if (stat.isDirectory()) {
+    const realKey = fs.realpathSync(src).toLowerCase();
+    if (activeAncestors.has(realKey)) {
+      return;
+    }
+    const nextAncestors = new Set(activeAncestors);
+    nextAncestors.add(realKey);
+    fs.mkdirSync(dest, { recursive: true });
+    for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+      if (skipDotBin && entry.name === '.bin') continue;
+      copyTreeDereferenced(
+        path.join(src, entry.name),
+        path.join(dest, entry.name),
+        options,
+        nextAncestors,
+      );
+    }
+    return;
+  }
+
+  if (stat.isFile()) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(src, dest);
+  }
+}
+
 function assertNoSymlinks(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
@@ -113,17 +158,11 @@ function main() {
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
 
-  console.log('[1/6] 正在复制 Next.js standalone 生产构建产物（强制解引用软链接）…');
+  console.log('[1/6] 正在复制 Next.js standalone 生产构建产物（纯 JS 安全解引用拷贝）…');
   const appDir = path.join(outDir, 'app');
-  fs.cpSync(standaloneDir, appDir, { recursive: true, dereference: true });
-  fs.cpSync(staticDir, path.join(appDir, 'packages', 'web', '.next', 'static'), {
-    recursive: true,
-    dereference: true,
-  });
-  fs.cpSync(publicDir, path.join(appDir, 'packages', 'web', 'public'), {
-    recursive: true,
-    dereference: true,
-  });
+  copyTreeDereferenced(standaloneDir, appDir, { skipDotBin: true });
+  copyTreeDereferenced(staticDir, path.join(appDir, 'packages', 'web', '.next', 'static'));
+  copyTreeDereferenced(publicDir, path.join(appDir, 'packages', 'web', 'public'));
 
   console.log('[2/6] 正在合并单一完整 pdfjs-dist 与实体 @course-notes/core…');
   const coreSrcDir = path.join(repoRoot, 'packages', 'core');
@@ -136,10 +175,7 @@ function main() {
   const coreDest = path.join(appDir, 'node_modules', '@course-notes', 'core');
   fs.mkdirSync(coreDest, { recursive: true });
   fs.copyFileSync(path.join(coreSrcDir, 'package.json'), path.join(coreDest, 'package.json'));
-  fs.cpSync(path.join(coreSrcDir, 'dist'), path.join(coreDest, 'dist'), {
-    recursive: true,
-    dereference: true,
-  });
+  copyTreeDereferenced(path.join(coreSrcDir, 'dist'), path.join(coreDest, 'dist'));
 
   const pdfjsSrc = resolvePdfjsDistDir();
   for (const nested of [
@@ -150,7 +186,7 @@ function main() {
   }
   const pdfjsDest = path.join(appDir, 'node_modules', 'pdfjs-dist');
   fs.rmSync(pdfjsDest, { recursive: true, force: true });
-  fs.cpSync(pdfjsSrc, pdfjsDest, { recursive: true, dereference: true });
+  copyTreeDereferenced(pdfjsSrc, pdfjsDest);
   for (const reqSub of ['legacy/build/pdf.mjs', 'cmaps', 'standard_fonts']) {
     if (!fs.existsSync(path.join(pdfjsDest, reqSub))) {
       throw new Error(`pdfjs-dist 缺失关键资源：${reqSub}`);
@@ -159,14 +195,14 @@ function main() {
 
   console.log('[3/6] 正在嵌入 Node.js 22 运行时…');
   const runtimeNodeDir = path.join(outDir, 'runtime', 'node');
-  fs.cpSync(resolvedNodeRoot, runtimeNodeDir, { recursive: true, dereference: true });
+  copyTreeDereferenced(resolvedNodeRoot, runtimeNodeDir);
   if (!fs.existsSync(path.join(runtimeNodeDir, 'node.exe'))) {
     throw new Error('runtime/node/node.exe 拷贝失败');
   }
 
   console.log('[4/6] 正在嵌入完整 Poppler Library（含 pdftoppm.exe 与 ../share/poppler 编码表）…');
   const runtimePopplerLib = path.join(outDir, 'runtime', 'poppler', 'Library');
-  fs.cpSync(popplerLibrarySrc, runtimePopplerLib, { recursive: true, dereference: true });
+  copyTreeDereferenced(popplerLibrarySrc, runtimePopplerLib);
   const pdftoppmDest = path.join(runtimePopplerLib, 'bin', 'pdftoppm.exe');
   const popplerShareDest = path.join(runtimePopplerLib, 'share', 'poppler');
   if (!fs.existsSync(pdftoppmDest) || !fs.existsSync(popplerShareDest)) {

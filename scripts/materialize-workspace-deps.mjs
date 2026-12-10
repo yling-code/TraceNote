@@ -18,6 +18,34 @@ const corePkg = JSON.parse(fs.readFileSync(corePkgPath, 'utf8'));
 const coreRuntimeDeps = Object.keys(corePkg.dependencies ?? {});
 const coreOwnNodeModules = path.join(coreSrc, 'node_modules');
 
+function copyTreeDereferenced(src, dest, activeAncestors = new Set()) {
+  const lstat = fs.lstatSync(src);
+  let stat = lstat;
+  if (lstat.isSymbolicLink()) {
+    try {
+      stat = fs.statSync(src);
+    } catch {
+      return;
+    }
+  }
+  if (stat.isDirectory()) {
+    const realKey = fs.realpathSync(src).toLowerCase();
+    if (activeAncestors.has(realKey)) return;
+    const nextAncestors = new Set(activeAncestors);
+    nextAncestors.add(realKey);
+    fs.mkdirSync(dest, { recursive: true });
+    for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+      if (entry.name === '.bin') continue;
+      copyTreeDereferenced(path.join(src, entry.name), path.join(dest, entry.name), nextAncestors);
+    }
+    return;
+  }
+  if (stat.isFile()) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(src, dest);
+  }
+}
+
 function verifyRuntimeDepsResolvable(materializedCoreDir) {
   const req = createRequire(path.join(materializedCoreDir, 'package.json'));
   for (const dep of coreRuntimeDeps) {
@@ -55,7 +83,7 @@ for (const dest of candidates) {
     fs.rmSync(dest, { recursive: true, force: true });
     fs.mkdirSync(dest, { recursive: true });
     fs.copyFileSync(corePkgPath, path.join(dest, 'package.json'));
-    fs.cpSync(coreDist, path.join(dest, 'dist'), { recursive: true, dereference: true });
+    copyTreeDereferenced(coreDist, path.join(dest, 'dist'));
 
     // Preserve any non-hoisted core-specific dependencies (e.g., on version conflict) without symlinks
     if (fs.existsSync(coreOwnNodeModules)) {
@@ -65,7 +93,7 @@ for (const dest of candidates) {
         if (fs.existsSync(depSrc)) {
           const depDest = path.join(destNm, ...dep.split('/'));
           fs.mkdirSync(path.dirname(depDest), { recursive: true });
-          fs.cpSync(fs.realpathSync(depSrc), depDest, { recursive: true, dereference: true });
+          copyTreeDereferenced(fs.realpathSync(depSrc), depDest);
         }
       }
     }
