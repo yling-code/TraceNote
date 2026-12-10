@@ -11,14 +11,18 @@ export function formatTimestamp(totalSec: number): string {
 
 export function parseTimestamp(raw: string): number | null {
   const trimmed = raw.trim().replace(',', '.');
+  if (!/^\d{1,2}:\d{2}(?::\d{2})?(?:\.\d{1,3})?$/.test(trimmed)) return null;
   const parts = trimmed.split(':');
-  if (parts.length < 2 || parts.length > 3) return null;
   const nums = parts.map((p) => Number(p));
   if (nums.some((n) => Number.isNaN(n) || n < 0)) return null;
   if (nums.length === 2) {
-    return Math.floor(nums[0]! * 60 + nums[1]!);
+    const [m, s] = nums as [number, number];
+    if (!Number.isInteger(m) || s >= 60) return null;
+    return Math.floor(m * 60 + s);
   }
-  return Math.floor(nums[0]! * 3600 + nums[1]! * 60 + nums[2]!);
+  const [h, m, s] = nums as [number, number, number];
+  if (!Number.isInteger(h) || !Number.isInteger(m) || m >= 60 || s >= 60) return null;
+  return Math.floor(h * 3600 + m * 60 + s);
 }
 
 export function shortSourceLabel(name: string): string {
@@ -55,17 +59,13 @@ export function parseCitationLabel(label: string): ParsedCitationLabel | null {
   const s = label.trim();
   if (s === '推断') return { kind: 'inferred' };
   const pdfM = /^(?:(.+?)·|pdf:)p(\d+)$/i.exec(s);
-  if (pdfM) {
-    return { kind: 'pdf', page: Number(pdfM[2]), sourcePrefix: pdfM[1] };
-  }
+  if (pdfM) return { kind: 'pdf', page: Number(pdfM[2]), sourcePrefix: pdfM[1] };
   const trM = /^(?:(.+?)·|transcript:)(\d{1,2}:\d{2}(?::\d{2})?)$/i.exec(s);
   if (trM) {
     const sec = parseTimestamp(trM[2]!);
     if (sec !== null) return { kind: 'transcript', startSec: sec, sourcePrefix: trM[1] };
   }
   const txtM = /^(?:(.+?)·|text:)§(\d+)$/i.exec(s);
-  if (txtM) {
-    return { kind: 'text', paragraphIndex: Number(txtM[2]), sourcePrefix: txtM[1] };
-  }
+  if (txtM) return { kind: 'text', paragraphIndex: Number(txtM[2]), sourcePrefix: txtM[1] };
   return null;
 }

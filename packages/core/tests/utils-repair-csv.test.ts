@@ -54,8 +54,16 @@ describe('Citation formatting & parsing', () => {
     expect(formatCitationLabel({ kind: 'text', paragraphIndex: 8 })).toBe('text:§8');
     expect(formatCitationLabel({ kind: 'inferred' })).toBe('推断');
 
-    expect(parseCitationLabel('pdf:p37')).toEqual({ kind: 'pdf', page: 37, sourcePrefix: undefined });
-    expect(parseCitationLabel('习题集·p37')).toEqual({ kind: 'pdf', page: 37, sourcePrefix: '习题集' });
+    expect(parseCitationLabel('pdf:p37')).toEqual({
+      kind: 'pdf',
+      page: 37,
+      sourcePrefix: undefined,
+    });
+    expect(parseCitationLabel('习题集·p37')).toEqual({
+      kind: 'pdf',
+      page: 37,
+      sourcePrefix: '习题集',
+    });
     expect(parseCitationLabel('transcript:1:05:12')).toEqual({
       kind: 'transcript',
       startSec: 3912,
@@ -79,7 +87,7 @@ describe('Anki CSV encoding & independent RFC 4180 round-trip parsing', () => {
         chapterId: 'ch_01',
         kind: 'formula',
         front: '写出 "罗尔定理", 包含 <条件> & $f(a)=f(b)$\n第二行提示',
-        back: '$$\\frac{f(b)-f(a)}{b-a} = f\'(\\xi)$$\n若 $a < b$ 且 $x > 0$，则成立。',
+        back: "$$\\frac{f(b)-f(a)}{b-a} = f'(\\xi)$$\n若 $a < b$ 且 $x > 0$，则成立。",
         tags: ['course-notes', 'ch_01', 'formula'],
         citations: [{ kind: 'pdf', label: 'pdf:p3', page: 3, confidence: 'high' }],
         dedupeHash: 'abc123',
@@ -116,7 +124,7 @@ describe('Anki CSV encoding & independent RFC 4180 round-trip parsing', () => {
     expect(r1.front).toContain('&quot;罗尔定理&quot;');
     expect(r1.front).toContain('&lt;条件&gt; &amp; \\(f(a)=f(b)\\)');
     expect(r1.front).toContain('<br>第二行提示');
-    expect(r1.back).toContain('\\[\\frac{f(b)-f(a)}{b-a} = f\'(\\xi)\\]');
+    expect(r1.back).toContain("\\[\\frac{f(b)-f(a)}{b-a} = f'(\\xi)\\]");
     expect(r1.back).toContain('\\(a &lt; b\\)');
     expect(r1.back).toContain('来源：pdf:p3');
     expect(r1.tags).toEqual(['course-notes', 'ch_01', 'formula']);

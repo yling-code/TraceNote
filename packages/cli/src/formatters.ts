@@ -22,7 +22,9 @@ export function formatCourseList(courses: Course[]): string {
     return '当前尚无课程。可运行 `course-notes status --seed-demo` 初始化内置示例课，或运行 `course-notes build` 导入课程。';
   }
   const lines = ['ID                     | 状态      | 模态            | 章/题/卡      | 标题'];
-  lines.push('-----------------------+-----------+-----------------+---------------+---------------------');
+  lines.push(
+    '-----------------------+-----------+-----------------+---------------+---------------------',
+  );
   for (const c of courses) {
     const counts = `${c.stats.completedChapterCount}/${c.stats.chapterCount}章 ${c.stats.questionCount}题 ${c.stats.ankiCardCount}卡`;
     lines.push(
@@ -64,7 +66,9 @@ export function formatJobDetail(job: Job, logs: JobLogEntry[]): string {
     '阶段明细：',
   ];
   for (const st of job.stages) {
-    lines.push(`  - ${st.stage.padEnd(18)} [${st.status.padEnd(9)}] ${st.completedUnits}/${st.totalUnits}`);
+    lines.push(
+      `  - ${st.stage.padEnd(18)} [${st.status.padEnd(9)}] ${st.completedUnits}/${st.totalUnits}`,
+    );
   }
   if (job.failedUnits.length > 0) {
     lines.push(`失败单元（${job.failedUnits.length}）：`);

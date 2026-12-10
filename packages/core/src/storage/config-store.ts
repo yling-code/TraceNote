@@ -1,5 +1,11 @@
 import { PROVIDER_PRESETS } from '../types/constants.js';
-import { AppConfigSchema, ProviderConfigSchema, type AppConfig, type ProviderConfig, type ProviderPreset } from '../types/schemas.js';
+import {
+  AppConfigSchema,
+  ProviderConfigSchema,
+  type AppConfig,
+  type ProviderConfig,
+  type ProviderPreset,
+} from '../types/schemas.js';
 import { FSStore, readJsonIfExists, writeJsonAtomic } from './fs-store.js';
 
 const maskKey = (k: string) => {
@@ -12,11 +18,14 @@ function envProvider(prefix: 'LLM' | 'VLM'): ProviderConfig | null {
   const baseUrl = process.env[`COURSE_NOTES_${prefix}_BASE_URL`]?.trim();
   const model = process.env[`COURSE_NOTES_${prefix}_MODEL`]?.trim();
   const preset = process.env[`COURSE_NOTES_${prefix}_PRESET`]?.trim() as ProviderPreset | undefined;
-  const currency = process.env[`COURSE_NOTES_${prefix}_CURRENCY`]?.trim() as 'CNY' | 'USD' | undefined;
+  const currency = process.env[`COURSE_NOTES_${prefix}_CURRENCY`]?.trim() as
+    'CNY' | 'USD' | undefined;
   if (!apiKey && !baseUrl && !model) return null;
 
-  const key = preset && preset in PROVIDER_PRESETS ? preset : prefix === 'LLM' ? 'deepseek' : 'qwen';
-  const def = key in PROVIDER_PRESETS ? PROVIDER_PRESETS[key as keyof typeof PROVIDER_PRESETS] : undefined;
+  const key =
+    preset && preset in PROVIDER_PRESETS ? preset : prefix === 'LLM' ? 'deepseek' : 'qwen';
+  const def =
+    key in PROVIDER_PRESETS ? PROVIDER_PRESETS[key as keyof typeof PROVIDER_PRESETS] : undefined;
   return ProviderConfigSchema.parse({
     ...def,
     preset: preset ?? def?.preset ?? 'custom',
@@ -32,7 +41,9 @@ export class ConfigStore {
   constructor(private readonly store: FSStore) {}
 
   async load(): Promise<AppConfig> {
-    const file = (await readJsonIfExists(this.store.configPath(), AppConfigSchema)) ?? AppConfigSchema.parse({});
+    const file =
+      (await readJsonIfExists(this.store.configPath(), AppConfigSchema)) ??
+      AppConfigSchema.parse({});
     const eLlm = envProvider('LLM');
     const eVlmMode = process.env.COURSE_NOTES_VLM_MODE?.trim().toLowerCase();
     const eVlm = envProvider('VLM');
@@ -40,10 +51,13 @@ export class ConfigStore {
     const llm = eLlm ? { ...eLlm, apiKey: eLlm.apiKey || file.llm?.apiKey || '' } : file.llm;
     const prevVlmKey = file.vlm && file.vlm !== 'same' ? file.vlm.apiKey : '';
     const vlm =
-      eVlmMode === 'same' ? 'same'
-      : eVlmMode === 'none' || eVlmMode === 'off' ? null
-      : eVlm ? { ...eVlm, apiKey: eVlm.apiKey || prevVlmKey }
-      : file.vlm;
+      eVlmMode === 'same'
+        ? 'same'
+        : eVlmMode === 'none' || eVlmMode === 'off'
+          ? null
+          : eVlm
+            ? { ...eVlm, apiKey: eVlm.apiKey || prevVlmKey }
+            : file.vlm;
 
     return AppConfigSchema.parse({
       llm,
@@ -53,25 +67,38 @@ export class ConfigStore {
   }
 
   async save(patch: Partial<AppConfig>): Promise<AppConfig> {
-    const ex = (await readJsonIfExists(this.store.configPath(), AppConfigSchema)) ?? AppConfigSchema.parse({});
+    const ex =
+      (await readJsonIfExists(this.store.configPath(), AppConfigSchema)) ??
+      AppConfigSchema.parse({});
     const llm =
-      patch.llm === undefined ? ex.llm
-      : patch.llm === null ? null
-      : { ...patch.llm, apiKey: patch.llm.apiKey.includes('****') && ex.llm ? ex.llm.apiKey : patch.llm.apiKey };
+      patch.llm === undefined
+        ? ex.llm
+        : patch.llm === null
+          ? null
+          : {
+              ...patch.llm,
+              apiKey:
+                patch.llm.apiKey.includes('****') && ex.llm ? ex.llm.apiKey : patch.llm.apiKey,
+            };
 
     let vlm = ex.vlm;
     if (patch.vlm !== undefined) {
       if (patch.vlm === null || patch.vlm === 'same') vlm = patch.vlm;
       else {
         const prev = ex.vlm && ex.vlm !== 'same' ? ex.vlm.apiKey : '';
-        vlm = { ...patch.vlm, supportsVision: true, apiKey: patch.vlm.apiKey.includes('****') ? prev : patch.vlm.apiKey };
+        vlm = {
+          ...patch.vlm,
+          supportsVision: true,
+          apiKey: patch.vlm.apiKey.includes('****') ? prev : patch.vlm.apiKey,
+        };
       }
     }
 
     const merged = AppConfigSchema.parse({
       llm,
       vlm,
-      pdftoppmPath: patch.pdftoppmPath !== undefined ? patch.pdftoppmPath : ex.pdftoppmPath,
+      pdftoppmPath:
+        patch.pdftoppmPath !== undefined ? patch.pdftoppmPath.trim() || undefined : ex.pdftoppmPath,
     });
     await writeJsonAtomic(this.store.configPath(), merged);
     return merged;
@@ -81,7 +108,8 @@ export class ConfigStore {
     return {
       ...cfg,
       llm: cfg.llm ? { ...cfg.llm, apiKey: maskKey(cfg.llm.apiKey) } : null,
-      vlm: cfg.vlm && cfg.vlm !== 'same' ? { ...cfg.vlm, apiKey: maskKey(cfg.vlm.apiKey) } : cfg.vlm,
+      vlm:
+        cfg.vlm && cfg.vlm !== 'same' ? { ...cfg.vlm, apiKey: maskKey(cfg.vlm.apiKey) } : cfg.vlm,
     };
   }
 }
@@ -91,6 +119,7 @@ export const resolveEffectiveLlm = (cfg: AppConfig): ProviderConfig | null =>
 
 export const resolveEffectiveVlm = (cfg: AppConfig): ProviderConfig | null => {
   if (!cfg.vlm) return null;
-  if (cfg.vlm === 'same') return cfg.llm?.apiKey.trim() ? { ...cfg.llm, supportsVision: true } : null;
+  if (cfg.vlm === 'same')
+    return cfg.llm?.apiKey.trim() ? { ...cfg.llm, supportsVision: true } : null;
   return cfg.vlm.apiKey.trim() ? cfg.vlm : null;
 };

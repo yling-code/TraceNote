@@ -70,7 +70,9 @@ describe('Built-in pre-generated Demo Course (zero API key)', () => {
     expect(demo1.stats.chapterCount).toBe(3);
     expect(demo1.stats.questionCount).toBe(12);
     expect(demo1.stats.ankiCardCount).toBeGreaterThanOrEqual(30);
-    expect(demo1.scanWarnings.some((w) => w.page === 6 && w.message.includes(SCAN_PAGE_WARNING_TEXT))).toBe(true);
+    expect(
+      demo1.scanWarnings.some((w) => w.page === 6 && w.message.includes(SCAN_PAGE_WARNING_TEXT)),
+    ).toBe(true);
 
     // Read-only guard
     await expect(svc.startBuildJob(DEMO_COURSE_ID, { useMock: true })).rejects.toThrow('只读');

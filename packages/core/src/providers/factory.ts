@@ -35,7 +35,9 @@ export function createProviders(
 
   const llmCfg = resolveEffectiveLlm(config);
   if (!llmCfg) {
-    throw new Error('尚未配置文本 LLM API Key。请先在设置页或 .env 中配置（如 DeepSeek），或使用 --mock 离线运行。');
+    throw new Error(
+      '尚未配置文本 LLM API Key。请先在设置页或 .env 中配置（如 DeepSeek），或使用 --mock 离线运行。',
+    );
   }
   const vlmCfg = resolveEffectiveVlm(config);
   const llm = new OpenAICompatProvider(llmCfg);

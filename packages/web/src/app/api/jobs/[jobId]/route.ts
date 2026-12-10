@@ -11,17 +11,39 @@ export async function GET(_req: Request, ctx: Ctx): Promise<NextResponse> {
     const job = await svc.getJob(jobId);
     if (!job) return NextResponse.json({ error: `任务不存在：${jobId}` }, { status: 404 });
     return NextResponse.json({ job, logs: await svc.getJobLogs(jobId, job.courseId, 100) });
-  } catch (err) { return jsonError(err); }
+  } catch (err) {
+    return jsonError(err);
+  }
 }
 
 export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
   try {
     const { jobId } = await ctx.params;
     const svc = getService();
-    const b = (await req.json()) as { action?: 'cancel' | 'retry' | 'resume'; useMock?: boolean; mockVlm?: boolean };
+    const b = (await req.json()) as {
+      action?: 'cancel' | 'retry' | 'resume';
+      useMock?: boolean;
+      mockVlm?: boolean;
+    };
     if (b.action === 'cancel') return NextResponse.json({ job: await svc.cancelJob(jobId) });
-    if (b.action === 'retry') return NextResponse.json({ job: await svc.retryJob(jobId, { useMock: b.useMock, mockVlm: b.mockVlm, awaitCompletion: false }) });
-    if (b.action === 'resume') return NextResponse.json({ job: await svc.resumeJob(jobId, { useMock: b.useMock, mockVlm: b.mockVlm, awaitCompletion: false }) });
+    if (b.action === 'retry')
+      return NextResponse.json({
+        job: await svc.retryJob(jobId, {
+          useMock: b.useMock,
+          mockVlm: b.mockVlm,
+          awaitCompletion: false,
+        }),
+      });
+    if (b.action === 'resume')
+      return NextResponse.json({
+        job: await svc.resumeJob(jobId, {
+          useMock: b.useMock,
+          mockVlm: b.mockVlm,
+          awaitCompletion: false,
+        }),
+      });
     return NextResponse.json({ error: '不支持的 action' }, { status: 400 });
-  } catch (err) { return jsonError(err, 400); }
+  } catch (err) {
+    return jsonError(err, 400);
+  }
 }

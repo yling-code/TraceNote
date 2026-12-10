@@ -3,6 +3,8 @@ import './globals.css';
 import { TopNav } from '@/components/TopNav';
 import { ensureBootstrapped } from '@/lib/core-bridge';
 
+export const dynamic = 'force-dynamic';
+
 export const metadata: Metadata = {
   title: '课程笔记工厂 · Course Notes',
   description: 'PDF 讲义与网课逐字稿自动转化为可溯源三层笔记、题库与 Anki CSV 卡片',
@@ -20,7 +22,11 @@ export default async function RootLayout({ children }: { children: React.ReactNo
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
       </head>
       <body>
-        <TopNav mode={capabilities.mode} llmModel={capabilities.llmModel} vlmModel={capabilities.vlmModel} />
+        <TopNav
+          mode={capabilities.mode}
+          llmModel={capabilities.llmModel}
+          vlmModel={capabilities.vlmModel}
+        />
         <main>{children}</main>
       </body>
     </html>

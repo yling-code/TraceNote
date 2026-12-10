@@ -4,7 +4,15 @@ import { SCHEMA_VERSION } from './constants.js';
 export const CurrencySchema = z.enum(['CNY', 'USD']);
 export const ProviderPresetSchema = z.enum(['deepseek', 'qwen', 'gemini', 'openai', 'custom']);
 export const CourseModalitySchema = z.enum(['pdf_only', 'transcript_only', 'mixed']);
-export const CourseStatusSchema = z.enum(['draft', 'ingesting', 'estimated', 'building', 'partial', 'ready', 'failed']);
+export const CourseStatusSchema = z.enum([
+  'draft',
+  'ingesting',
+  'estimated',
+  'building',
+  'partial',
+  'ready',
+  'failed',
+]);
 export const SourceKindSchema = z.enum(['pdf', 'srt', 'vtt', 'md', 'txt', 'pasted_text']);
 export const PageKindSchema = z.enum(['text', 'scanned', 'formula_dense']);
 export const CitationKindSchema = z.enum(['pdf', 'transcript', 'text', 'inferred']);
@@ -12,8 +20,23 @@ export const ConfidenceLevelSchema = z.enum(['high', 'medium', 'low']);
 export const QuestionTypeSchema = z.enum(['choice', 'fill_blank', 'short_answer', 'calculation']);
 export const DifficultyLevelSchema = z.enum(['easy', 'medium', 'hard']);
 export const JobTypeSchema = z.enum(['ingest', 'build']);
-export const JobStageSchema = z.enum(['parse', 'chapterize', 'align', 'estimate', 'vlm_ocr', 'generate_chapters', 'build_anki']);
-export const JobStatusSchema = z.enum(['queued', 'running', 'interrupted', 'cancelled', 'failed', 'completed']);
+export const JobStageSchema = z.enum([
+  'parse',
+  'chapterize',
+  'align',
+  'estimate',
+  'vlm_ocr',
+  'generate_chapters',
+  'build_anki',
+]);
+export const JobStatusSchema = z.enum([
+  'queued',
+  'running',
+  'interrupted',
+  'cancelled',
+  'failed',
+  'completed',
+]);
 export const BuildModeSchema = z.enum(['trial', 'full']);
 
 export const ProviderPricingSchema = z.object({
@@ -39,7 +62,10 @@ export const ProviderConfigSchema = z.object({
 
 export const AppConfigSchema = z.object({
   llm: ProviderConfigSchema.nullable().default(null),
-  vlm: z.union([ProviderConfigSchema, z.literal('same')]).nullable().default(null),
+  vlm: z
+    .union([ProviderConfigSchema, z.literal('same')])
+    .nullable()
+    .default(null),
   pdftoppmPath: z.string().optional(),
 });
 
@@ -69,7 +95,9 @@ export const PdfPageMetaSchema = z.object({
   imageOpCount: z.number().int().nonnegative(),
   mathSymbolCount: z.number().int().nonnegative(),
   garbledCount: z.number().int().nonnegative().default(0),
-  ocrStatus: z.enum(['not_needed', 'vlm_done', 'skipped_no_vlm', 'vlm_failed']).default('not_needed'),
+  ocrStatus: z
+    .enum(['not_needed', 'vlm_done', 'skipped_no_vlm', 'vlm_failed'])
+    .default('not_needed'),
   warning: z.string().optional(),
 });
 
@@ -210,11 +238,29 @@ const CitedBase = {
 
 export const CitedPointSchema = z.object({ text: z.string(), ...CitedBase });
 export const FormulaItemSchema = z.object({
-  id: z.string(), name: z.string(), latex: z.string(), variables: z.string(), conditions: z.string().optional(), ...CitedBase,
+  id: z.string(),
+  name: z.string(),
+  latex: z.string(),
+  variables: z.string(),
+  conditions: z.string().optional(),
+  ...CitedBase,
 });
-export const ConceptBlockSchema = z.object({ title: z.string(), explanation: z.string(), ...CitedBase });
-export const DerivationBlockSchema = z.object({ title: z.string(), steps: z.array(z.string()), ...CitedBase });
-export const ExampleBlockSchema = z.object({ title: z.string(), problem: z.string(), solution: z.string(), ...CitedBase });
+export const ConceptBlockSchema = z.object({
+  title: z.string(),
+  explanation: z.string(),
+  ...CitedBase,
+});
+export const DerivationBlockSchema = z.object({
+  title: z.string(),
+  steps: z.array(z.string()),
+  ...CitedBase,
+});
+export const ExampleBlockSchema = z.object({
+  title: z.string(),
+  problem: z.string(),
+  solution: z.string(),
+  ...CitedBase,
+});
 export const SupplementItemSchema = z.object({
   title: z.string(),
   content: z.string(),
@@ -233,6 +279,7 @@ export const UsageStatsSchema = z.object({
   outputTokens: z.number().int().nonnegative(),
   estimatedCost: z.number().nonnegative(),
   currency: CurrencySchema,
+  attempts: z.number().int().positive().optional(),
 });
 
 export const ChapterNotesJSONSchema = z.object({
@@ -261,56 +308,144 @@ export const ChapterNotesJSONSchema = z.object({
   warnings: z.array(z.string()),
 });
 
-export const QuestionSchema = z.object({
-  id: z.string(), courseId: z.string(), chapterId: z.string(),
-  type: QuestionTypeSchema, difficulty: DifficultyLevelSchema,
-  stem: z.string(), options: z.array(z.string()).optional(),
-  answer: z.string(), explanation: z.string(), ...CitedBase, dedupeHash: z.string(),
-});
+export const QuestionSchema = z
+  .object({
+    id: z.string(),
+    courseId: z.string(),
+    chapterId: z.string(),
+    type: QuestionTypeSchema,
+    difficulty: DifficultyLevelSchema,
+    stem: z.string(),
+    options: z.array(z.string()).optional(),
+    answer: z.string(),
+    explanation: z.string(),
+    ...CitedBase,
+    dedupeHash: z.string(),
+  })
+  .superRefine((q, ctx) => {
+    if (q.type === 'choice' && (!q.options || q.options.length < 2)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['options'],
+        message: '选择题至少需要 2 个选项',
+      });
+    }
+  });
 
 export const ChapterQuestionsArtifactSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
-  inputHash: z.string(), courseId: z.string(), chapterId: z.string(),
-  generatedAt: z.string(), questions: z.array(QuestionSchema),
+  inputHash: z.string(),
+  courseId: z.string(),
+  chapterId: z.string(),
+  generatedAt: z.string(),
+  questions: z.array(QuestionSchema),
 });
 
 export const VlmPageArtifactSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
-  inputHash: z.string(), sourceId: z.string(), page: z.number().int().positive(),
-  providerModel: z.string(), text: z.string(), createdAt: z.string(),
+  inputHash: z.string(),
+  sourceId: z.string(),
+  page: z.number().int().positive(),
+  providerModel: z.string(),
+  text: z.string(),
+  createdAt: z.string(),
 });
 
 export const AnkiCardSchema = z.object({
-  id: z.string(), courseId: z.string(), chapterId: z.string(),
+  id: z.string(),
+  courseId: z.string(),
+  chapterId: z.string(),
   kind: z.enum(['formula', 'concept', 'pitfall', 'question', 'supplement']),
-  front: z.string(), back: z.string(), tags: z.array(z.string()),
-  citations: z.array(CitationSchema), dedupeHash: z.string(),
+  front: z.string(),
+  back: z.string(),
+  tags: z.array(z.string()),
+  citations: z.array(CitationSchema),
+  dedupeHash: z.string(),
 });
 
 const Refs = z.array(z.string()).default([]);
 export const LLMChapterOutputSchema = z.object({
   summary: z.object({
     overview: z.string().min(1),
-    keyTakeaways: z.array(z.object({ text: z.string().min(1), refs: Refs })).transform((a) => a.slice(0, 6)),
-    examFocus: z.array(z.object({ text: z.string().min(1), refs: Refs })).default([]).transform((a) => a.slice(0, 4)),
+    keyTakeaways: z
+      .array(z.object({ text: z.string().min(1), refs: Refs }))
+      .transform((a) => a.slice(0, 6)),
+    examFocus: z
+      .array(z.object({ text: z.string().min(1), refs: Refs }))
+      .default([])
+      .transform((a) => a.slice(0, 4)),
   }),
   formulas: z
-    .array(z.object({ name: z.string().min(1), latex: z.string().min(1), variables: z.string().default(''), conditions: z.string().optional(), refs: Refs }))
-    .default([]).transform((a) => a.slice(0, 8)),
+    .array(
+      z.object({
+        name: z.string().min(1),
+        latex: z.string().min(1),
+        variables: z.string().default(''),
+        conditions: z.string().optional(),
+        refs: Refs,
+      }),
+    )
+    .default([])
+    .transform((a) => a.slice(0, 8)),
   full: z.object({
-    concepts: z.array(z.object({ title: z.string().min(1), explanation: z.string().min(1), refs: Refs })).default([]).transform((a) => a.slice(0, 6)),
-    derivations: z.array(z.object({ title: z.string().min(1), steps: z.array(z.string().min(1)).min(1), refs: Refs })).default([]).transform((a) => a.slice(0, 3)),
-    examples: z.array(z.object({ title: z.string().min(1), problem: z.string().min(1), solution: z.string().min(1), refs: Refs })).default([]).transform((a) => a.slice(0, 3)),
-    pitfalls: z.array(z.object({ text: z.string().min(1), refs: Refs })).default([]).transform((a) => a.slice(0, 5)),
+    concepts: z
+      .array(z.object({ title: z.string().min(1), explanation: z.string().min(1), refs: Refs }))
+      .default([])
+      .transform((a) => a.slice(0, 6)),
+    derivations: z
+      .array(
+        z.object({
+          title: z.string().min(1),
+          steps: z.array(z.string().min(1)).min(1),
+          refs: Refs,
+        }),
+      )
+      .default([])
+      .transform((a) => a.slice(0, 3)),
+    examples: z
+      .array(
+        z.object({
+          title: z.string().min(1),
+          problem: z.string().min(1),
+          solution: z.string().min(1),
+          refs: Refs,
+        }),
+      )
+      .default([])
+      .transform((a) => a.slice(0, 3)),
+    pitfalls: z
+      .array(z.object({ text: z.string().min(1), refs: Refs }))
+      .default([])
+      .transform((a) => a.slice(0, 5)),
   }),
-  supplements: z.array(z.object({ title: z.string().min(1), content: z.string().min(1), refs: Refs })).default([]).transform((a) => a.slice(0, 4)),
+  supplements: z
+    .array(z.object({ title: z.string().min(1), content: z.string().min(1), refs: Refs }))
+    .default([])
+    .transform((a) => a.slice(0, 4)),
   questions: z
-    .array(z.object({
-      type: QuestionTypeSchema, difficulty: DifficultyLevelSchema.default('medium'),
-      stem: z.string().min(1), options: z.array(z.string()).optional(),
-      answer: z.string().min(1), explanation: z.string().min(1), refs: Refs,
-    }))
-    .default([]).transform((a) => a.slice(0, 6)),
+    .array(
+      z
+        .object({
+          type: QuestionTypeSchema,
+          difficulty: DifficultyLevelSchema.default('medium'),
+          stem: z.string().min(1),
+          options: z.array(z.string()).optional(),
+          answer: z.string().min(1),
+          explanation: z.string().min(1),
+          refs: Refs,
+        })
+        .superRefine((q, ctx) => {
+          if (q.type === 'choice' && (!q.options || q.options.length < 2)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['options'],
+              message: '选择题至少需要 2 个选项',
+            });
+          }
+        }),
+    )
+    .default([])
+    .transform((a) => a.slice(0, 6)),
 });
 
 export const JobStageStateSchema = z.object({
@@ -324,21 +459,36 @@ export const JobStageStateSchema = z.object({
 });
 
 export const JobLogEntrySchema = z.object({
-  at: z.string(), level: z.enum(['info', 'warn', 'error']),
-  stage: JobStageSchema.optional(), message: z.string(),
+  at: z.string(),
+  level: z.enum(['info', 'warn', 'error']),
+  stage: JobStageSchema.optional(),
+  message: z.string(),
 });
 
 export const JobSchema = z.object({
-  id: z.string(), courseId: z.string(), type: JobTypeSchema,
-  mode: BuildModeSchema.default('full'), useMock: z.boolean().default(false),
-  trialConfig: z.object({ maxChapters: z.number().int().positive().default(1), maxPages: z.number().int().positive().optional() }).optional(),
+  id: z.string(),
+  courseId: z.string(),
+  type: JobTypeSchema,
+  mode: BuildModeSchema.default('full'),
+  useMock: z.boolean().default(false),
+  trialConfig: z
+    .object({
+      maxChapters: z.number().int().positive().default(1),
+      maxPages: z.number().int().positive().optional(),
+    })
+    .optional(),
   targetChapterIds: z.array(z.string()).default([]),
-  status: JobStatusSchema, currentStage: JobStageSchema,
+  status: JobStatusSchema,
+  currentStage: JobStageSchema,
   progressPercent: z.number().min(0).max(100),
   stages: z.array(JobStageStateSchema),
   failedUnits: z.array(z.object({ unitKey: z.string(), stage: JobStageSchema, error: z.string() })),
-  bootId: z.string().optional(), heartbeatAt: z.string().optional(),
-  createdAt: z.string(), updatedAt: z.string(), finishedAt: z.string().optional(),
+  bootId: z.string().optional(),
+  pid: z.number().int().positive().optional(),
+  heartbeatAt: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  finishedAt: z.string().optional(),
 });
 
 export type Currency = z.infer<typeof CurrencySchema>;

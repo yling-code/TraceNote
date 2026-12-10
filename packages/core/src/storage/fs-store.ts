@@ -3,16 +3,31 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { ZodType, ZodTypeDef } from 'zod';
 import {
-  AnkiCardSchema, ChapterNotesJSONSchema, ChapterQuestionsArtifactSchema, ChapterSchema,
-  CourseSchema, JobLogEntrySchema, JobSchema, SegmentSchema, VlmPageArtifactSchema,
-  type AnkiCard, type Chapter, type ChapterNotesJSON, type ChapterQuestionsArtifact,
-  type Course, type Job, type JobLogEntry, type Segment, type VlmPageArtifact,
+  AnkiCardSchema,
+  ChapterNotesJSONSchema,
+  ChapterQuestionsArtifactSchema,
+  ChapterSchema,
+  CourseSchema,
+  JobLogEntrySchema,
+  JobSchema,
+  SegmentSchema,
+  VlmPageArtifactSchema,
+  type AnkiCard,
+  type Chapter,
+  type ChapterNotesJSON,
+  type ChapterQuestionsArtifact,
+  type Course,
+  type Job,
+  type JobLogEntry,
+  type Segment,
+  type VlmPageArtifact,
 } from '../types/schemas.js';
 
 export const sha256Hex = (input: string | Buffer, len = 64): string =>
   crypto.createHash('sha256').update(input).digest('hex').slice(0, len);
 
-export const newId = (prefix: string): string => `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+export const newId = (prefix: string): string =>
+  `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
 
 export function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -80,24 +95,80 @@ export async function readJsonl<T>(
     try {
       const parsed: unknown = JSON.parse(line);
       items.push(schema ? schema.parse(parsed) : (parsed as T));
-    } catch { /* ignore torn line */ }
+    } catch {
+      /* ignore torn line */
+    }
   }
   return items;
 }
 
 export interface CourseLockInfo {
-  bootId: string; pid: number; jobId: string; acquiredAt: string; heartbeatAt: string;
+  bootId: string;
+  pid: number;
+  jobId: string;
+  acquiredAt: string;
+  heartbeatAt: string;
 }
 
-export class CourseLockedError extends Error {
-  constructor(courseId: string, existing: CourseLockInfo) {
-    super(`课程 ${courseId} 正被任务 ${existing.jobId} 占用（进程 ${existing.pid}）`);
+export class CourseNotesError extends Error {
+  constructor(
+    message: string,
+    readonly statusCode: number,
+    readonly code: string,
+  ) {
+    super(message);
+    this.name = 'CourseNotesError';
+  }
+}
+
+export class NotFoundError extends CourseNotesError {
+  constructor(message: string) {
+    super(message, 404, 'NOT_FOUND');
+    this.name = 'NotFoundError';
+  }
+}
+
+export class ValidationError extends CourseNotesError {
+  constructor(message: string) {
+    super(message, 400, 'VALIDATION_ERROR');
+    this.name = 'ValidationError';
+  }
+}
+
+export class ReadOnlyCourseError extends CourseNotesError {
+  constructor(message: string) {
+    super(message, 400, 'READ_ONLY_COURSE');
+    this.name = 'ReadOnlyCourseError';
+  }
+}
+
+export class CourseLockedError extends CourseNotesError {
+  constructor(
+    courseId: string,
+    readonly existing: CourseLockInfo,
+  ) {
+    super(
+      `课程 ${courseId} 正被任务 ${existing.jobId} 占用（进程 ${existing.pid}）`,
+      409,
+      'COURSE_LOCKED',
+    );
     this.name = 'CourseLockedError';
   }
 }
 
+export function isCourseLockStale(
+  existing: CourseLockInfo | null,
+  callerBootId?: string,
+  staleMs = 30_000,
+): boolean {
+  if (!existing) return true;
+  if (callerBootId && existing.bootId === callerBootId) return false;
+  const hb = Date.parse(existing.heartbeatAt || existing.acquiredAt);
+  return !isPidAlive(existing.pid) || Number.isNaN(hb) || Date.now() - hb > staleMs;
+}
+
 const assertSafeId = (id: string, label: string) => {
-  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) throw new Error(`Invalid ${label}: ${id}`);
+  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) throw new ValidationError(`Invalid ${label}: ${id}`);
 };
 
 export class FSStore {
@@ -108,7 +179,8 @@ export class FSStore {
     this.dataDir = path.resolve(dataDir);
   }
 
-  ensureBaseDirs = () => fs.mkdir(path.join(this.dataDir, 'courses'), { recursive: true }).then(() => undefined);
+  ensureBaseDirs = () =>
+    fs.mkdir(path.join(this.dataDir, 'courses'), { recursive: true }).then(() => undefined);
   configPath = () => path.join(this.dataDir, 'config.json');
   coursesIndexPath = () => path.join(this.dataDir, 'courses.jsonl');
   jobsIndexPath = () => path.join(this.dataDir, 'jobs.jsonl');
@@ -122,15 +194,22 @@ export class FSStore {
     const base = this.courseDir(courseId);
     const resolved = path.resolve(base, relativePath);
     if (resolved !== base && !resolved.startsWith(base + path.sep)) {
-      throw new Error(`Path traversal blocked: ${relativePath}`);
+      throw new ValidationError(`Path traversal blocked: ${relativePath}`);
     }
     return resolved;
   }
 
-  private enqueueWrite(key: string, fn: () => Promise<void>): Promise<void> {
-    const next = (this.writeQueues.get(key) ?? Promise.resolve()).catch(() => undefined).then(fn);
-    this.writeQueues.set(key, next);
-    return next;
+  private enqueueWrite<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.writeQueues.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    this.writeQueues.set(
+      key,
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
   }
 
   private artifactPath(courseId: string, ...parts: string[]): string {
@@ -141,15 +220,21 @@ export class FSStore {
     const valid = CourseSchema.parse(course);
     await this.enqueueWrite(`course:${valid.id}`, async () => {
       await writeJsonAtomic(path.join(this.courseDir(valid.id), 'course.json'), valid);
-      await this.rebuildCoursesIndex();
     });
+    await this.rebuildCoursesIndex();
   }
 
-  loadCourse = (id: string) => readJsonIfExists(path.join(this.courseDir(id), 'course.json'), CourseSchema);
+  loadCourse = (id: string) =>
+    readJsonIfExists(path.join(this.courseDir(id), 'course.json'), CourseSchema);
 
   async deleteCourse(courseId: string): Promise<boolean> {
+    const activeLock = await this.getActiveCourseLock(courseId);
+    if (activeLock) throw new CourseLockedError(courseId, activeLock);
     const dir = this.courseDir(courseId);
-    const exists = await fs.access(dir).then(() => true, () => false);
+    const exists = await fs.access(dir).then(
+      () => true,
+      () => false,
+    );
     if (!exists) return false;
     await fs.rm(dir, { recursive: true, force: true });
     await Promise.all([this.rebuildCoursesIndex(), this.rebuildJobsIndex()]);
@@ -157,28 +242,43 @@ export class FSStore {
   }
 
   async listCourses(): Promise<Course[]> {
+    const hasIndex = await fs.access(this.coursesIndexPath()).then(
+      () => true,
+      () => false,
+    );
+    if (!hasIndex) return this.rebuildCoursesIndex();
     const indexed = await readJsonl(this.coursesIndexPath(), CourseSchema);
-    return indexed.length > 0
-      ? indexed.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      : this.rebuildCoursesIndex();
+    return indexed.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async rebuildCoursesIndex(): Promise<Course[]> {
-    await this.ensureBaseDirs();
-    const root = path.join(this.dataDir, 'courses');
-    const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
-    const courses: Course[] = [];
-    for (const e of entries) {
-      if (!e.isDirectory()) continue;
-      const c = await readJsonIfExists(path.join(root, e.name, 'course.json'), CourseSchema).catch(() => null);
-      if (c) courses.push(c);
-    }
-    courses.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    await writeFileAtomic(this.coursesIndexPath(), courses.map((c) => JSON.stringify(c)).join('\n') + (courses.length ? '\n' : ''));
-    return courses;
+  rebuildCoursesIndex(): Promise<Course[]> {
+    return this.enqueueWrite('index:courses', async () => {
+      await this.ensureBaseDirs();
+      const root = path.join(this.dataDir, 'courses');
+      const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
+      const courses: Course[] = [];
+      for (const e of entries) {
+        if (!e.isDirectory()) continue;
+        const c = await readJsonIfExists(
+          path.join(root, e.name, 'course.json'),
+          CourseSchema,
+        ).catch(() => null);
+        if (c) courses.push(c);
+      }
+      courses.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      await writeFileAtomic(
+        this.coursesIndexPath(),
+        courses.map((c) => JSON.stringify(c)).join('\n') + (courses.length ? '\n' : ''),
+      );
+      return courses;
+    });
   }
 
-  async writeRawFile(courseId: string, filename: string, content: Buffer | string): Promise<string> {
+  async writeRawFile(
+    courseId: string,
+    filename: string,
+    content: Buffer | string,
+  ): Promise<string> {
     const rel = path.posix.join('raw', filename.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_'));
     await writeFileAtomic(this.resolveCourseSubpath(courseId, rel), content);
     return rel;
@@ -190,39 +290,67 @@ export class FSStore {
   };
   loadParsedSegments = async (cid: string, sid: string): Promise<Segment[]> => {
     assertSafeId(sid, 'sourceId');
-    return ((await readJsonIfExists<Segment[]>(this.artifactPath(cid, 'parsed', `${sid}.json`))) ?? []).map((s) => SegmentSchema.parse(s));
+    return (
+      (await readJsonIfExists<Segment[]>(this.artifactPath(cid, 'parsed', `${sid}.json`))) ?? []
+    ).map((s) => SegmentSchema.parse(s));
   };
   saveVlmPage = (cid: string, art: VlmPageArtifact) => {
     assertSafeId(art.sourceId, 'sourceId');
-    return writeJsonAtomic(this.artifactPath(cid, 'vlm', `${art.sourceId}-p${art.page}.json`), VlmPageArtifactSchema.parse(art));
+    return writeJsonAtomic(
+      this.artifactPath(cid, 'vlm', `${art.sourceId}-p${art.page}.json`),
+      VlmPageArtifactSchema.parse(art),
+    );
   };
   loadVlmPage = (cid: string, sid: string, page: number) => {
     assertSafeId(sid, 'sourceId');
-    return readJsonIfExists(this.artifactPath(cid, 'vlm', `${sid}-p${page}.json`), VlmPageArtifactSchema);
+    return readJsonIfExists(
+      this.artifactPath(cid, 'vlm', `${sid}-p${page}.json`),
+      VlmPageArtifactSchema,
+    );
   };
-  saveChapters = (cid: string, chs: Chapter[]) => writeJsonAtomic(this.artifactPath(cid, 'chapters.json'), chs);
+  saveChapters = (cid: string, chs: Chapter[]) =>
+    writeJsonAtomic(this.artifactPath(cid, 'chapters.json'), chs);
   loadChapters = async (cid: string): Promise<Chapter[]> =>
-    ((await readJsonIfExists<Chapter[]>(this.artifactPath(cid, 'chapters.json'))) ?? []).map((c) => ChapterSchema.parse(c));
+    ((await readJsonIfExists<Chapter[]>(this.artifactPath(cid, 'chapters.json'))) ?? []).map((c) =>
+      ChapterSchema.parse(c),
+    );
   saveChapterNotes = (cid: string, n: ChapterNotesJSON) => {
     assertSafeId(n.chapterId, 'chapterId');
-    return writeJsonAtomic(this.artifactPath(cid, 'notes', `${n.chapterId}.json`), ChapterNotesJSONSchema.parse(n));
+    return writeJsonAtomic(
+      this.artifactPath(cid, 'notes', `${n.chapterId}.json`),
+      ChapterNotesJSONSchema.parse(n),
+    );
   };
   loadChapterNotes = (cid: string, chId: string) => {
     assertSafeId(chId, 'chapterId');
-    return readJsonIfExists(this.artifactPath(cid, 'notes', `${chId}.json`), ChapterNotesJSONSchema);
+    return readJsonIfExists(
+      this.artifactPath(cid, 'notes', `${chId}.json`),
+      ChapterNotesJSONSchema,
+    );
   };
   saveChapterQuestions = (cid: string, art: ChapterQuestionsArtifact) => {
     assertSafeId(art.chapterId, 'chapterId');
-    return writeJsonAtomic(this.artifactPath(cid, 'questions', `${art.chapterId}.json`), ChapterQuestionsArtifactSchema.parse(art));
+    return writeJsonAtomic(
+      this.artifactPath(cid, 'questions', `${art.chapterId}.json`),
+      ChapterQuestionsArtifactSchema.parse(art),
+    );
   };
   loadChapterQuestions = (cid: string, chId: string) => {
     assertSafeId(chId, 'chapterId');
-    return readJsonIfExists(this.artifactPath(cid, 'questions', `${chId}.json`), ChapterQuestionsArtifactSchema);
+    return readJsonIfExists(
+      this.artifactPath(cid, 'questions', `${chId}.json`),
+      ChapterQuestionsArtifactSchema,
+    );
   };
   saveAnkiCards = (cid: string, cards: AnkiCard[]) =>
-    writeJsonAtomic(this.artifactPath(cid, 'anki-cards.json'), cards.map((c) => AnkiCardSchema.parse(c)));
+    writeJsonAtomic(
+      this.artifactPath(cid, 'anki-cards.json'),
+      cards.map((c) => AnkiCardSchema.parse(c)),
+    );
   loadAnkiCards = async (cid: string): Promise<AnkiCard[]> =>
-    ((await readJsonIfExists<AnkiCard[]>(this.artifactPath(cid, 'anki-cards.json'))) ?? []).map((c) => AnkiCardSchema.parse(c));
+    ((await readJsonIfExists<AnkiCard[]>(this.artifactPath(cid, 'anki-cards.json'))) ?? []).map(
+      (c) => AnkiCardSchema.parse(c),
+    );
   async saveAnkiCsv(cid: string, csv: string): Promise<string> {
     const p = path.join(this.courseDir(cid), 'exports', 'anki.csv');
     await writeFileAtomic(p, csv);
@@ -238,37 +366,54 @@ export class FSStore {
     const valid = JobSchema.parse(job);
     await this.enqueueWrite(`job:${valid.id}`, async () => {
       await writeJsonAtomic(this.jobFile(valid.courseId, valid.id, '.json'), valid);
-      await this.rebuildJobsIndex();
     });
+    await this.rebuildJobsIndex();
   }
 
   async loadJob(jobId: string, courseId?: string): Promise<Job | null> {
     if (courseId) return readJsonIfExists(this.jobFile(courseId, jobId, '.json'), JobSchema);
-    return (await this.listJobs()).find((j) => j.id === jobId) ?? null;
+    const indexed = await this.listJobs();
+    const hit = indexed.find((j) => j.id === jobId);
+    if (hit) return readJsonIfExists(this.jobFile(hit.courseId, jobId, '.json'), JobSchema);
+    const scanned = await this.rebuildJobsIndex();
+    return scanned.find((j) => j.id === jobId) ?? null;
   }
 
   async listJobs(courseId?: string): Promise<Job[]> {
-    const all = await this.rebuildJobsIndex();
+    const hasIndex = await fs.access(this.jobsIndexPath()).then(
+      () => true,
+      () => false,
+    );
+    const all = hasIndex
+      ? (await readJsonl(this.jobsIndexPath(), JobSchema)).sort((a, b) =>
+          b.updatedAt.localeCompare(a.updatedAt),
+        )
+      : await this.rebuildJobsIndex();
     return courseId ? all.filter((j) => j.courseId === courseId) : all;
   }
 
-  async rebuildJobsIndex(): Promise<Job[]> {
-    await this.ensureBaseDirs();
-    const root = path.join(this.dataDir, 'courses');
-    const cDirs = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
-    const jobs: Job[] = [];
-    for (const d of cDirs) {
-      if (!d.isDirectory()) continue;
-      const jDir = path.join(root, d.name, 'jobs');
-      for (const f of await fs.readdir(jDir).catch(() => [])) {
-        if (!f.endsWith('.json')) continue;
-        const j = await readJsonIfExists(path.join(jDir, f), JobSchema).catch(() => null);
-        if (j) jobs.push(j);
+  rebuildJobsIndex(): Promise<Job[]> {
+    return this.enqueueWrite('index:jobs', async () => {
+      await this.ensureBaseDirs();
+      const root = path.join(this.dataDir, 'courses');
+      const cDirs = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
+      const jobs: Job[] = [];
+      for (const d of cDirs) {
+        if (!d.isDirectory()) continue;
+        const jDir = path.join(root, d.name, 'jobs');
+        for (const f of await fs.readdir(jDir).catch(() => [])) {
+          if (!f.endsWith('.json')) continue;
+          const j = await readJsonIfExists(path.join(jDir, f), JobSchema).catch(() => null);
+          if (j) jobs.push(j);
+        }
       }
-    }
-    jobs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    await writeFileAtomic(this.jobsIndexPath(), jobs.map((j) => JSON.stringify(j)).join('\n') + (jobs.length ? '\n' : ''));
-    return jobs;
+      jobs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      await writeFileAtomic(
+        this.jobsIndexPath(),
+        jobs.map((j) => JSON.stringify(j)).join('\n') + (jobs.length ? '\n' : ''),
+      );
+      return jobs;
+    });
   }
 
   appendJobLog = (cid: string, jid: string, entry: JobLogEntry) =>
@@ -277,9 +422,25 @@ export class FSStore {
     const logs = await readJsonl(this.jobFile(cid, jid, '.log.jsonl'), JobLogEntrySchema);
     return limit > 0 ? logs.slice(-limit) : logs;
   };
-  writeCancelSignal = (cid: string, jid: string) => writeFileAtomic(this.jobFile(cid, jid, '.cancel'), new Date().toISOString());
-  hasCancelSignal = (cid: string, jid: string) => fs.access(this.jobFile(cid, jid, '.cancel')).then(() => true, () => false);
-  clearCancelSignal = (cid: string, jid: string) => fs.rm(this.jobFile(cid, jid, '.cancel'), { force: true }).catch(() => undefined);
+  writeCancelSignal = (cid: string, jid: string) =>
+    writeFileAtomic(this.jobFile(cid, jid, '.cancel'), new Date().toISOString());
+  hasCancelSignal = (cid: string, jid: string) =>
+    fs.access(this.jobFile(cid, jid, '.cancel')).then(
+      () => true,
+      () => false,
+    );
+  clearCancelSignal = (cid: string, jid: string) =>
+    fs.rm(this.jobFile(cid, jid, '.cancel'), { force: true }).catch(() => undefined);
+
+  readCourseLock = (courseId: string): Promise<CourseLockInfo | null> =>
+    readJsonIfExists<CourseLockInfo>(path.join(this.courseDir(courseId), '.lock')).catch(
+      () => null,
+    );
+
+  async getActiveCourseLock(courseId: string, staleMs = 30_000): Promise<CourseLockInfo | null> {
+    const ex = await this.readCourseLock(courseId);
+    return ex && !isCourseLockStale(ex, undefined, staleMs) ? ex : null;
+  }
 
   async acquireCourseLock(courseId: string, info: CourseLockInfo, staleMs = 30_000): Promise<void> {
     const lp = path.join(this.courseDir(courseId), '.lock');
@@ -287,29 +448,35 @@ export class FSStore {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const h = await fs.open(lp, 'wx');
-        try { await h.writeFile(JSON.stringify(info), 'utf8'); } finally { await h.close(); }
+        try {
+          await h.writeFile(JSON.stringify(info), 'utf8');
+        } finally {
+          await h.close();
+        }
         return;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-        const ex = await readJsonIfExists<CourseLockInfo>(lp);
-        const hb = ex ? Date.parse(ex.heartbeatAt || ex.acquiredAt) : 0;
-        const stale =
-          !ex ||
-          (ex.bootId !== info.bootId &&
-            (ex.pid === process.pid || !isPidAlive(ex.pid) || Number.isNaN(hb) || Date.now() - hb > staleMs));
-        if (!stale && ex) throw new CourseLockedError(courseId, ex);
+        const ex = await this.readCourseLock(courseId);
+        if (ex && !isCourseLockStale(ex, info.bootId, staleMs)) {
+          throw new CourseLockedError(courseId, ex);
+        }
         await fs.rm(lp, { force: true }).catch(() => undefined);
       }
     }
+    const existing = await this.readCourseLock(courseId);
+    if (existing) throw new CourseLockedError(courseId, existing);
     throw new Error(`Unable to acquire lock for course ${courseId}`);
   }
 
   touchCourseLock = (cid: string, info: CourseLockInfo) =>
-    writeJsonAtomic(path.join(this.courseDir(cid), '.lock'), { ...info, heartbeatAt: new Date().toISOString() });
+    writeJsonAtomic(path.join(this.courseDir(cid), '.lock'), {
+      ...info,
+      heartbeatAt: new Date().toISOString(),
+    });
 
   async releaseCourseLock(cid: string, bootId: string): Promise<void> {
     const lp = path.join(this.courseDir(cid), '.lock');
-    const ex = await readJsonIfExists<CourseLockInfo>(lp);
+    const ex = await this.readCourseLock(cid);
     if (ex?.bootId === bootId) await fs.rm(lp, { force: true }).catch(() => undefined);
   }
 }

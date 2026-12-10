@@ -14,7 +14,12 @@ export async function GET(req: Request, ctx: Ctx): Promise<Response> {
     const res = await svc.exportAnkiCsv(id, { chapterId, writeFile: false });
     if (preview) {
       const cards = await svc.getCourseAnkiCards(id, chapterId);
-      return NextResponse.json({ filename: res.filename, cardCount: res.cardCount, csv: res.csv, cards });
+      return NextResponse.json({
+        filename: res.filename,
+        cardCount: res.cardCount,
+        csv: res.csv,
+        cards,
+      });
     }
     const encoded = encodeURIComponent(res.filename);
     return new Response(res.csv, {

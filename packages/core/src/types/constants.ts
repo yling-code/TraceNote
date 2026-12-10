@@ -31,7 +31,13 @@ export const PROVIDER_PRESETS = {
     supportsVision: false,
     jsonMode: 'json_object' as const,
     maxOutputTokens: 6144,
-    pricing: { inputPerMTok: 2.0, outputPerMTok: 8.0, imagePerPage: 0, currency: 'CNY' as const, charsPerToken: 1.6 },
+    pricing: {
+      inputPerMTok: 2.0,
+      outputPerMTok: 8.0,
+      imagePerPage: 0,
+      currency: 'CNY' as const,
+      charsPerToken: 1.6,
+    },
   },
   qwen: {
     preset: 'qwen' as const,
@@ -40,7 +46,13 @@ export const PROVIDER_PRESETS = {
     supportsVision: true,
     jsonMode: 'json_object' as const,
     maxOutputTokens: 6144,
-    pricing: { inputPerMTok: 3.0, outputPerMTok: 9.0, imagePerPage: 0.015, currency: 'CNY' as const, charsPerToken: 1.6 },
+    pricing: {
+      inputPerMTok: 3.0,
+      outputPerMTok: 9.0,
+      imagePerPage: 0.015,
+      currency: 'CNY' as const,
+      charsPerToken: 1.6,
+    },
   },
   gemini: {
     preset: 'gemini' as const,
@@ -49,7 +61,13 @@ export const PROVIDER_PRESETS = {
     supportsVision: true,
     jsonMode: 'json_object' as const,
     maxOutputTokens: 6144,
-    pricing: { inputPerMTok: 0.15, outputPerMTok: 0.6, imagePerPage: 0.001, currency: 'USD' as const, charsPerToken: 1.6 },
+    pricing: {
+      inputPerMTok: 0.15,
+      outputPerMTok: 0.6,
+      imagePerPage: 0.001,
+      currency: 'USD' as const,
+      charsPerToken: 1.6,
+    },
   },
   openai: {
     preset: 'openai' as const,
@@ -58,6 +76,12 @@ export const PROVIDER_PRESETS = {
     supportsVision: true,
     jsonMode: 'json_object' as const,
     maxOutputTokens: 6144,
-    pricing: { inputPerMTok: 0.15, outputPerMTok: 0.6, imagePerPage: 0.0025, currency: 'USD' as const, charsPerToken: 1.6 },
+    pricing: {
+      inputPerMTok: 0.15,
+      outputPerMTok: 0.6,
+      imagePerPage: 0.0025,
+      currency: 'USD' as const,
+      charsPerToken: 1.6,
+    },
   },
 } as const;

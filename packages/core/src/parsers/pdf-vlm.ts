@@ -44,7 +44,18 @@ export async function renderPdfPageToPng(
   try {
     await execFileAsync(
       binary,
-      ['-png', '-singlefile', '-r', String(dpi), '-f', String(page), '-l', String(page), pdfPath, prefix],
+      [
+        '-png',
+        '-singlefile',
+        '-r',
+        String(dpi),
+        '-f',
+        String(page),
+        '-l',
+        String(page),
+        pdfPath,
+        prefix,
+      ],
       { timeout: 30_000, signal: options?.signal },
     );
     return await fs.readFile(`${prefix}.png`);

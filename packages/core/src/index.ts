@@ -10,9 +10,19 @@ export {
   type CreateSourceFileInput,
   type IngestResult,
 } from './service.js';
-export { FSStore, CourseLockedError, sha256Hex, newId } from './storage/fs-store.js';
+export {
+  FSStore,
+  CourseNotesError,
+  CourseLockedError,
+  NotFoundError,
+  ValidationError,
+  ReadOnlyCourseError,
+  sha256Hex,
+  newId,
+} from './storage/fs-store.js';
+export { findWorkspaceRoot, loadRootEnvOnce, resolveDefaultDataDir } from './storage/env.js';
 export { ConfigStore, resolveEffectiveLlm, resolveEffectiveVlm } from './storage/config-store.js';
-export { parsePdfFile, type ParsedPdfResult } from './parsers/pdf-parser.js';
+export { parsePdfFile, resolvePdfjsAssetUrls, type ParsedPdfResult } from './parsers/pdf-parser.js';
 export {
   checkPdftoppmAvailable,
   renderPdfPageToPng,
@@ -21,7 +31,11 @@ export {
 export { parseTextContent, type ParsedTextResult } from './parsers/text-parser.js';
 export { chapterizeCourse } from './pipeline/chapterer.js';
 export { alignChaptersWithTranscripts } from './pipeline/aligner.js';
-export { estimateCourseCost, selectTrialChapters, type EstimateOptions } from './pipeline/estimator.js';
+export {
+  estimateCourseCost,
+  selectTrialChapters,
+  type EstimateOptions,
+} from './pipeline/estimator.js';
 export {
   buildChapterRefContext,
   expandAndValidateRefs,

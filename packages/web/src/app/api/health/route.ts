@@ -8,7 +8,12 @@ export async function GET(): Promise<NextResponse> {
   try {
     const svc = await ensureBootstrapped();
     const capabilities = await svc.checkCapabilities();
-    return NextResponse.json({ ok: true, demoCourseId: DEMO_COURSE_ID, capabilities, time: new Date().toISOString() });
+    return NextResponse.json({
+      ok: true,
+      demoCourseId: DEMO_COURSE_ID,
+      capabilities,
+      time: new Date().toISOString(),
+    });
   } catch (err) {
     return jsonError(err);
   }

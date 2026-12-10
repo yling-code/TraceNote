@@ -7,4 +7,5 @@ export * from './types/schemas.js';
 export * from './utils/citation-format.js';
 export * from './utils/csv.js';
 export * from './utils/json-repair.js';
+export * from './utils/quiz-utils.js';
 export * from './utils/text-utils.js';

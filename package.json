@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "课程笔记工厂 (course-notes) — PDF & 逐字稿转三层可溯源笔记、题库与 Anki CSV",
+  "packageManager": "pnpm@12.6.0",
   "engines": {
     "node": ">=22.0.0",
     "pnpm": ">=9.0.0"
@@ -11,8 +12,8 @@
     "build": "pnpm -r build",
     "test": "pnpm -r test",
     "lint": "eslint .",
-    "format:check": "prettier --check \"packages/**/*.{ts,tsx,css,json}\" \"scripts/*.mjs\"",
-    "format": "prettier --write \"packages/**/*.{ts,tsx,css,json}\" \"scripts/*.mjs\"",
+    "format:check": "prettier --check \"packages/**/*.{ts,tsx,css,json,mjs}\" \"scripts/*.mjs\"",
+    "format": "prettier --write \"packages/**/*.{ts,tsx,css,json,mjs}\" \"scripts/*.mjs\"",
     "loc": "node scripts/count-loc.mjs",
     "cli": "pnpm --filter @course-notes/cli start",
     "web:dev": "pnpm --filter @course-notes/web dev",

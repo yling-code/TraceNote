@@ -1,23 +1,43 @@
 import { ALIGNMENT_THRESHOLDS } from '../types/constants.js';
 import type {
-  Chapter, Citation, ConfidenceLevel, CourseModality, Segment, Source, SupplementItem,
+  Chapter,
+  Citation,
+  ConfidenceLevel,
+  CourseModality,
+  Segment,
+  Source,
+  SupplementItem,
 } from '../types/schemas.js';
 import { formatCitationLabel } from '../utils/citation-format.js';
 import { containmentRatio } from '../utils/text-utils.js';
 
 export interface RefEntry {
-  refCode: string; segment: Segment; source: Source; multiSameModality: boolean;
+  refCode: string;
+  segment: Segment;
+  source: Source;
+  multiSameModality: boolean;
 }
 
 export interface ChapterRefContext {
-  chapter: Chapter; modality: CourseModality; pureTextMode: boolean;
-  refMap: Map<string, RefEntry>; pdfRefs: string[]; transcriptRefs: string[]; textRefs: string[];
-  alignedSegmentIdSet: Set<string>; chapterPdfText: string;
+  chapter: Chapter;
+  modality: CourseModality;
+  pureTextMode: boolean;
+  vlmVerifiedPages?: Set<string>;
+  refMap: Map<string, RefEntry>;
+  pdfRefs: string[];
+  transcriptRefs: string[];
+  textRefs: string[];
+  alignedSegmentIdSet: Set<string>;
+  chapterPdfText: string;
 }
 
 export function buildChapterRefContext(params: {
-  chapter: Chapter; modality: CourseModality; pureTextMode: boolean;
-  sources: Source[]; segmentMap: Map<string, Segment>;
+  chapter: Chapter;
+  modality: CourseModality;
+  pureTextMode: boolean;
+  vlmVerifiedPages?: Set<string>;
+  sources: Source[];
+  segmentMap: Map<string, Segment>;
 }): ChapterRefContext {
   const srcMap = new Map(params.sources.map((s) => [s.id, s]));
   const pdfCnt = params.sources.filter((s) => s.kind === 'pdf').length;
@@ -25,7 +45,10 @@ export function buildChapterRefContext(params: {
   const txtCnt = params.sources.filter((s) => s.kind !== 'pdf' && !s.hasTimestamps).length;
 
   const refMap = new Map<string, RefEntry>();
-  const pdfRefs: string[] = [], transcriptRefs: string[] = [], textRefs: string[] = [], pdfTexts: string[] = [];
+  const pdfRefs: string[] = [];
+  const transcriptRefs: string[] = [];
+  const textRefs: string[] = [];
+  const pdfTexts: string[] = [];
 
   for (const id of params.chapter.pdfSegmentIds) {
     const seg = params.segmentMap.get(id);
@@ -33,7 +56,12 @@ export function buildChapterRefContext(params: {
     if (!seg || !src) continue;
     const p = seg.page ?? seg.index + 1;
     const code = pdfCnt > 1 ? `P${src.order + 1}-${p}` : `P${p}`;
-    refMap.set(code.toUpperCase(), { refCode: code, segment: seg, source: src, multiSameModality: pdfCnt > 1 });
+    refMap.set(code.toUpperCase(), {
+      refCode: code,
+      segment: seg,
+      source: src,
+      multiSameModality: pdfCnt > 1,
+    });
     pdfRefs.push(code);
     if (seg.text.trim()) pdfTexts.push(seg.text);
   }
@@ -46,44 +74,102 @@ export function buildChapterRefContext(params: {
     if (seg.kind === 'transcript_cue') {
       const seq = String(++trSeq).padStart(3, '0');
       const code = trCnt > 1 ? `T${src.order + 1}-${seq}` : `T${seq}`;
-      refMap.set(code.toUpperCase(), { refCode: code, segment: seg, source: src, multiSameModality: trCnt > 1 });
+      refMap.set(code.toUpperCase(), {
+        refCode: code,
+        segment: seg,
+        source: src,
+        multiSameModality: trCnt > 1,
+      });
       transcriptRefs.push(code);
     } else {
       const para = seg.paragraphIndex ?? seg.index + 1;
       const code = txtCnt > 1 ? `S${src.order + 1}-§${para}` : `§${para}`;
-      refMap.set(code.toUpperCase(), { refCode: code, segment: seg, source: src, multiSameModality: txtCnt > 1 });
+      refMap.set(code.toUpperCase(), {
+        refCode: code,
+        segment: seg,
+        source: src,
+        multiSameModality: txtCnt > 1,
+      });
       textRefs.push(code);
     }
   }
 
   return {
-    chapter: params.chapter, modality: params.modality, pureTextMode: params.pureTextMode,
-    refMap, pdfRefs, transcriptRefs, textRefs,
+    chapter: params.chapter,
+    modality: params.modality,
+    pureTextMode: params.pureTextMode,
+    vlmVerifiedPages: params.vlmVerifiedPages,
+    refMap,
+    pdfRefs,
+    transcriptRefs,
+    textRefs,
     alignedSegmentIdSet: new Set(params.chapter.alignment?.segmentIds ?? []),
     chapterPdfText: pdfTexts.join('\n'),
   };
 }
 
 const normRef = (raw: string) =>
-  raw.trim().replace(/^\[|\]$/g, '').replace(/^(?:pdf|transcript|text):/i, '').trim().toUpperCase();
+  raw
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .replace(/^(?:pdf|transcript|text):/i, '')
+    .trim()
+    .toUpperCase();
 
-function toCitation(entry: RefEntry, pureTextMode: boolean, isFormula: boolean): Citation {
+function toCitation(entry: RefEntry, ctx: ChapterRefContext, isFormula: boolean): Citation {
   const seg = entry.segment;
   const multi = entry.multiSameModality ? entry.source.name : undefined;
   const quote = seg.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined;
   if (seg.kind === 'pdf_page') {
     const page = seg.page ?? seg.index + 1;
-    const confidence: ConfidenceLevel = !pureTextMode ? 'high'
-      : seg.pageKind === 'scanned' ? 'low'
-      : seg.pageKind === 'formula_dense' ? (isFormula ? 'low' : 'medium') : 'high';
-    return { kind: 'pdf', label: formatCitationLabel({ kind: 'pdf', page }, multi), sourceId: entry.source.id, segmentId: seg.id, page, quote, confidence };
+    const visualVerified = ctx.vlmVerifiedPages
+      ? ctx.vlmVerifiedPages.has(`${entry.source.id}:${page}`)
+      : !ctx.pureTextMode;
+    const confidence: ConfidenceLevel =
+      seg.pageKind === 'scanned'
+        ? visualVerified
+          ? 'high'
+          : 'low'
+        : seg.pageKind === 'formula_dense'
+          ? visualVerified
+            ? 'high'
+            : isFormula
+              ? 'low'
+              : 'medium'
+          : 'high';
+    return {
+      kind: 'pdf',
+      label: formatCitationLabel({ kind: 'pdf', page }, multi),
+      sourceId: entry.source.id,
+      segmentId: seg.id,
+      page,
+      quote,
+      confidence,
+    };
   }
   if (seg.kind === 'transcript_cue') {
     const startSec = seg.startSec ?? 0;
-    return { kind: 'transcript', label: formatCitationLabel({ kind: 'transcript', startSec }, multi), sourceId: entry.source.id, segmentId: seg.id, startSec, endSec: seg.endSec, quote, confidence: 'high' };
+    return {
+      kind: 'transcript',
+      label: formatCitationLabel({ kind: 'transcript', startSec }, multi),
+      sourceId: entry.source.id,
+      segmentId: seg.id,
+      startSec,
+      endSec: seg.endSec,
+      quote,
+      confidence: 'high',
+    };
   }
   const paragraphIndex = seg.paragraphIndex ?? seg.index + 1;
-  return { kind: 'text', label: formatCitationLabel({ kind: 'text', paragraphIndex }, multi), sourceId: entry.source.id, segmentId: seg.id, paragraphIndex, quote, confidence: 'high' };
+  return {
+    kind: 'text',
+    label: formatCitationLabel({ kind: 'text', paragraphIndex }, multi),
+    sourceId: entry.source.id,
+    segmentId: seg.id,
+    paragraphIndex,
+    quote,
+    confidence: 'high',
+  };
 }
 
 export function expandAndValidateRefs(
@@ -96,15 +182,27 @@ export function expandAndValidateRefs(
   for (const raw of rawRefs) {
     const entry = ctx.refMap.get(normRef(raw));
     if (!entry || seen.has(entry.segment.id)) continue;
-    if (options?.transcriptOnly && (entry.segment.kind === 'pdf_page' || !ctx.alignedSegmentIdSet.has(entry.segment.id))) continue;
+    if (
+      options?.transcriptOnly &&
+      (entry.segment.kind === 'pdf_page' || !ctx.alignedSegmentIdSet.has(entry.segment.id))
+    ) {
+      continue;
+    }
     seen.add(entry.segment.id);
-    citations.push(toCitation(entry, ctx.pureTextMode, Boolean(options?.isFormula)));
+    citations.push(toCitation(entry, ctx, Boolean(options?.isFormula)));
   }
   if (!citations.length) {
-    return { citations: [{ kind: 'inferred', label: '推断', confidence: 'low' }], inferred: true, confidence: 'low' };
+    return {
+      citations: [{ kind: 'inferred', label: '推断', confidence: 'low' }],
+      inferred: true,
+      confidence: 'low',
+    };
   }
-  const confidence: ConfidenceLevel = citations.some((c) => c.confidence === 'low') ? 'low'
-    : citations.some((c) => c.confidence === 'medium') ? 'medium' : 'high';
+  const confidence: ConfidenceLevel = citations.some((c) => c.confidence === 'low')
+    ? 'low'
+    : citations.some((c) => c.confidence === 'medium')
+      ? 'medium'
+      : 'high';
   return { citations, inferred: false, confidence };
 }
 
@@ -118,12 +216,21 @@ export function validateSupplements(
   for (const sup of rawSupplements) {
     const res = expandAndValidateRefs(sup.refs, ctx, { transcriptOnly: true });
     if (res.inferred || !res.citations.length) continue;
-    if (ctx.chapterPdfText.length >= 40 && containmentRatio(sup.content, ctx.chapterPdfText) >= ALIGNMENT_THRESHOLDS.noveltyMaxPdfOverlap) continue;
+    if (
+      ctx.chapterPdfText.length >= 40 &&
+      containmentRatio(sup.content, ctx.chapterPdfText) >= ALIGNMENT_THRESHOLDS.noveltyMaxPdfOverlap
+    ) {
+      continue;
+    }
     valid.push({
-      title: sup.title, content: sup.content, citations: res.citations,
+      title: sup.title,
+      content: sup.content,
+      citations: res.citations,
       evidence: {
-        matchedKeywords: alignment.matchedKeywords, timeRange: alignment.timeRange,
-        paragraphRange: alignment.paragraphRange, transcriptExcerpt: res.citations[0]!.quote ?? '',
+        matchedKeywords: alignment.matchedKeywords,
+        timeRange: alignment.timeRange,
+        paragraphRange: alignment.paragraphRange,
+        transcriptExcerpt: res.citations[0]!.quote ?? '',
       },
       confidence: alignment.score >= 0.4 ? 'high' : 'medium',
     });

@@ -7,7 +7,10 @@ export const dynamic = 'force-dynamic';
 export async function GET(): Promise<NextResponse> {
   try {
     const svc = getService();
-    const [config, capabilities] = await Promise.all([svc.getMaskedConfig(), svc.checkCapabilities()]);
+    const [config, capabilities] = await Promise.all([
+      svc.getMaskedConfig(),
+      svc.checkCapabilities(),
+    ]);
     return NextResponse.json({ config, capabilities });
   } catch (err) {
     return jsonError(err);

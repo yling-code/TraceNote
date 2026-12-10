@@ -85,7 +85,7 @@ docker compose up -d --build
 
 ## Provider 配置指南（纯 DeepSeek 可用）
 
-支持网页端「**模型设置**（`/settings`，保存到 `data/config.json`，界面自动脱敏 API Key）」或根目录 `.env` 环境变量（详见 [.env.example](./.env.example)）：
+支持网页端「**模型设置**（`/settings`，保存到 `data/config.json`，支持配置 `jsonMode` / 并发数 / 最大输出 Token / 超时与清空 `pdftoppm` 路径，界面自动脱敏 API Key）」或根目录 `.env` 环境变量（本地 Web、CLI 与 Docker 均自动加载根目录 `.env` 并共享根目录 `./data`，详见 [.env.example](./.env.example)）：
 
 | 模式 | 适用场景 | 配置要点 |
 | :--- | :--- | :--- |

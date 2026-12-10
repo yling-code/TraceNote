@@ -17,18 +17,57 @@ export async function GET(req: Request, ctx: Ctx): Promise<Response> {
     const range = req.headers.get('range');
     if (range) {
       const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-      if (!m) return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${total}` } });
-      const start = m[1] ? Number(m[1]) : Math.max(0, total - Number(m[2] || 0));
-      const end = m[2] ? Math.min(total - 1, Number(m[2])) : total - 1;
-      if (start > end || start >= total) return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${total}` } });
-      return new Response(Readable.toWeb(createReadStream(found.filePath, { start, end })) as ReadableStream, {
-        status: 206,
-        headers: { 'Content-Type': ct, 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${end}/${total}`, 'Content-Length': String(end - start + 1) },
-      });
+      if (!m || (!m[1] && !m[2])) {
+        return new Response(null, {
+          status: 416,
+          headers: { 'Content-Range': `bytes */${total}` },
+        });
+      }
+      let start: number;
+      let end: number;
+      if (!m[1]) {
+        const suffixLen = Number(m[2]);
+        if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+          return new Response(null, {
+            status: 416,
+            headers: { 'Content-Range': `bytes */${total}` },
+          });
+        }
+        start = Math.max(0, total - suffixLen);
+        end = total - 1;
+      } else {
+        start = Number(m[1]);
+        end = m[2] ? Math.min(total - 1, Number(m[2])) : total - 1;
+      }
+      if (start > end || start >= total) {
+        return new Response(null, {
+          status: 416,
+          headers: { 'Content-Range': `bytes */${total}` },
+        });
+      }
+      return new Response(
+        Readable.toWeb(createReadStream(found.filePath, { start, end })) as ReadableStream,
+        {
+          status: 206,
+          headers: {
+            'Content-Type': ct,
+            'Accept-Ranges': 'bytes',
+            'Content-Range': `bytes ${start}-${end}/${total}`,
+            'Content-Length': String(end - start + 1),
+          },
+        },
+      );
     }
     return new Response(Readable.toWeb(createReadStream(found.filePath)) as ReadableStream, {
       status: 200,
-      headers: { 'Content-Type': ct, 'Accept-Ranges': 'bytes', 'Content-Length': String(total), 'Cache-Control': 'private, max-age=300' },
+      headers: {
+        'Content-Type': ct,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(total),
+        'Cache-Control': 'private, max-age=300',
+      },
     });
-  } catch (err) { return jsonError(err); }
+  } catch (err) {
+    return jsonError(err);
+  }
 }
