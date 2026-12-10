@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { resolvePdfPageWarning, type Source } from '@course-notes/core/shared';
+import { IconSidebar } from './BrandIcons';
 
 type PdfViewport = { width: number; height: number };
 type PdfPageProxy = {
@@ -20,6 +21,10 @@ type PdfDocProxy = {
 export function PdfPane({
   courseId,
   pdfSources,
+  hasTranscriptTab,
+  onSwitchToTranscript,
+  tocCollapsed,
+  onToggleToc,
   activeSourceId,
   page,
   jumpNotice,
@@ -29,6 +34,10 @@ export function PdfPane({
 }: {
   courseId: string;
   pdfSources: Source[];
+  hasTranscriptTab?: boolean;
+  onSwitchToTranscript?: () => void;
+  tocCollapsed?: boolean;
+  onToggleToc?: () => void;
   activeSourceId: string;
   page: number;
   jumpNotice?: string | null;
@@ -85,8 +94,8 @@ export function PdfPane({
   }, [courseId, source?.id]);
 
   useEffect(() => {
-    const doc = docRef.current,
-      canvas = canvasRef.current;
+    const doc = docRef.current;
+    const canvas = canvasRef.current;
     if (!doc || !canvas || loading || !numPages) return;
     const p = Math.min(Math.max(1, page), numPages);
     let dead = false;
@@ -95,11 +104,12 @@ export function PdfPane({
         taskRef.current?.cancel();
         const pg = await doc.getPage(p);
         if (dead) return;
-        const dpr = Math.min(window.devicePixelRatio || 1, 2),
-          vp = pg.getViewport({ scale: scale * 1.4 });
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const vp = pg.getViewport({ scale: scale * 1.4 });
         canvas.width = Math.floor(vp.width * dpr);
         canvas.height = Math.floor(vp.height * dpr);
         canvas.style.width = `${Math.round(scale * 100)}%`;
+        canvas.style.maxWidth = scale <= 1 ? '100%' : 'none';
         canvas.style.height = 'auto';
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
@@ -108,8 +118,9 @@ export function PdfPane({
         taskRef.current = task;
         await task.promise;
       } catch (e) {
-        if ((e as { name?: string })?.name !== 'RenderingCancelledException' && !dead)
+        if ((e as { name?: string })?.name !== 'RenderingCancelledException' && !dead) {
           setError(`第 ${p} 页渲染失败：${String(e)}`);
+        }
       }
     })();
     return () => {
@@ -118,89 +129,173 @@ export function PdfPane({
     };
   }, [page, scale, numPages, loading]);
 
-  if (!source) return <div className="muted">当前课程无 PDF 原文。</div>;
+  if (!source) {
+    return (
+      <div className="pdf-viewport muted" style={{ display: 'grid', placeItems: 'center' }}>
+        当前课程无 PDF 讲义
+      </div>
+    );
+  }
+
   const warn = resolvePdfPageWarning(pageMeta, hasVlm);
+  const totalPages = numPages || source.pageCount || '?';
 
   return (
-    <div className="stack" style={{ gap: 10 }}>
-      <div className="row-between">
-        {pdfSources.length > 1 ? (
-          <select
-            className="select"
-            style={{ width: 'auto', padding: '4px 8px' }}
-            value={source.id}
-            onChange={(e) => onChangeSource(e.target.value)}
-          >
-            {pdfSources.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
-          </select>
-        ) : (
-          <span className="muted mono" style={{ fontSize: 12.5 }}>
-            {source.name}
-          </span>
-        )}
-        <div className="row" style={{ gap: 6 }}>
+    <>
+      <div className="pane-toolbar">
+        <div className="row" style={{ gap: 8, minWidth: 0, flexWrap: 'nowrap' }}>
+          {onToggleToc && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              style={{ padding: '0 6px' }}
+              onClick={onToggleToc}
+              title={tocCollapsed ? '展开章节目录' : '收起章节目录'}
+              aria-label={tocCollapsed ? '展开章节目录' : '收起章节目录'}
+            >
+              <IconSidebar />
+            </button>
+          )}
+
+          {hasTranscriptTab && onSwitchToTranscript ? (
+            <div className="segmented">
+              <button type="button" className="seg-btn active">
+                讲义
+              </button>
+              <button type="button" className="seg-btn" onClick={onSwitchToTranscript}>
+                逐字稿
+              </button>
+            </div>
+          ) : null}
+
+          {pdfSources.length > 1 ? (
+            <select
+              className="select mono"
+              style={{ width: 'auto', height: 28, padding: '2px 8px', fontSize: 12 }}
+              value={source.id}
+              onChange={(e) => onChangeSource(e.target.value)}
+            >
+              {pdfSources.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span
+              className="muted mono hide-xs"
+              style={{
+                fontSize: 12,
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                maxWidth: hasTranscriptTab ? 130 : 210,
+              }}
+              title={source.name}
+            >
+              {source.name}
+            </span>
+          )}
+        </div>
+
+        <div className="row" style={{ gap: 4, flexWrap: 'nowrap', flexShrink: 0 }}>
           <button
             type="button"
-            className="btn btn-sm"
+            className="btn btn-sm btn-ghost"
+            style={{ padding: '0 7px' }}
             disabled={page <= 1}
             onClick={() => onChangePage(page - 1)}
+            aria-label="上一页"
+            title="上一页"
           >
-            上一页
+            ‹
           </button>
-          <span className="mono" style={{ fontSize: 13 }} data-testid="pdf-page-indicator">
-            p.{page} / {numPages || source.pageCount || '?'}
+          <span
+            className="mono num"
+            style={{ fontSize: 12.5, minWidth: 58, textAlign: 'center' }}
+            data-testid="pdf-page-indicator"
+          >
+            p.{page} / {totalPages}
           </span>
           <button
             type="button"
-            className="btn btn-sm"
+            className="btn btn-sm btn-ghost"
+            style={{ padding: '0 7px' }}
             disabled={numPages > 0 && page >= numPages}
             onClick={() => onChangePage(page + 1)}
+            aria-label="下一页"
+            title="下一页"
           >
-            下一页
+            ›
           </button>
+
+          <span className="topbar-divider" style={{ margin: '0 2px' }} />
+
           <button
             type="button"
-            className="btn btn-sm"
+            className="btn btn-sm btn-ghost"
+            style={{ padding: '0 6px' }}
             onClick={() => setScale((s) => Math.max(0.75, +(s - 0.15).toFixed(2)))}
+            aria-label="缩小"
           >
-            -
+            −
           </button>
-          <span className="mono muted" style={{ fontSize: 12 }}>
+          <span
+            className="mono muted num"
+            style={{ fontSize: 11.5, minWidth: 38, textAlign: 'center' }}
+          >
             {Math.round(scale * 100)}%
           </span>
           <button
             type="button"
-            className="btn btn-sm"
+            className="btn btn-sm btn-ghost"
+            style={{ padding: '0 6px' }}
             onClick={() => setScale((s) => Math.min(2, +(s + 0.15).toFixed(2)))}
+            aria-label="放大"
           >
             +
           </button>
         </div>
       </div>
+
       {jumpNotice && (
-        <div className="banner banner-blue" data-testid="pdf-jump-notice">
+        <div
+          className="pane-inline-strip"
+          style={{ background: 'var(--brand-soft)', color: 'var(--brand-ink)' }}
+          data-testid="pdf-jump-notice"
+        >
           {jumpNotice}
         </div>
       )}
+
       {warn && (
-        <div className="banner banner-amber" data-testid="pdf-page-warning">
-          ⚠ 第 {page} 页：{warn}
+        <div
+          className="pane-inline-strip"
+          style={{ background: 'var(--amber-soft)', color: 'var(--amber)' }}
+          data-testid="pdf-page-warning"
+        >
+          第 {page} 页：{warn}
         </div>
       )}
-      {error && <div className="banner banner-danger">{error}</div>}
-      <div className="pdf-stage">
+
+      {error && (
+        <div
+          className="pane-inline-strip"
+          style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
+        >
+          {error}
+        </div>
+      )}
+
+      <div className="pdf-viewport">
         {loading ? (
-          <div className="muted" style={{ alignSelf: 'center' }}>
-            正在离线渲染 PDF 讲义…
+          <div className="muted" style={{ textAlign: 'center', paddingTop: 48 }}>
+            正在离线渲染讲义…
           </div>
         ) : (
           <canvas ref={canvasRef} className="pdf-canvas" />
         )}
       </div>
-    </div>
+    </>
   );
 }

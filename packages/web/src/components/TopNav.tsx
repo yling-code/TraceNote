@@ -2,8 +2,8 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useEffect, useState } from 'react';
 import type { Capabilities } from '@course-notes/core/shared';
+import { ThemeToggleButton, TraceNoteMark } from './BrandIcons';
 
 export function TopNav({
   mode,
@@ -15,44 +15,33 @@ export function TopNav({
   vlmModel?: string;
 }) {
   const pathname = usePathname();
-  const [theme, setTheme] = useState<'light' | 'dark'>('light');
-  useEffect(() => {
-    setTheme(document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light');
-  }, []);
+  if (pathname.startsWith('/courses/')) return null;
 
-  const toggle = () => {
-    const next = theme === 'dark' ? 'light' : 'dark';
-    document.documentElement.dataset.theme = next;
-    try {
-      localStorage.setItem('cn_theme', next);
-    } catch {
-      /* ignore */
-    }
-    setTheme(next);
-  };
-  const badge =
+  const statusMeta =
     mode === 'multimodal'
-      ? { cls: 'pill pill-green', text: `多模态 · ${vlmModel || llmModel}` }
+      ? { dot: 'green', label: vlmModel || llmModel || '多模态就绪' }
       : mode === 'text_only'
-        ? { cls: 'pill pill-blue', text: `纯文本 · ${llmModel}` }
-        : { cls: 'pill pill-amber', text: '免 Key 体验模式' };
+        ? { dot: 'brand', label: llmModel || '文本模型就绪' }
+        : { dot: 'amber', label: '体验模式' };
 
   return (
     <header className="topbar">
       <div className="topbar-left">
         <Link href="/" className="brand">
-          <span className="brand-mark">CN</span>
-          <span>课程笔记工厂</span>
+          <TraceNoteMark size={21} />
+          <span className="brand-cn">溯记</span>
+          <span className="brand-en">TraceNote</span>
         </Link>
+        <span className="topbar-divider" aria-hidden="true" />
         <nav className="nav-links" aria-label="主导航">
           <Link href="/" className={`nav-link${pathname === '/' ? ' active' : ''}`}>
-            课程库
+            工作台
           </Link>
           <Link
             href="/import"
             className={`nav-link${pathname.startsWith('/import') ? ' active' : ''}`}
           >
-            导入新课
+            导入课程
           </Link>
           <Link
             href="/settings"
@@ -63,12 +52,11 @@ export function TopNav({
         </nav>
       </div>
       <div className="topbar-right">
-        <Link href="/settings" className={badge.cls}>
-          {badge.text}
+        <Link href="/settings" className="status-dot-link" title="查看或修改模型配置">
+          <span className={`status-dot ${statusMeta.dot}`} />
+          <span className="mono">{statusMeta.label}</span>
         </Link>
-        <button type="button" className="btn btn-sm" onClick={toggle} aria-label="切换亮暗主题">
-          {theme === 'dark' ? '☀ 亮色' : '☾ 暗色'}
-        </button>
+        <ThemeToggleButton />
       </div>
     </header>
   );

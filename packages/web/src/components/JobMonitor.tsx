@@ -4,17 +4,26 @@ import { useEffect, useState } from 'react';
 import type { Job, JobLogEntry } from '@course-notes/core/shared';
 
 const STAGE_NAME: Record<string, string> = {
-  vlm_ocr: 'VLM 扫描/公式页识图',
-  generate_chapters: '三层笔记与题库生成',
-  build_anki: '题库去重与 Anki 派生',
+  vlm_ocr: '视觉识图',
+  generate_chapters: '章节精炼',
+  build_anki: '题库闪卡',
 };
+
+const STAGE_STATUS_TEXT: Record<string, string> = {
+  pending: '待执行',
+  running: '进行中',
+  completed: '已完成',
+  skipped: '已跳过',
+  failed: '失败',
+};
+
 const STATUS_META: Record<Job['status'], { label: string; cls: string }> = {
-  queued: { label: '排队中', cls: 'pill pill-blue' },
-  running: { label: '运行中', cls: 'pill pill-blue' },
-  interrupted: { label: '已中断（可续跑）', cls: 'pill pill-amber' },
-  cancelled: { label: '已取消（产物已保留）', cls: 'pill pill-amber' },
-  failed: { label: '部分失败（可重试）', cls: 'pill pill-danger' },
-  completed: { label: '已完成', cls: 'pill pill-green' },
+  queued: { label: '排队中', cls: 'tag tag-brand' },
+  running: { label: '运行中', cls: 'tag tag-brand' },
+  interrupted: { label: '已中断', cls: 'tag tag-amber' },
+  cancelled: { label: '已取消', cls: 'tag tag-amber' },
+  failed: { label: '部分失败', cls: 'tag tag-danger' },
+  completed: { label: '已完成', cls: 'tag tag-green' },
 };
 
 export function JobMonitor({
@@ -26,13 +35,15 @@ export function JobMonitor({
 }) {
   const [job, setJob] = useState<Job | null>(null);
   const [logs, setLogs] = useState<JobLogEntry[]>([]);
+  const [showLogs, setShowLogs] = useState(false);
   const [busy, setBusy] = useState(false);
   const [pollKey, setPollKey] = useState(0);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    let active = true,
-      timer: ReturnType<typeof setTimeout> | undefined;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
     const poll = async () => {
       try {
         const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
@@ -44,12 +55,17 @@ export function JobMonitor({
         }
         setJob(d.job);
         setLogs(d.logs ?? []);
-        if (d.job.status === 'queued' || d.job.status === 'running') timer = setTimeout(poll, 1000);
-        else onJobDone?.(d.job);
+        if (d.job.status === 'failed') setShowLogs(true);
+        if (d.job.status === 'queued' || d.job.status === 'running') {
+          timer = setTimeout(poll, 1000);
+        } else {
+          onJobDone?.(d.job);
+        }
       } catch (e) {
         if (active) setErr(String(e));
       }
     };
+
     poll();
     return () => {
       active = false;
@@ -77,25 +93,36 @@ export function JobMonitor({
     }
   };
 
-  if (err) return <div className="banner banner-danger">{err}</div>;
-  if (!job) return <div className="panel muted">正在加载任务状态…</div>;
+  if (err) return <div className="notice-strip notice-danger">{err}</div>;
+  if (!job) return <div className="surface-sheet muted">正在同步构建状态…</div>;
+
   const sm = STATUS_META[job.status];
   const running = job.status === 'queued' || job.status === 'running';
   const resumable =
     job.status === 'cancelled' || job.status === 'interrupted' || job.status === 'failed';
 
   return (
-    <div className="panel stack" style={{ gap: 11 }}>
+    <div className="surface-sheet stack" style={{ gap: 13 }}>
       <div className="row-between">
-        <div className="row">
-          <strong className="mono">{job.id}</strong>
+        <div className="row" style={{ gap: 8 }}>
+          <strong style={{ fontSize: 15 }}>构建进度</strong>
           <span className={sm.cls}>{sm.label}</span>
-          <span className="pill">
-            {job.mode === 'trial' ? '试跑模式' : '全课构建'}
-            {job.useMock ? ' · Mock' : ''}
+          <span className="tag">
+            {job.mode === 'trial' ? '首章试跑' : '全课构建'}
+            {job.useMock ? ' · 演练' : ''}
           </span>
         </div>
-        <div className="row">
+
+        <div className="row" style={{ gap: 8 }}>
+          {logs.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => setShowLogs((v) => !v)}
+            >
+              {showLogs ? '收起日志' : `运行日志 (${logs.length})`}
+            </button>
+          )}
           {running && (
             <button
               type="button"
@@ -103,7 +130,7 @@ export function JobMonitor({
               disabled={busy}
               onClick={() => send('cancel')}
             >
-              取消任务
+              取消
             </button>
           )}
           {resumable && (
@@ -113,36 +140,46 @@ export function JobMonitor({
               disabled={busy}
               onClick={() => send(job.status === 'failed' ? 'retry' : 'resume')}
             >
-              断点续跑（零重跑已完成章）
+              {job.status === 'failed' ? '重试失败项' : '继续构建'}
             </button>
           )}
         </div>
       </div>
+
       <div>
-        <div className="row-between muted" style={{ fontSize: 12.5, marginBottom: 4 }}>
+        <div className="row-between muted" style={{ fontSize: 12.5, marginBottom: 6 }}>
           <span>当前阶段：{STAGE_NAME[job.currentStage] ?? job.currentStage}</span>
-          <span className="mono">{job.progressPercent}%</span>
+          <span className="mono num">{job.progressPercent}%</span>
         </div>
         <div className="progress-track">
           <div className="progress-fill" style={{ width: `${job.progressPercent}%` }} />
         </div>
       </div>
-      <div className="grid-3">
+
+      <div className="pipeline-steps">
         {job.stages.map((st) => (
-          <div key={st.stage} className="panel-alt">
-            <div style={{ fontSize: 13, fontWeight: 600 }}>{STAGE_NAME[st.stage] ?? st.stage}</div>
-            <div className="muted mono" style={{ fontSize: 12, marginTop: 3 }}>
-              状态：{st.status} · {st.completedUnits}/{st.totalUnits}
-            </div>
+          <div key={st.stage} className="pipeline-step">
+            <span style={{ fontWeight: 550, whiteSpace: 'nowrap' }}>
+              {STAGE_NAME[st.stage] ?? st.stage}
+            </span>
+            <span className="mono muted num" style={{ fontSize: 12 }}>
+              {STAGE_STATUS_TEXT[st.status] ?? st.status} · {st.completedUnits}/{st.totalUnits}
+            </span>
           </div>
         ))}
       </div>
-      {logs.length > 0 && (
-        <div className="csv-preview mono" style={{ maxHeight: 140, fontSize: 12 }}>
-          {logs
-            .slice(-14)
-            .map((l) => `[${l.at.slice(11, 19)}] [${l.level.toUpperCase()}] ${l.message}`)
-            .join('\n')}
+
+      {showLogs && logs.length > 0 && (
+        <div>
+          <pre className="csv-preview mono" style={{ maxHeight: 160, marginTop: 0 }}>
+            {logs
+              .slice(-24)
+              .map((l) => `[${l.at.slice(11, 19)}] ${l.message}`)
+              .join('\n')}
+          </pre>
+          <div className="muted mono" style={{ fontSize: 11, marginTop: 5 }}>
+            任务标识：{job.id}
+          </div>
         </div>
       )}
     </div>

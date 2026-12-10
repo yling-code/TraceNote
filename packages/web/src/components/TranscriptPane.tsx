@@ -2,10 +2,15 @@
 
 import { useEffect, useState } from 'react';
 import { formatTimestamp, type Segment, type Source } from '@course-notes/core/shared';
+import { IconSidebar } from './BrandIcons';
 
 export function TranscriptPane({
   courseId,
   textSources,
+  hasPdfTab,
+  onSwitchToPdf,
+  tocCollapsed,
+  onToggleToc,
   chapterSegments,
   activeSourceId,
   highlightSegmentId,
@@ -13,6 +18,10 @@ export function TranscriptPane({
 }: {
   courseId: string;
   textSources: Source[];
+  hasPdfTab?: boolean;
+  onSwitchToPdf?: () => void;
+  tocCollapsed?: boolean;
+  onToggleToc?: () => void;
   chapterSegments: Segment[];
   activeSourceId?: string;
   highlightSegmentId?: string | null;
@@ -25,10 +34,13 @@ export function TranscriptPane({
   useEffect(() => {
     if (activeSourceId) setSourceId(activeSourceId);
   }, [activeSourceId]);
+
   useEffect(() => {
-    if (highlightSegmentId && !chapterSegments.some((s) => s.id === highlightSegmentId))
+    if (highlightSegmentId && !chapterSegments.some((s) => s.id === highlightSegmentId)) {
       setShowAll(true);
+    }
   }, [highlightSegmentId, chapterSegments]);
+
   useEffect(() => {
     if (!showAll || !sourceId) {
       setExtra(null);
@@ -50,21 +62,47 @@ export function TranscriptPane({
 
   const segments =
     showAll && extra ? extra : chapterSegments.length ? chapterSegments : (extra ?? []);
+
   useEffect(() => {
-    if (highlightSegmentId)
+    if (highlightSegmentId) {
       document
         .getElementById(`seg-${highlightSegmentId}`)
         ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
   }, [highlightSegmentId, segments]);
 
   return (
-    <div className="stack" style={{ gap: 10 }}>
-      <div className="row-between">
-        <div className="row" style={{ gap: 8 }}>
+    <>
+      <div className="pane-toolbar">
+        <div className="row" style={{ gap: 8, minWidth: 0, flexWrap: 'nowrap' }}>
+          {onToggleToc && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              style={{ padding: '0 6px' }}
+              onClick={onToggleToc}
+              title={tocCollapsed ? '展开章节目录' : '收起章节目录'}
+              aria-label={tocCollapsed ? '展开章节目录' : '收起章节目录'}
+            >
+              <IconSidebar />
+            </button>
+          )}
+
+          {hasPdfTab && onSwitchToPdf ? (
+            <div className="segmented">
+              <button type="button" className="seg-btn" onClick={onSwitchToPdf}>
+                讲义
+              </button>
+              <button type="button" className="seg-btn active">
+                逐字稿
+              </button>
+            </div>
+          ) : null}
+
           {textSources.length > 1 ? (
             <select
-              className="select"
-              style={{ width: 'auto', padding: '4px 8px' }}
+              className="select mono"
+              style={{ width: 'auto', height: 28, padding: '2px 8px', fontSize: 12 }}
               value={sourceId}
               onChange={(e) => {
                 setSourceId(e.target.value);
@@ -78,54 +116,68 @@ export function TranscriptPane({
               ))}
             </select>
           ) : (
-            <span className="muted mono" style={{ fontSize: 12.5 }}>
-              {textSources[0]?.name ?? '逐字稿原文'}
+            <span
+              className="muted mono hide-xs"
+              style={{
+                fontSize: 12,
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                maxWidth: 160,
+              }}
+              title={textSources[0]?.name}
+            >
+              {textSources[0]?.name ?? '课堂逐字稿'}
             </span>
           )}
-          <span className="pill">{segments.length} 条片段</span>
         </div>
-        <button type="button" className="btn btn-sm" onClick={() => setShowAll((v) => !v)}>
-          {showAll ? '仅看本章对齐段' : '展开全部逐字稿'}
-        </button>
+
+        <div className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
+          <span className="muted mono num" style={{ fontSize: 12 }}>
+            {segments.length} 段
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => setShowAll((v) => !v)}
+          >
+            {showAll ? '本章片段' : '全部原文'}
+          </button>
+        </div>
       </div>
+
       {jumpNotice && (
-        <div className="banner banner-blue" data-testid="transcript-jump-notice">
+        <div
+          className="pane-inline-strip"
+          style={{ background: 'var(--cite-tr-bg)', color: 'var(--cite-tr-ink)' }}
+          data-testid="transcript-jump-notice"
+        >
           {jumpNotice}
         </div>
       )}
-      <div
-        className="stack"
-        style={{ gap: 8, maxHeight: 'calc(100vh - 245px)', overflowY: 'auto', paddingRight: 4 }}
-      >
+
+      <div className="transcript-viewport">
         {!segments.length ? (
-          <div className="panel-alt muted">
-            本章未对齐到逐字稿片段（仅保留有明确关键词/标题依据的对齐）。可点击上方「展开全部逐字稿」。
+          <div className="muted" style={{ padding: '24px 8px' }}>
+            本章未对齐到明确的逐字稿片段，可点击右上角「全部原文」浏览完整记录。
           </div>
         ) : (
           segments.map((s) => (
             <div
               key={s.id}
               id={`seg-${s.id}`}
-              className={`seg-item${highlightSegmentId === s.id ? ' hit' : ''}`}
+              className={`tr-row${highlightSegmentId === s.id ? ' hit' : ''}`}
             >
-              <div className="row-between" style={{ marginBottom: 4 }}>
-                <span
-                  className="mono"
-                  style={{ fontSize: 12, color: 'var(--teal)', fontWeight: 600 }}
-                >
-                  {s.startSec !== undefined
-                    ? `${formatTimestamp(s.startSec)}${s.endSec !== undefined ? ` – ${formatTimestamp(s.endSec)}` : ''}`
-                    : `§${s.paragraphIndex ?? s.index + 1}`}
-                </span>
-                <span className="mono muted" style={{ fontSize: 11.5 }}>
-                  {s.id}
-                </span>
+              <div className="tr-time">
+                {s.startSec !== undefined
+                  ? `${formatTimestamp(s.startSec)}${s.endSec !== undefined ? `–${formatTimestamp(s.endSec)}` : ''}`
+                  : `§${s.paragraphIndex ?? s.index + 1}`}
               </div>
-              <div style={{ fontSize: 14, lineHeight: 1.6 }}>{s.text}</div>
+              <div className="tr-text">{s.text}</div>
             </div>
           ))
         )}
       </div>
-    </div>
+    </>
   );
 }

@@ -1,0 +1,185 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+
+export function TraceNoteMark({ size = 22 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className="brand-svg"
+    >
+      <rect
+        x="2.5"
+        y="3"
+        width="14"
+        height="18"
+        rx="2.5"
+        stroke="currentColor"
+        strokeWidth="1.75"
+      />
+      <path
+        d="M6.25 7.5H12.5M6.25 11H10.5M6.25 14.5H9.25"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+      />
+      <circle cx="19" cy="8.5" r="2.25" fill="var(--brand)" />
+      <path
+        d="M17.2 9.8C15.4 11.4 14.2 14.5 11.5 14.5"
+        stroke="var(--brand)"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+      />
+      <circle cx="11.25" cy="14.5" r="1.4" fill="var(--brand)" />
+    </svg>
+  );
+}
+
+export function IconSun() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <circle cx="12" cy="12" r="4.2" stroke="currentColor" strokeWidth="1.8" />
+      <path
+        d="M12 2.5V5M12 19V21.5M4.9 4.9L6.7 6.7M17.3 17.3L19.1 19.1M2.5 12H5M19 12H21.5M4.9 19.1L6.7 17.3M17.3 6.7L19.1 4.9"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+export function IconMoon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M20.2 14.6A8.2 8.2 0 0 1 9.4 3.8a8.3 8.3 0 1 0 10.8 10.8Z"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function IconPage() {
+  return (
+    <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M3.5 2.2h6.1l2.9 2.9v8.7a.7.7 0 0 1-.7.7H3.5a.7.7 0 0 1-.7-.7V2.9c0-.4.3-.7.7-.7Z"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinejoin="round"
+      />
+      <path d="M9.3 2.3v3h3" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+export function IconClock() {
+  return (
+    <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <circle cx="8" cy="8" r="5.7" stroke="currentColor" strokeWidth="1.35" />
+      <path
+        d="M8 4.8v3.4l2.3 1.4"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function IconSidebar() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <rect
+        x="2"
+        y="2.75"
+        width="14"
+        height="12.5"
+        rx="2"
+        stroke="currentColor"
+        strokeWidth="1.4"
+      />
+      <path d="M6.75 3v12" stroke="currentColor" strokeWidth="1.4" />
+    </svg>
+  );
+}
+
+export function IconFlip() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M3 6.5h9.5a2.5 2.5 0 0 1 0 5H9"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+      />
+      <path
+        d="M5.5 4L3 6.5 5.5 9"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function IconDownload() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M9 3v8.2M5.8 8.3 9 11.5l3.2-3.2M3.5 14.5h11"
+        stroke="currentColor"
+        strokeWidth="1.55"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function ThemeToggleButton() {
+  const [theme, setTheme] = useState<'light' | 'dark'>('light');
+
+  useEffect(() => {
+    const sync = () => {
+      setTheme(document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light');
+    };
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => obs.disconnect();
+  }, []);
+
+  const toggle = () => {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    try {
+      localStorage.setItem('cn_theme', next);
+    } catch {
+      /* ignore */
+    }
+    setTheme(next);
+  };
+
+  return (
+    <button
+      type="button"
+      className="btn-icon-text"
+      onClick={toggle}
+      aria-label="切换亮暗主题"
+      title={theme === 'dark' ? '切换为亮色主题' : '切换为暗色主题'}
+    >
+      {theme === 'dark' ? <IconSun /> : <IconMoon />}
+      <span>{theme === 'dark' ? '亮色' : '暗色'}</span>
+    </button>
+  );
+}

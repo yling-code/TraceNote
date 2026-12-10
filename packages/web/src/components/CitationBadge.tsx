@@ -1,62 +1,76 @@
 'use client';
 
 import type { Citation, ConfidenceLevel } from '@course-notes/core/shared';
+import { IconClock, IconPage } from './BrandIcons';
 
 export function CitationBadgeList({
   citations,
   inferred,
   confidence,
   onJump,
+  inline = true,
 }: {
   citations: Citation[];
   inferred?: boolean;
   confidence?: ConfidenceLevel;
   onJump?: (c: Citation) => void;
+  inline?: boolean;
 }) {
   const list = citations.length
     ? citations
     : inferred
       ? [{ kind: 'inferred' as const, label: '推断', confidence: confidence ?? ('low' as const) }]
       : [];
+
   if (!list.length && confidence !== 'low') return null;
+
   return (
-    <div className="cite-list">
+    <span className={inline ? 'cite-inline' : 'cite-block'}>
       {list.map((c, i) => {
         const cls = [
-          'cite-badge',
+          'cite-chip',
           c.kind === 'pdf' ? 'cite-pdf' : c.kind === 'inferred' ? 'cite-inferred' : 'cite-tr',
           c.confidence === 'low' ? 'cite-low' : '',
         ]
           .filter(Boolean)
           .join(' ');
         const tip = c.quote ? `${c.label}：${c.quote}` : c.label;
-        return c.kind === 'inferred' || !onJump ? (
-          <span key={i} className={cls} title={tip}>
-            {c.label}
-          </span>
-        ) : (
+
+        if (c.kind === 'inferred' || !onJump) {
+          return (
+            <span key={i} className={cls} title={tip}>
+              {c.label}
+            </span>
+          );
+        }
+
+        return (
           <button
             key={i}
             type="button"
             className={cls}
-            title={`点击跳转原文 · ${tip}`}
-            onClick={() => onJump(c)}
+            title={`跳转至原文 · ${tip}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onJump(c);
+            }}
           >
-            {c.kind === 'pdf' ? '📄' : '⏱'} {c.label}
+            {c.kind === 'pdf' ? <IconPage /> : <IconClock />}
+            <span>{c.label}</span>
           </button>
         );
       })}
       {inferred && !list.some((c) => c.kind === 'inferred') && (
-        <span className="cite-badge cite-inferred">推断</span>
+        <span className="cite-chip cite-inferred">推断</span>
       )}
       {confidence === 'low' && (
         <span
-          className="pill pill-amber"
+          className="tag tag-amber"
           title="纯文本模式下公式密集页/扫描页或缺乏直接出处，建议核对原文"
         >
-          ⚠ 低置信
+          待核对
         </span>
       )}
-    </div>
+    </span>
   );
 }

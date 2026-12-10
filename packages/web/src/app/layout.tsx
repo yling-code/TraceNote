@@ -6,8 +6,9 @@ import { ensureBootstrapped } from '@/lib/core-bridge';
 export const dynamic = 'force-dynamic';
 
 export const metadata: Metadata = {
-  title: '课程笔记工厂 · Course Notes',
-  description: 'PDF 讲义与网课逐字稿自动转化为可溯源三层笔记、题库与 Anki CSV 卡片',
+  title: '溯记 · TraceNote',
+  description:
+    '本地学术精读工作台 — 将 PDF 讲义与课堂逐字稿炼成可溯源三层笔记、按章题库与 Anki 闪卡',
 };
 
 const themeInitScript = `try{const t=localStorage.getItem('cn_theme');if(t==='dark'||(!t&&matchMedia('(prefers-color-scheme:dark)').matches))document.documentElement.dataset.theme='dark';}catch{}`;

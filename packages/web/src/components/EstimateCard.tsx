@@ -25,74 +25,78 @@ export function EstimateCard({
   showOpenLink?: boolean;
 }) {
   return (
-    <div className="panel stack" style={{ gap: 11 }}>
+    <div className="surface-sheet stack" style={{ gap: 14 }}>
       <div className="row-between">
-        <h3 style={{ fontSize: 18 }}>费用预估与构建控制</h3>
-        <div className="row">
+        <div className="row" style={{ gap: 10 }}>
+          <h3 style={{ fontSize: 16 }}>费用预估与构建</h3>
           {chapterCount !== undefined && (
-            <span className="pill pill-green">{chapterCount} 个稳定章节</span>
+            <span className="tag tag-brand num">{chapterCount} 章</span>
           )}
-          <span className="pill">
-            {estimate.mode === 'multimodal' ? '多模态模式' : '纯文本模式'}
+          <span className="tag">
+            {estimate.mode === 'multimodal' ? '多模态解析' : '纯文本解析'}
           </span>
         </div>
+        <span className="muted num" style={{ fontSize: 12 }}>
+          已完成章节自动跳过，零重复计费
+        </span>
       </div>
-      <div className="grid-4">
-        <div className="panel-alt">
-          <div className="muted" style={{ fontSize: 12 }}>
-            PDF 总页 / 扫描 / 公式
-          </div>
-          <div className="mono" style={{ fontSize: 17, fontWeight: 700 }}>
+
+      <div className="stat-strip">
+        <div className="stat-cell">
+          <div className="stat-label">页数 (总/扫/公)</div>
+          <div className="stat-value">
             {estimate.totalPdfPages} / {estimate.detectedScanPages} /{' '}
             {estimate.detectedFormulaPages}
           </div>
         </div>
-        <div className="panel-alt">
-          <div className="muted" style={{ fontSize: 12 }}>
-            总字符 / 预估输入 Token
-          </div>
-          <div className="mono" style={{ fontSize: 17, fontWeight: 700 }}>
-            {estimate.totalChars} · ~{estimate.estimatedInputTokens}
-          </div>
+        <div className="stat-cell">
+          <div className="stat-label">预估输入 Token</div>
+          <div className="stat-value">~{estimate.estimatedInputTokens.toLocaleString('en-US')}</div>
         </div>
-        <div className="panel-alt">
-          <div className="muted" style={{ fontSize: 12 }}>
-            试跑费用（前 {estimate.trialScope.chapters} 章）
-          </div>
-          <div className="mono" style={{ fontSize: 17, fontWeight: 700, color: 'var(--teal)' }}>
+        <div className="stat-cell">
+          <div className="stat-label">首章试跑</div>
+          <div className="stat-value" style={{ color: 'var(--brand)' }}>
             {estimate.currency} {estimate.trialScope.estimatedCost.toFixed(4)}
           </div>
         </div>
-        <div className="panel-alt">
-          <div className="muted" style={{ fontSize: 12 }}>
-            全课预估费用
-          </div>
-          <div
-            className="mono"
-            style={{ fontSize: 17, fontWeight: 700, color: 'var(--accent-ink)' }}
-          >
+        <div className="stat-cell">
+          <div className="stat-label">全课预估</div>
+          <div className="stat-value">
             {estimate.currency} {estimate.estimatedCost.toFixed(4)}
           </div>
         </div>
       </div>
-      <div className="muted" style={{ fontSize: 12.5 }}>
-        定价假设：{estimate.pricingAssumption}
+
+      <div className="muted" style={{ fontSize: 12 }}>
+        计价基准：{estimate.pricingAssumption}
       </div>
-      {estimate.warnings.map((w, i) => (
-        <div key={i} className="banner banner-amber">
-          ⚠ {w}
+
+      {estimate.warnings.length > 0 && (
+        <div className="stack" style={{ gap: 6 }}>
+          {estimate.warnings.map((w, i) => (
+            <div key={i} className="notice-strip notice-amber">
+              <span>{w}</span>
+            </div>
+          ))}
         </div>
-      ))}
-      {error && <div className="banner banner-danger">{error}</div>}
-      <div className="row-between">
-        <label className="row" style={{ fontSize: 13.5 }}>
+      )}
+
+      {error && (
+        <div className="notice-strip notice-danger">
+          <span>{error}</span>
+        </div>
+      )}
+
+      <div className="row-between" style={{ paddingTop: 10, borderTop: '1px solid var(--line)' }}>
+        <label className="row" style={{ fontSize: 13, color: 'var(--ink-2)', cursor: 'pointer' }}>
           <input
             type="checkbox"
             checked={useMock}
             onChange={(e) => onToggleMock(e.target.checked)}
           />
-          使用离线 Mock 演练构建（不消耗 API 费用）
+          <span>离线演练（不消耗 Token）</span>
         </label>
+
         <div className="row">
           <button
             type="button"
@@ -100,7 +104,7 @@ export function EstimateCard({
             disabled={busy}
             onClick={() => onStartBuild('trial')}
           >
-            试跑第 1 章
+            试跑首章
           </button>
           <button
             type="button"
@@ -108,11 +112,11 @@ export function EstimateCard({
             disabled={busy}
             onClick={() => onStartBuild('full')}
           >
-            全课构建（自动复用已完成章）
+            全课构建
           </button>
           {showOpenLink && courseId && (
-            <Link href={`/courses/${courseId}`} className="btn">
-              打开课程页 →
+            <Link href={`/courses/${courseId}`} className="btn btn-ghost">
+              查看课程
             </Link>
           )}
         </div>

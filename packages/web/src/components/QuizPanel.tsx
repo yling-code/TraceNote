@@ -14,22 +14,25 @@ const TYPE_LABEL: Record<Question['type'], string> = {
   choice: '选择题',
   fill_blank: '填空题',
   short_answer: '简答题',
-  calculation: '计算/证明题',
+  calculation: '计算与证明',
 };
+
 const DIFF_LABEL: Record<Question['difficulty'], string> = {
   easy: '基础',
   medium: '进阶',
-  hard: '拔高',
+  hard: '综合',
 };
 
 export function QuizPanel({
   courseId,
   chapters,
   onJump,
+  onTotalCountChange,
 }: {
   courseId: string;
   chapters: Chapter[];
   onJump: (c: Citation) => void;
+  onTotalCountChange?: (total: number) => void;
 }) {
   const [chapterId, setChapterId] = useState('all');
   const [questions, setQuestions] = useState<Question[]>([]);
@@ -46,7 +49,9 @@ export function QuizPanel({
       .then((r) => r.json())
       .then((d: { questions?: Question[] }) => {
         if (!dead) {
-          setQuestions(d.questions ?? []);
+          const list = d.questions ?? [];
+          setQuestions(list);
+          if (chapterId === 'all') onTotalCountChange?.(list.length);
           setLoading(false);
         }
       })
@@ -56,7 +61,7 @@ export function QuizPanel({
     return () => {
       dead = true;
     };
-  }, [courseId, chapterId]);
+  }, [courseId, chapterId, onTotalCountChange]);
 
   const isRight = (q: Question, picked?: string) => gradeChoiceAnswer(q, picked);
   const answered = questions.filter((q) =>
@@ -67,17 +72,18 @@ export function QuizPanel({
   ).length;
 
   return (
-    <div className="stack">
-      <div className="panel row-between">
-        <div className="row">
-          <strong>按章刷题</strong>
+    <div className="page-wrap stack" style={{ maxWidth: 920, gap: 16 }}>
+      <div className="anki-toolbar">
+        <div className="row" style={{ gap: 10 }}>
+          <strong style={{ fontSize: 16 }}>章节题库</strong>
           <select
             className="select"
-            style={{ width: 'auto' }}
+            style={{ width: 'auto', height: 32, padding: '4px 10px' }}
             value={chapterId}
             onChange={(e) => setChapterId(e.target.value)}
+            aria-label="筛选章节"
           >
-            <option value="all">全部章节 ({chapters.length} 章)</option>
+            <option value="all">全部章节（{chapters.length} 章）</option>
             {chapters.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.title}
@@ -85,57 +91,69 @@ export function QuizPanel({
             ))}
           </select>
         </div>
-        <div className="row">
-          <span className="pill">共 {questions.length} 题</span>
-          <span className="pill pill-blue">已作答 {answered}</span>
-          <span className="pill pill-green">答对 {correct}</span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              setAnswers({});
-              setRevealed({});
-              setJudged({});
-            }}
-          >
-            重置作答
-          </button>
+
+        <div className="row" style={{ gap: 8 }}>
+          <span className="tag mono num">共 {questions.length} 题</span>
+          <span className="tag tag-brand mono num">已答 {answered}</span>
+          <span className="tag tag-green mono num">正确 {correct}</span>
+          {answered > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => {
+                setAnswers({});
+                setRevealed({});
+                setJudged({});
+              }}
+            >
+              重置
+            </button>
+          )}
         </div>
       </div>
 
       {loading ? (
-        <div className="panel muted">正在加载题库…</div>
+        <div className="surface-sheet muted">正在加载题库…</div>
       ) : !questions.length ? (
-        <div className="panel muted">当前筛选范围暂无题目，请先完成章节构建。</div>
+        <div className="surface-sheet muted">当前范围暂无习题，请先完成章节构建。</div>
       ) : (
         questions.map((q, idx) => {
           const picked = answers[q.id];
           const open = Boolean(revealed[q.id]) || (q.type === 'choice' && Boolean(picked));
+          const chTitle = chapters.find((c) => c.id === q.chapterId)?.title;
+
           return (
             <article
               key={q.id}
-              className={`panel stack${q.confidence === 'low' ? ' low-conf-card' : ''}`}
-              style={{ gap: 11 }}
+              className={`quiz-item stack${q.confidence === 'low' ? ' low-conf-mark' : ''}`}
+              style={{ gap: 12 }}
             >
               <div className="row-between">
-                <div className="row">
-                  <span className="mono pill">#{idx + 1}</span>
-                  <span className="pill pill-blue">{TYPE_LABEL[q.type]}</span>
-                  <span className="pill">{DIFF_LABEL[q.difficulty]}</span>
-                  <span className="muted" style={{ fontSize: 12.5 }}>
-                    {chapters.find((c) => c.id === q.chapterId)?.title}
+                <div className="row" style={{ gap: 8 }}>
+                  <span className="mono muted num" style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    #{String(idx + 1).padStart(2, '0')}
                   </span>
+                  <span className="tag tag-brand">{TYPE_LABEL[q.type]}</span>
+                  <span className="tag">{DIFF_LABEL[q.difficulty]}</span>
+                  {chTitle && (
+                    <span className="muted" style={{ fontSize: 12.5 }}>
+                      {chTitle}
+                    </span>
+                  )}
                 </div>
                 <CitationBadgeList
                   citations={q.citations}
                   inferred={q.inferred}
                   confidence={q.confidence}
                   onJump={onJump}
+                  inline={false}
                 />
               </div>
-              <div style={{ fontSize: 15.5, fontWeight: 500 }}>
+
+              <div style={{ fontSize: 15.5, fontWeight: 550, lineHeight: 1.72 }}>
                 <MathText text={q.stem} />
               </div>
+
               {q.type === 'choice' && q.options?.length ? (
                 <div className="stack" style={{ gap: 7 }}>
                   {q.options.map((opt, oi) => {
@@ -166,8 +184,8 @@ export function QuizPanel({
                 <div className="stack" style={{ gap: 8 }}>
                   <textarea
                     className="textarea"
-                    style={{ minHeight: 64 }}
-                    placeholder="先写下解题思路，再点击「核对答案」…"
+                    style={{ minHeight: 68 }}
+                    placeholder="在此记录推导思路，完成后核对解析…"
                     value={answers[q.id] ?? ''}
                     onChange={(e) => setAnswers((a) => ({ ...a, [q.id]: e.target.value }))}
                   />
@@ -186,28 +204,29 @@ export function QuizPanel({
                           className={`btn btn-sm${judged[q.id] === 'right' ? ' btn-primary' : ''}`}
                           onClick={() => setJudged((s) => ({ ...s, [q.id]: 'right' }))}
                         >
-                          ✓ 已掌握
+                          已掌握
                         </button>
                         <button
                           type="button"
-                          className="btn btn-sm btn-danger"
+                          className={`btn btn-sm${judged[q.id] === 'wrong' ? ' btn-danger' : ''}`}
                           onClick={() => setJudged((s) => ({ ...s, [q.id]: 'wrong' }))}
                         >
-                          ✕ 需复盘
+                          需复盘
                         </button>
                       </>
                     )}
                   </div>
                 </div>
               )}
+
               {open && (
-                <div className="panel-alt stack" style={{ gap: 6 }}>
+                <div className="quiz-answer-sheet stack" style={{ gap: 6 }}>
                   <div>
-                    <strong>参考答案：</strong>
+                    <strong style={{ color: 'var(--ink)' }}>答案：</strong>
                     <MathText text={q.answer} />
                   </div>
-                  <div>
-                    <strong>解析：</strong>
+                  <div style={{ color: 'var(--ink-2)' }}>
+                    <strong style={{ color: 'var(--ink)' }}>解析：</strong>
                     <MathText text={q.explanation} />
                   </div>
                 </div>
