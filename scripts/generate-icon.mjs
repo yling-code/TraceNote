@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 /**
  * Generate TraceNote multi-resolution Windows icon (assets/tracenote.ico),
- * web favicon (packages/web/public/favicon.ico), and vector icon (packages/web/public/icon.svg)
- * directly from BrandIcons.tsx's pine-teal book page + return-trace geometry.
+ * web favicon (packages/web/public/favicon.ico), crisp web PNG icon (packages/web/public/icon.png),
+ * and matching geometric vector emblem (packages/web/public/icon.svg)
+ * from the canonical 512x512 transparent master (assets/tracenote-icon.png)
+ * using zero external dependencies.
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { deflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const SIZES = [16, 32, 48, 64, 128, 256];
@@ -61,6 +63,176 @@ function encodePng(width, height, rgba) {
   ]);
 }
 
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function decodeRgbaPng(buf) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(sig)) {
+    throw new Error('Invalid PNG signature');
+  }
+
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idatParts = [];
+  let offset = 8;
+
+  while (offset + 8 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const data = buf.subarray(offset + 8, offset + 8 + length);
+    offset += 12 + length;
+
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    } else if (type === 'IDAT') {
+      idatParts.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+  }
+
+  if (bitDepth !== 8 || (colorType !== 6 && colorType !== 2)) {
+    throw new Error(`Unsupported PNG format: bitDepth=${bitDepth}, colorType=${colorType}`);
+  }
+
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const inflated = inflateSync(Buffer.concat(idatParts));
+  const rawPixels = Buffer.alloc(height * stride);
+
+  for (let y = 0; y < height; y++) {
+    const filter = inflated[y * (stride + 1)];
+    const srcRow = y * (stride + 1) + 1;
+    const dstRow = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const val = inflated[srcRow + x];
+      const a = x >= bpp ? rawPixels[dstRow + x - bpp] : 0;
+      const b = y > 0 ? rawPixels[dstRow - stride + x] : 0;
+      const c = x >= bpp && y > 0 ? rawPixels[dstRow - stride + x - bpp] : 0;
+      let recon = val;
+      if (filter === 1) recon = (val + a) & 0xff;
+      else if (filter === 2) recon = (val + b) & 0xff;
+      else if (filter === 3) recon = (val + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) recon = (val + paethPredictor(a, b, c)) & 0xff;
+      rawPixels[dstRow + x] = recon;
+    }
+  }
+
+  if (colorType === 6) {
+    return { width, height, rgba: rawPixels };
+  }
+  const rgba = Buffer.alloc(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    rgba[i * 4] = rawPixels[i * 3];
+    rgba[i * 4 + 1] = rawPixels[i * 3 + 1];
+    rgba[i * 4 + 2] = rawPixels[i * 3 + 2];
+    rgba[i * 4 + 3] = 255;
+  }
+  return { width, height, rgba };
+}
+
+function lanczos(x, a = 3) {
+  if (x === 0) return 1;
+  if (Math.abs(x) >= a) return 0;
+  const px = Math.PI * x;
+  return (Math.sin(px) / px) * (Math.sin(px / a) / (px / a));
+}
+
+function resampleRgbaLanczos3(srcRgba, srcSize, dstSize) {
+  if (srcSize === dstSize) return Buffer.from(srcRgba);
+  const scale = srcSize / dstSize;
+  const a = 3;
+  const radius = a * Math.max(1, scale);
+
+  // Horizontal pass (premultiplied alpha to prevent dark/white fringe halos)
+  const horiz = new Float64Array(srcSize * dstSize * 4);
+  for (let dx = 0; dx < dstSize; dx++) {
+    const center = (dx + 0.5) * scale - 0.5;
+    const xStart = Math.max(0, Math.floor(center - radius));
+    const xEnd = Math.min(srcSize - 1, Math.ceil(center + radius));
+    const weights = [];
+    let wSum = 0;
+    for (let sx = xStart; sx <= xEnd; sx++) {
+      const w = lanczos((sx - center) / Math.max(1, scale), a);
+      weights.push([sx, w]);
+      wSum += w;
+    }
+    for (let sy = 0; sy < srcSize; sy++) {
+      let ar = 0;
+      let ag = 0;
+      let ab = 0;
+      let aa = 0;
+      for (const [sx, w] of weights) {
+        const si = (sy * srcSize + sx) * 4;
+        const alpha = srcRgba[si + 3] / 255;
+        ar += srcRgba[si] * alpha * w;
+        ag += srcRgba[si + 1] * alpha * w;
+        ab += srcRgba[si + 2] * alpha * w;
+        aa += alpha * w;
+      }
+      const hi = (sy * dstSize + dx) * 4;
+      horiz[hi] = ar / wSum;
+      horiz[hi + 1] = ag / wSum;
+      horiz[hi + 2] = ab / wSum;
+      horiz[hi + 3] = aa / wSum;
+    }
+  }
+
+  // Vertical pass
+  const out = Buffer.alloc(dstSize * dstSize * 4);
+  for (let dy = 0; dy < dstSize; dy++) {
+    const center = (dy + 0.5) * scale - 0.5;
+    const yStart = Math.max(0, Math.floor(center - radius));
+    const yEnd = Math.min(srcSize - 1, Math.ceil(center + radius));
+    const weights = [];
+    let wSum = 0;
+    for (let sy = yStart; sy <= yEnd; sy++) {
+      const w = lanczos((sy - center) / Math.max(1, scale), a);
+      weights.push([sy, w]);
+      wSum += w;
+    }
+    for (let dx = 0; dx < dstSize; dx++) {
+      let ar = 0;
+      let ag = 0;
+      let ab = 0;
+      let aa = 0;
+      for (const [sy, w] of weights) {
+        const hi = (sy * dstSize + dx) * 4;
+        ar += horiz[hi] * w;
+        ag += horiz[hi + 1] * w;
+        ab += horiz[hi + 2] * w;
+        aa += horiz[hi + 3] * w;
+      }
+      ar /= wSum;
+      ag /= wSum;
+      ab /= wSum;
+      aa /= wSum;
+      const clampedA = Math.max(0, Math.min(1, aa));
+      const di = (dy * dstSize + dx) * 4;
+      if (clampedA > 1e-4) {
+        out[di] = Math.round(Math.max(0, Math.min(255, ar / clampedA)));
+        out[di + 1] = Math.round(Math.max(0, Math.min(255, ag / clampedA)));
+        out[di + 2] = Math.round(Math.max(0, Math.min(255, ab / clampedA)));
+        out[di + 3] = Math.round(clampedA * 255);
+      }
+    }
+  }
+  return out;
+}
+
 function encodeIcoBmpDib(width, height, rgba) {
   const andRowStride = Math.ceil(width / 32) * 4;
   const xorSize = width * height * 4;
@@ -98,202 +270,6 @@ function encodeIcoBmpDib(width, height, rgba) {
   return Buffer.concat([header, xorBuf, andBuf]);
 }
 
-// Analytical SDF helpers in 24x24 viewBox coordinates
-function sdRoundedBox(px, py, cx, cy, hx, hy, r) {
-  const qx = Math.abs(px - cx) - hx + r;
-  const qy = Math.abs(py - cy) - hy + r;
-  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
-}
-
-function sdSegment(px, py, ax, ay, bx, by) {
-  const pax = px - ax;
-  const pay = py - ay;
-  const bax = bx - ax;
-  const bay = by - ay;
-  const h = Math.max(0, Math.min(1, (pax * bax + pay * bay) / (bax * bax + bay * bay)));
-  return Math.hypot(pax - bax * h, pay - bay * h);
-}
-
-function sampleCubicBezier(x0, y0, x1, y1, x2, y2, x3, y3, steps = 40) {
-  const pts = [];
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps;
-    const u = 1 - t;
-    const x = u * u * u * x0 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x3;
-    const y = u * u * u * y0 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y3;
-    pts.push([x, y]);
-  }
-  return pts;
-}
-
-function sdPolyline(px, py, pts) {
-  let d = Infinity;
-  for (let i = 0; i < pts.length - 1; i++) {
-    const [ax, ay] = pts[i];
-    const [bx, by] = pts[i + 1];
-    const s = sdSegment(px, py, ax, ay, bx, by);
-    if (s < d) d = s;
-  }
-  return d;
-}
-
-function clamp01(v) {
-  return v < 0 ? 0 : v > 1 ? 1 : v;
-}
-
-function smoothstep(edge0, edge1, x) {
-  const t = clamp01((x - edge0) / (edge1 - edge0));
-  return t * t * (3 - 2 * t);
-}
-
-function blendOver(dst, sr, sg, sb, sa) {
-  if (sa <= 0) return;
-  const outA = sa + dst[3] * (1 - sa);
-  if (outA <= 1e-6) return;
-  dst[0] = (sr * sa + dst[0] * dst[3] * (1 - sa)) / outA;
-  dst[1] = (sg * sa + dst[1] * dst[3] * (1 - sa)) / outA;
-  dst[2] = (sb * sa + dst[2] * dst[3] * (1 - sa)) / outA;
-  dst[3] = outA;
-}
-
-// Map BrandIcons.tsx (24x24) mark optically centered inside rounded-square app icon tile
-const MARK_SCALE = 0.72;
-const MARK_TX = 3.55;
-const MARK_TY = 3.35;
-const tx = (x) => MARK_TX + x * MARK_SCALE;
-const ty = (y) => MARK_TY + y * MARK_SCALE;
-
-// Cubic curve matching BrandIcons.tsx: M 17.2 9.8 C 15.4 11.4 14.2 14.5 11.5 14.5
-const TRACE_CURVE = sampleCubicBezier(
-  tx(17.5),
-  ty(9.6),
-  tx(15.6),
-  ty(11.3),
-  tx(14.3),
-  ty(14.5),
-  tx(11.6),
-  ty(14.5),
-  48,
-);
-
-function renderIconRgba(size) {
-  const rgba = Buffer.alloc(size * size * 4);
-  const ss = size <= 32 ? 6 : 4; // extra supersampling at 16/32px for ultra-sharp strokes
-  const aa = 10 / size; // crisp edge in 24x24 units
-  // Slightly boost stroke weight at tiny 16px size so page & trace stay legible
-  const strokeBoost = size <= 16 ? 1.32 : size <= 32 ? 1.12 : 1.0;
-
-  const pageCx = tx(9.5);
-  const pageCy = ty(12);
-  const pageHx = (14 / 2) * MARK_SCALE;
-  const pageHy = (18 / 2) * MARK_SCALE;
-  const pageR = 2.3 * MARK_SCALE;
-  const pageStrokeHalf = (1.48 * MARK_SCALE * strokeBoost) / 2;
-  const lineHalf = (1.3 * MARK_SCALE * strokeBoost) / 2;
-  const traceHalf = (1.58 * MARK_SCALE * strokeBoost) / 2;
-  const originR = 2.05 * MARK_SCALE * (size <= 16 ? 1.12 : 1.0);
-  const anchorR = 1.28 * MARK_SCALE * (size <= 16 ? 1.12 : 1.0);
-
-  for (let py = 0; py < size; py++) {
-    for (let px = 0; px < size; px++) {
-      let accR = 0;
-      let accG = 0;
-      let accB = 0;
-      let accA = 0;
-
-      for (let sy = 0; sy < ss; sy++) {
-        for (let sx = 0; sx < ss; sx++) {
-          const x = ((px + (sx + 0.5) / ss) / size) * 24;
-          const y = ((py + (sy + 0.5) / ss) / size) * 24;
-          const col = [0, 0, 0, 0];
-
-          // 1. Rounded-square deep pine-teal tile (#1A6F70 -> #0E4445)
-          const dTile = sdRoundedBox(x, y, 12, 12, 11.15, 11.15, 5.2);
-          const tileCov = 1 - smoothstep(-aa * 0.6, aa * 0.6, dTile);
-          if (tileCov > 0) {
-            const g = clamp01((x * 0.35 + y * 0.65) / 24);
-            const bgR = 26 + (13 - 26) * g;
-            const bgG = 112 + (66 - 112) * g;
-            const bgB = 113 + (68 - 113) * g;
-            blendOver(col, bgR, bgG, bgB, tileCov);
-
-            // Crisp hairline inner bevel highlight
-            const rimDist = Math.abs(dTile + 0.36);
-            const rimCov = (1 - smoothstep(0.02, 0.24, rimDist)) * tileCov;
-            if (rimCov > 0) {
-              blendOver(col, 175, 232, 230, rimCov * 0.2);
-            }
-          }
-
-          if (tileCov > 0.01) {
-            // 2. Book page subtle cold-white translucent paper fill
-            const dPage = sdRoundedBox(x, y, pageCx, pageCy, pageHx, pageHy, pageR);
-            const pageFillCov = 1 - smoothstep(-aa * 0.5, aa * 0.5, dPage);
-            if (pageFillCov > 0) {
-              blendOver(col, 245, 250, 250, pageFillCov * 0.11 * tileCov);
-            }
-
-            // 3. Book page crisp cold-white border stroke
-            const dPageStroke = Math.abs(dPage) - pageStrokeHalf;
-            const pageStrokeCov = 1 - smoothstep(-aa * 0.5, aa * 0.5, dPageStroke);
-            if (pageStrokeCov > 0) {
-              blendOver(col, 246, 251, 251, pageStrokeCov * tileCov);
-            }
-
-            // 4. Three crisp text lines inside the book page (clean breathing room from anchor node)
-            const dLines = Math.min(
-              sdSegment(x, y, tx(6.1), ty(7.5), tx(12.5), ty(7.5)),
-              sdSegment(x, y, tx(6.1), ty(11.0), tx(10.4), ty(11.0)),
-              sdSegment(x, y, tx(6.1), ty(14.5), tx(8.35), ty(14.5)),
-            );
-            const lineCov = 1 - smoothstep(-aa * 0.5, aa * 0.5, dLines - lineHalf);
-            if (lineCov > 0) {
-              blendOver(col, 236, 246, 246, lineCov * 0.92 * tileCov);
-            }
-
-            // 5. Return-trace Bezier curve in bright jade-cyan (#78EAE6)
-            const dTrace = sdPolyline(x, y, TRACE_CURVE) - traceHalf;
-            const traceCov = 1 - smoothstep(-aa * 0.5, aa * 0.5, dTrace);
-            if (traceCov > 0) {
-              blendOver(col, 118, 234, 230, traceCov * tileCov);
-            }
-
-            // 6. Anchor node on page + outer trace origin node
-            const dAnchor = Math.hypot(x - tx(11.4), y - ty(14.5)) - anchorR;
-            const anchorCov = 1 - smoothstep(-aa * 0.5, aa * 0.5, dAnchor);
-            if (anchorCov > 0) {
-              blendOver(col, 142, 242, 238, anchorCov * tileCov);
-            }
-
-            const dOrigin = Math.hypot(x - tx(19.0), y - ty(8.4)) - originR;
-            const originCov = 1 - smoothstep(-aa * 0.5, aa * 0.5, dOrigin);
-            if (originCov > 0) {
-              blendOver(col, 148, 244, 240, originCov * tileCov);
-            }
-          }
-
-          // Premultiplied accumulation for clean supersampling
-          accR += col[0] * col[3];
-          accG += col[1] * col[3];
-          accB += col[2] * col[3];
-          accA += col[3];
-        }
-      }
-
-      const samples = ss * ss;
-      const a = accA / samples;
-      const idx = (py * size + px) * 4;
-      if (a > 1e-6) {
-        rgba[idx] = Math.round(Math.min(255, accR / accA));
-        rgba[idx + 1] = Math.round(Math.min(255, accG / accA));
-        rgba[idx + 2] = Math.round(Math.min(255, accB / accA));
-        rgba[idx + 3] = Math.round(Math.min(255, a * 255));
-      }
-    }
-  }
-  return rgba;
-}
-
 function buildMultiSizeIco(images) {
   const count = images.length;
   const header = Buffer.alloc(6);
@@ -306,8 +282,8 @@ function buildMultiSizeIco(images) {
   let offset = 6 + count * 16;
 
   for (const { size, rgba } of images) {
-    // 32-bit BGRA BMP DIB for 16..64px (universal Windows Shell32 compatibility) + PNG for 128..256px
-    const payload = size <= 64 ? encodeIcoBmpDib(size, size, rgba) : encodePng(size, size, rgba);
+    // 32-bit BGRA BMP DIB for 16..128px (universal Windows Shell32 / GDI+ compatibility) + PNG for 256px
+    const payload = size < 256 ? encodeIcoBmpDib(size, size, rgba) : encodePng(size, size, rgba);
     const entry = Buffer.alloc(16);
     entry[0] = size >= 256 ? 0 : size;
     entry[1] = size >= 256 ? 0 : size;
@@ -325,29 +301,60 @@ function buildMultiSizeIco(images) {
   return Buffer.concat([header, ...dirEntries, ...payloads]);
 }
 
-const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+// Matching minimalist dark-graphite squircle + folded geometric ribbon "T" + cyan seam vector emblem
+const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
-    <linearGradient id="tn-bg" x1="3" y1="1" x2="21" y2="23" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1a7071"/>
-      <stop offset="100%" stop-color="#0d4244"/>
+    <linearGradient id="tn-tile" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22252A"/>
+      <stop offset="100%" stop-color="#0C0E12"/>
+    </linearGradient>
+    <linearGradient id="tn-rim" x1="10" y1="6" x2="54" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6F7782" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#262A30" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="tn-ribbon-top" x1="14" y1="18" x2="48" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#CFD6DF"/>
+    </linearGradient>
+    <linearGradient id="tn-ribbon-stem" x1="27" y1="22" x2="38" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D7DFE8"/>
+      <stop offset="55%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#DCE4EC"/>
+    </linearGradient>
+    <linearGradient id="tn-seam" x1="26" y1="36" x2="39" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5CEAE3" stop-opacity="0.25"/>
+      <stop offset="50%" stop-color="#5CEAE3"/>
+      <stop offset="100%" stop-color="#5CEAE3" stop-opacity="0.25"/>
     </linearGradient>
   </defs>
-  <rect x="0.85" y="0.85" width="22.3" height="22.3" rx="5.2" fill="url(#tn-bg)" stroke="#afe8e6" stroke-opacity="0.2" stroke-width="0.5"/>
-  <g transform="translate(3.55 3.35) scale(0.72)">
-    <rect x="2.5" y="3" width="14" height="18" rx="2.3" fill="#f5fafa" fill-opacity="0.11" stroke="#f6fbfb" stroke-width="1.48"/>
-    <path d="M6.1 7.5H12.5M6.1 11H10.4M6.1 14.5H8.35" stroke="#ecf6f6" stroke-width="1.3" stroke-linecap="round"/>
-    <path d="M17.5 9.6C15.6 11.3 14.3 14.5 11.6 14.5" stroke="#76eae6" stroke-width="1.58" stroke-linecap="round"/>
-    <circle cx="19" cy="8.4" r="2.05" fill="#94f4f0"/>
-    <circle cx="11.4" cy="14.5" r="1.28" fill="#8ef2ee"/>
-  </g>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="url(#tn-tile)" stroke="url(#tn-rim)" stroke-width="1.2"/>
+  <path d="M18.5 18H36.5L28 27H13.5C12.3 27 11.7 25.6 12.4 24.6L16.7 19C17.1 18.4 17.8 18 18.5 18Z" fill="url(#tn-ribbon-top)"/>
+  <path d="M27.5 34.5L36.5 25.5V44.8C36.5 45.7 36 46.6 35.2 47.1L29.6 50.4C28.5 51 27.5 50.2 27.5 49V34.5Z" fill="url(#tn-ribbon-stem)"/>
+  <path d="M37.4 18H50.5C51.7 18 52.3 19.4 51.6 20.4L47.3 26C46.9 26.6 46.2 27 45.5 27H37.8L27.5 37.3V28.6C27.5 27.8 27.8 27.1 28.4 26.5L35.7 19C36.1 18.4 36.8 18 37.4 18Z" fill="#F4F7FA"/>
+  <path d="M27.6 36.8L37.8 26.6" stroke="url(#tn-seam)" stroke-width="1.4" stroke-linecap="round"/>
 </svg>
 `;
 
 function main() {
-  const rendered = SIZES.map((size) => ({ size, rgba: renderIconRgba(size) }));
+  const assetsDir = path.join(repoRoot, 'assets');
+  const masterPath = path.join(assetsDir, 'tracenote-icon.png');
+  if (!fs.existsSync(masterPath)) {
+    throw new Error(`Missing canonical icon master: ${masterPath}`);
+  }
+
+  const master = decodeRgbaPng(fs.readFileSync(masterPath));
+  if (master.width !== master.height || master.width < 256) {
+    throw new Error(
+      `Expected square >=256px RGBA master PNG, got ${master.width}x${master.height}`,
+    );
+  }
+
+  const rendered = SIZES.map((size) => ({
+    size,
+    rgba: resampleRgbaLanczos3(master.rgba, master.width, size),
+  }));
   const icoBuf = buildMultiSizeIco(rendered);
 
-  const assetsDir = path.join(repoRoot, 'assets');
   fs.mkdirSync(assetsDir, { recursive: true });
   const icoPath = path.join(assetsDir, 'tracenote.ico');
   fs.writeFileSync(icoPath, icoBuf);
@@ -355,6 +362,11 @@ function main() {
   const webPublicDir = path.join(repoRoot, 'packages', 'web', 'public');
   fs.mkdirSync(webPublicDir, { recursive: true });
   fs.writeFileSync(path.join(webPublicDir, 'favicon.ico'), icoBuf);
+
+  const icon256 = rendered.find((img) => img.size === 256);
+  if (icon256) {
+    fs.writeFileSync(path.join(webPublicDir, 'icon.png'), encodePng(256, 256, icon256.rgba));
+  }
   fs.writeFileSync(path.join(webPublicDir, 'icon.svg'), ICON_SVG, 'utf8');
 
   // Optional --preview-dir <dir> to emit PNGs for visual inspection without polluting repo
@@ -371,7 +383,7 @@ function main() {
   }
 
   console.log(
-    `Generated ${icoPath} (${icoBuf.length} bytes, sizes: ${SIZES.join('/')}), packages/web/public/favicon.ico & icon.svg`,
+    `Generated ${icoPath} (${icoBuf.length} bytes, sizes: ${SIZES.join('/')}), packages/web/public/favicon.ico, icon.png & icon.svg`,
   );
 }
 
