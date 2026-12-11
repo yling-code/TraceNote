@@ -1729,7 +1729,7 @@ button.cite-chip:hover {
 
 .pipeline-steps {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
   gap: 10px;
 }
 
@@ -1856,5 +1856,504 @@ button.cite-chip:hover {
 @media (max-width: 600px) {
   .hide-xs {
     display: none !important;
+  }
+}
+
+/* ==================== V0.3.0 INLINE FIGURES, DIAGRAMS, SEARCH & EDITOR ==================== */
+.search-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 31px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--muted);
+  transition: border-color 0.14s ease;
+}
+
+.search-box:focus-within {
+  border-color: var(--brand);
+  color: var(--ink);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand) 16%, transparent);
+}
+
+.search-box-compact {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  background: var(--surface);
+}
+
+.search-box-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.search-box-input::placeholder {
+  color: var(--muted);
+}
+
+.search-box-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.search-box-clear {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.search-box-clear:hover {
+  color: var(--ink);
+}
+
+.toc-search-wrap {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  flex-shrink: 0;
+}
+
+.toc-formula-hit {
+  font-size: 11px;
+  color: var(--brand-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.quiz-subtoolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* Inline PDF Figure / Answer-Key Preview */
+.inline-pdf-card {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.inline-pdf-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+
+.inline-pdf-title {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inline-pdf-body {
+  padding: 10px;
+  background: var(--pdf-well);
+  max-height: 410px;
+  overflow: auto;
+  cursor: zoom-in;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.inline-pdf-canvas {
+  max-width: 100%;
+  height: auto;
+  background: #ffffff;
+  box-shadow: 0 1px 8px rgba(0, 0, 0, 0.12);
+}
+
+/* Fullscreen Academic Lightbox */
+.lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(11, 15, 20, 0.8);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.lightbox-shell {
+  width: min(1160px, 96vw);
+  height: min(92vh, 940px);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+}
+
+.lightbox-toolbar {
+  height: 44px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.lightbox-title {
+  font-size: 13.5px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lightbox-stage {
+  flex: 1;
+  overflow: auto;
+  background: var(--pdf-well);
+  padding: 20px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+}
+
+.lightbox-pdf-canvas {
+  display: block;
+  margin: 0 auto;
+  background: #ffffff;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.24);
+}
+
+.lightbox-diagram-canvas {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 24px 28px;
+  min-width: min(560px, 85vw);
+  max-width: 100%;
+  transition: transform 0.12s ease;
+}
+
+.lightbox-diagram-canvas svg {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  height: auto;
+}
+
+.lightbox-user-img {
+  display: block;
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+/* Universal DiagramBlock (Mermaid + Sanitized SVG) */
+.diagram-block {
+  margin: 10px 0 4px;
+  padding: 12px 14px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.diagram-stage {
+  overflow-x: auto;
+  cursor: zoom-in;
+  padding: 4px 0;
+  color: var(--ink);
+}
+
+.diagram-stage svg {
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  max-height: 340px;
+  height: auto;
+}
+
+.diagram-caption {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.diagram-zoom-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.diagram-zoom-link:hover {
+  background: var(--surface-subtle);
+  color: var(--ink);
+}
+
+/* Quiz Inline Editor, Personal Note & Attached Images */
+.quiz-inline-editor {
+  gap: 11px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.quiz-user-note {
+  padding: 8px 12px;
+  border-left: 2px solid var(--brand);
+  background: var(--surface);
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
+.quiz-image-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.quiz-image-thumb-btn {
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  background: var(--surface);
+  overflow: hidden;
+  height: 76px;
+  width: 104px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: zoom-in;
+}
+
+.quiz-image-thumb-btn:hover {
+  border-color: var(--brand);
+}
+
+.quiz-image-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.quiz-image-edit-item {
+  position: relative;
+  display: inline-flex;
+}
+
+.quiz-image-remove-btn {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--danger);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.quiz-image-remove-btn:hover {
+  background: var(--danger-soft);
+}
+
+/* Build Panel Selective Chapter Checklist & Answer-Key Backfill */
+.chapter-pick-list {
+  max-height: 300px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.chapter-pick-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.chapter-pick-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.chapter-pick-row:last-child {
+  border-bottom: none;
+}
+
+.chapter-pick-row:hover {
+  background: var(--surface-subtle);
+}
+
+/* Print-only Helpers & Clean Exam Handout Print Stylesheet */
+.print-only {
+  display: none;
+}
+
+@media print {
+  @page {
+    margin: 14mm 14mm;
+  }
+
+  :root,
+  [data-theme='light'],
+  [data-theme='dark'],
+  html,
+  body {
+    color-scheme: light !important;
+    background: #ffffff !important;
+    color: #111111 !important;
+    --bg: #ffffff !important;
+    --surface: #ffffff !important;
+    --surface-subtle: #f6f8f9 !important;
+    --ink: #111111 !important;
+    --ink-2: #26303c !important;
+    --muted: #586370 !important;
+    --line: #d4dce4 !important;
+    --line-strong: #b8c4d0 !important;
+    --brand: #155e5f !important;
+    --brand-ink: #104d4e !important;
+    --brand-soft: #eef5f5 !important;
+    font-size: 12.5pt;
+  }
+
+  .no-print,
+  .topbar,
+  .toc-pane,
+  .source-pane,
+  .pane-toolbar,
+  .anki-toolbar,
+  .quiz-subtoolbar,
+  .mastery-bar {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-doc-head {
+    padding-bottom: 10px;
+    margin-bottom: 16px;
+    border-bottom: 1.5px solid #155e5f;
+  }
+
+  .print-doc-head h1 {
+    font-size: 18pt;
+    color: #111111;
+  }
+
+  .print-doc-head p {
+    margin: 4px 0 0;
+    font-size: 10.5pt;
+    color: #586370;
+  }
+
+  .reader-frame,
+  .reader-frame.toc-collapsed,
+  .notes-pane,
+  .notes-scroll,
+  .notes-sheet,
+  .page-wrap,
+  .page-wrap-wide {
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+
+  .quiz-item {
+    border: 1px solid #d4dce4 !important;
+    box-shadow: none !important;
+    margin-bottom: 14px !important;
+    padding: 14px 16px !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .notes-entry,
+  .math-formula-well,
+  .example-block,
+  .diagram-block,
+  .supplement-entry,
+  .quiz-answer-sheet {
+    break-inside: avoid;
+    page-break-inside: avoid;
+    box-shadow: none !important;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .notes-sec-title,
+  .notes-chap-head {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  .diagram-stage svg {
+    max-height: 280px !important;
   }
 }

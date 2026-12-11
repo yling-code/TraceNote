@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
@@ -8,7 +10,11 @@ import {
   type Source,
 } from '@course-notes/core/shared';
 import { parseCardForDisplay } from '@/components/AnkiPanel';
-import { summarizeExerciseDetection } from '@/components/EstimateCard';
+import { adaptSanitizedSvgForTheme, normalizeMermaidCode } from '@/components/DiagramBlock';
+import {
+  resolveDefaultExerciseSolveMode,
+  summarizeExerciseDetection,
+} from '@/components/EstimateCard';
 import {
   MathFormula,
   MathText,
@@ -16,7 +22,13 @@ import {
   sanitizeTexBlanks,
   upgradeBareMath,
 } from '@/components/MathText';
-import { detectFigureQuestion } from '@/components/QuizPanel';
+import {
+  answerMentionsFigure,
+  detectFigureQuestion,
+  filterQuestionsForQuizView,
+  resolveQuestionPdfTargets,
+} from '@/components/QuizPanel';
+import { extractFormulaIndexFromAnkiCards, filterTocGroups } from '@/lib/toc-search';
 import {
   clearLocalMasteryScope,
   getLocalMasteryStorageKey,
@@ -427,5 +439,210 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
         (c) => c.questionId,
       ),
     ).toEqual(['q3', 'q2', 'q4']);
+  });
+
+  it('v0.3.0: sanitizes & dark-theme-adapts SVG diagrams, separates textbook vs answer-key PDF previews, and filters quiz & TOC by problem number / formula', () => {
+    expect(normalizeMermaidCode('```mermaid\nflowchart LR\n  A-->B\n```')).toBe(
+      'flowchart LR\n  A-->B',
+    );
+
+    const rawSvg =
+      '<svg viewBox="0 0 120 60"><script>alert(1)</script><rect x="2" y="2" width="116" height="56" fill="#ffffff" stroke="#155e5f"/><text x="20" y="35" fill="#111111">f(x)</text></svg>';
+    const lightSvg = adaptSanitizedSvgForTheme(rawSvg, 'light');
+    const darkSvg = adaptSanitizedSvgForTheme(rawSvg, 'dark');
+    expect(lightSvg).not.toContain('script');
+    expect(lightSvg).toContain('stroke="#155e5f"');
+    expect(darkSvg).not.toContain('script');
+    expect(darkSvg).toContain('fill="#1f252d"');
+    expect(darkSvg).toContain('stroke="#46b5b3"');
+    expect(darkSvg).toContain('fill="#e8edf3"');
+    expect(adaptSanitizedSvgForTheme('<div>not svg</div>', 'dark')).toBeNull();
+
+    // Separate textbook source PDF citation from companion answer-key PDF citation
+    const sources: Source[] = [
+      {
+        id: 'src_book',
+        courseId: 'crs_1',
+        order: 0,
+        kind: 'pdf',
+        name: '自控习题集.pdf',
+        relativePath: 'raw/01_book.pdf',
+        byteSize: 100,
+        sha256: 'h1',
+        contentMode: 'exercise',
+        charCount: 100,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      {
+        id: 'src_ans',
+        courseId: 'crs_1',
+        order: 1,
+        kind: 'pdf',
+        name: '配套答案详解.pdf',
+        relativePath: 'raw/02_ans.pdf',
+        byteSize: 100,
+        sha256: 'h2',
+        contentMode: 'answer_key',
+        charCount: 100,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    expect(resolveDefaultExerciseSolveMode(sources)).toBe('extract_only');
+    expect(resolveDefaultExerciseSolveMode([sources[0]!])).toBe('solve_all');
+
+    const chapters = [
+      {
+        id: 'ch_01',
+        courseId: 'crs_1',
+        index: 1,
+        title: '第二章 信号流图习题',
+        level: 0,
+        kind: 'exercise' as const,
+        origin: 'pdf_outline' as const,
+        pdfSourceId: 'src_book',
+        pageStart: 56,
+        pageEnd: 58,
+        pdfSegmentIds: [],
+        transcriptSegmentIds: [],
+        alignment: null,
+        charCount: 500,
+        warnings: [],
+        notesStatus: 'ready' as const,
+      },
+    ];
+
+    const pdfTargets = resolveQuestionPdfTargets(
+      {
+        chapterId: 'ch_01',
+        citations: [
+          { kind: 'pdf', label: 'pdf:p57', page: 57, confidence: 'high' },
+          {
+            kind: 'pdf',
+            label: '答案册·p14',
+            sourceId: 'src_ans',
+            page: 14,
+            confidence: 'high',
+          },
+        ],
+      },
+      chapters,
+      sources,
+    );
+    expect(pdfTargets.questionPdf?.sourceId).toBe('src_book');
+    expect(pdfTargets.questionPdf?.page).toBe(57);
+    expect(pdfTargets.answerKeyPdfs).toHaveLength(1);
+    expect(pdfTargets.answerKeyPdfs[0]?.sourceId).toBe('src_ans');
+    expect(pdfTargets.answerKeyPdfs[0]?.page).toBe(14);
+    expect(
+      answerMentionsFigure({ answer: '见根轨迹草图', explanation: '如图所示渐近线交点为 -2' }),
+    ).toBe(true);
+    expect(answerMentionsFigure({ answer: 'B', explanation: '直接代入求导公式即可' })).toBe(false);
+
+    // Multi-dimensional quiz filtering + normalized problem number search ("2.26" matches "习题2-26")
+    const sampleQuestions = [
+      {
+        id: 'q_pending_fig',
+        courseId: 'crs_1',
+        chapterId: 'ch_01',
+        sourceNumber: '习题2-26',
+        answerStatus: 'pending' as const,
+        type: 'calculation' as const,
+        difficulty: 'hard' as const,
+        stem: '由如图所示信号流图求闭环传递函数。',
+        answer: '',
+        explanation: '',
+        citations: [
+          { kind: 'pdf' as const, label: 'pdf:p57', page: 57, confidence: 'high' as const },
+        ],
+        inferred: false,
+        confidence: 'high' as const,
+        dedupeHash: 'dq1',
+      },
+      {
+        id: 'q_edited',
+        courseId: 'crs_1',
+        chapterId: 'ch_01',
+        sourceNumber: '习题2-27',
+        answerStatus: 'user_edited' as const,
+        type: 'short_answer' as const,
+        difficulty: 'medium' as const,
+        stem: '简述劳斯判据稳定充要条件。',
+        answer: '第一列全大于零',
+        explanation: '劳斯表首列元素符号不变',
+        userNote: '注意全零行特例',
+        citations: [],
+        inferred: false,
+        confidence: 'high' as const,
+        dedupeHash: 'dq2',
+      },
+    ];
+
+    expect(
+      filterQuestionsForQuizView({
+        questions: sampleQuestions,
+        masteryMap: {},
+        masteryFilter: 'all',
+        sourceFilter: 'pending',
+        searchQuery: '2.26',
+      }).map((q) => q.id),
+    ).toEqual(['q_pending_fig']);
+
+    expect(
+      filterQuestionsForQuizView({
+        questions: sampleQuestions,
+        masteryMap: {},
+        masteryFilter: 'all',
+        sourceFilter: 'figure',
+        searchQuery: '',
+      }).map((q) => q.id),
+    ).toEqual(['q_pending_fig']);
+
+    expect(
+      filterQuestionsForQuizView({
+        questions: sampleQuestions,
+        masteryMap: {},
+        masteryFilter: 'all',
+        sourceFilter: 'user_edited',
+        searchQuery: '全零行',
+      }).map((q) => q.id),
+    ).toEqual(['q_edited']);
+
+    // TOC formula search extraction & filtering
+    const formulaIdx = extractFormulaIndexFromAnkiCards([
+      {
+        kind: 'formula',
+        chapterId: 'ch_01',
+        front: '[必背公式 · 第二章]\n请写出「梅森增益公式」的数学表达式与适用条件。',
+      },
+    ]);
+    expect(formulaIdx['ch_01']).toEqual(['梅森增益公式']);
+    const tocFiltered = filterTocGroups(
+      [
+        {
+          key: 'single:ch_01',
+          title: '第二章 信号流图习题',
+          isGroup: false,
+          chapters,
+          chapterIds: ['ch_01'],
+          readyCount: 1,
+          hasExercise: true,
+          hasWarnings: false,
+        },
+      ],
+      '梅森',
+      formulaIdx,
+    );
+    expect(tocFiltered.groups).toHaveLength(1);
+    expect(tocFiltered.matchedFormulaByChapter['ch_01']).toBe('梅森增益公式');
+
+    // Guard against RSC importing helper functions from 'use client' component modules
+    const coursePageSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, '../src/app/courses/[id]/page.tsx'),
+      'utf8',
+    );
+    expect(coursePageSrc).toContain("from '@/lib/toc-search'");
+    expect(coursePageSrc).not.toMatch(
+      /import\s*\{[^}]*extractFormulaIndexFromAnkiCards[^}]*\}\s*from\s*['"]@\/components\//,
+    );
   });
 });

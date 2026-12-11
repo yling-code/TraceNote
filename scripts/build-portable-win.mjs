@@ -225,7 +225,7 @@ function main() {
       'node-dir': { type: 'string' },
       'poppler-dir': { type: 'string' },
       'out-dir': { type: 'string' },
-      version: { type: 'string', default: 'v0.2.2' },
+      version: { type: 'string', default: 'v0.3.0' },
     },
   });
 
@@ -319,7 +319,8 @@ function main() {
   }
   const webPkg = JSON.parse(fs.readFileSync(webPkgPath, 'utf8'));
   for (const dep of Object.keys(webPkg.dependencies ?? {})) {
-    if (dep === 'next' || dep === '@course-notes/core') continue;
+    // 'mermaid' is dynamically imported strictly inside client useEffect and bundled into .next/static/chunks
+    if (dep === 'next' || dep === '@course-notes/core' || dep === 'mermaid') continue;
     ensureRuntimeDepTree(dep, webPkgPath, appDir, visitedDeps);
   }
   const corePkg = JSON.parse(fs.readFileSync(corePkgPath, 'utf8'));

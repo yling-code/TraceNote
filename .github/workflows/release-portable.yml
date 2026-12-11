@@ -9,7 +9,7 @@ on:
       version_tag:
         description: '便携包版本号标识（手动触发测试用；推送 v* Tag 时自动发布至 GitHub Releases）'
         required: false
-        default: 'v0.2.2'
+        default: 'v0.3.0'
         type: string
 
 permissions:
@@ -179,7 +179,7 @@ jobs:
           } elseif ($env:INPUT_VERSION_TAG) {
             $env:INPUT_VERSION_TAG
           } else {
-            'v0.2.2'
+            'v0.3.0'
           }
 
           $stageRoot = Join-Path $env:RUNNER_TEMP 'tracenote-stage'

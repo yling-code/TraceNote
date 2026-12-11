@@ -1,6 +1,6 @@
 {
   "name": "@course-notes/web",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -17,6 +17,7 @@
   "dependencies": {
     "@course-notes/core": "workspace:*",
     "katex": "^0.16.22",
+    "mermaid": "^12.4.1",
     "next": "^15.5.0",
     "pdfjs-dist": "4.10.38",
     "react": "^19.1.0",

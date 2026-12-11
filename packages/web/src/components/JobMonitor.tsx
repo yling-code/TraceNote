@@ -11,8 +11,13 @@ function formatLocalLogTime(iso: string): string {
 }
 
 const STAGE_NAME: Record<string, string> = {
+  parse: '资料解析',
+  chapterize: '章节切分',
+  align: '音文对齐',
+  estimate: '费用预估',
   vlm_ocr: '视觉识图',
   generate_chapters: '章节精炼',
+  backfill_answers: '答案回填',
   build_anki: '题库闪卡',
 };
 
@@ -114,17 +119,25 @@ export function JobMonitor({
   const running = job.status === 'queued' || job.status === 'running';
   const resumable =
     job.status === 'cancelled' || job.status === 'interrupted' || job.status === 'failed';
+  const isBackfill = job.type === 'backfill_answers';
+
+  const modeBadgeText = isBackfill
+    ? `配套答案册回填${job.useMock ? ' · 演练' : ''}`
+    : `${
+        job.mode === 'trial'
+          ? '首章试跑'
+          : job.targetChapterIds.length > 0
+            ? `选章构建 (${job.targetChapterIds.length})`
+            : '全课构建'
+      }${job.exerciseSolveMode === 'extract_only' ? ' · 仅拆原题' : ''}${job.useMock ? ' · 演练' : ''}`;
 
   return (
-    <div className="surface-sheet stack" style={{ gap: 13 }}>
+    <div className="surface-sheet stack" style={{ gap: 13 }} data-testid="job-monitor">
       <div className="row-between">
         <div className="row" style={{ gap: 8 }}>
-          <strong style={{ fontSize: 15 }}>构建进度</strong>
+          <strong style={{ fontSize: 15 }}>{isBackfill ? '答案回填进度' : '构建进度'}</strong>
           <span className={sm.cls}>{sm.label}</span>
-          <span className="tag">
-            {job.mode === 'trial' ? '首章试跑' : '全课构建'}
-            {job.useMock ? ' · 演练' : ''}
-          </span>
+          <span className="tag num">{modeBadgeText}</span>
         </div>
 
         <div className="row" style={{ gap: 8 }}>
@@ -159,7 +172,7 @@ export function JobMonitor({
               disabled={busy}
               onClick={() => send(job.status === 'failed' ? 'retry' : 'resume')}
             >
-              {job.status === 'failed' ? '重试失败项' : '继续构建'}
+              {job.status === 'failed' ? '重试失败项' : isBackfill ? '继续回填' : '继续构建'}
             </button>
           )}
         </div>

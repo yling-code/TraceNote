@@ -71,6 +71,9 @@ export function PdfPane({
           url: `/api/courses/${encodeURIComponent(courseId)}/files/${encodeURIComponent(source.id)}`,
           cMapUrl: '/pdfjs/cmaps/',
           cMapPacked: true,
+          disableAutoFetch: true,
+          disableStream: false,
+          rangeChunkSize: 262144,
         }).promise) as unknown as PdfDocProxy;
         if (dead) {
           await doc.destroy();

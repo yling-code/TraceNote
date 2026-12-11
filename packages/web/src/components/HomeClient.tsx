@@ -25,6 +25,9 @@ export function HomeClient({
 }) {
   const [courses, setCourses] = useState(initialCourses);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renamingBusy, setRenamingBusy] = useState(false);
 
   const demo = courses.find((c) => c.isDemo);
   const mine = courses.filter((c) => !c.isDemo);
@@ -38,6 +41,29 @@ export function HomeClient({
       if (res.ok) setCourses((list) => list.filter((c) => c.id !== id));
     } finally {
       setDeleting(null);
+    }
+  };
+
+  const submitRename = async (course: Course) => {
+    const trimmed = renameDraft.trim();
+    if (!trimmed || trimmed === course.title) {
+      setRenamingId(null);
+      return;
+    }
+    setRenamingBusy(true);
+    try {
+      const res = await fetch(`/api/courses/${encodeURIComponent(course.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: trimmed, description: course.description }),
+      });
+      const data = (await res.json()) as { course?: Course };
+      if (res.ok && data.course) {
+        setCourses((list) => list.map((item) => (item.id === course.id ? data.course! : item)));
+        setRenamingId(null);
+      }
+    } finally {
+      setRenamingBusy(false);
     }
   };
 
@@ -105,14 +131,55 @@ export function HomeClient({
               c.status === 'draft' ||
               c.status === 'failed' ||
               c.status === 'building');
+          const isRenaming = renamingId === c.id;
 
           return (
             <article key={c.id} className="course-card">
               <div>
                 <div className="course-card-head">
-                  <Link href={`/courses/${c.id}`} className="course-card-title">
-                    {c.title}
-                  </Link>
+                  {isRenaming ? (
+                    <div className="row" style={{ gap: 6, flex: 1, flexWrap: 'nowrap' }}>
+                      <input
+                        className="input"
+                        style={{ height: 31, fontSize: 14, flex: 1 }}
+                        value={renameDraft}
+                        autoFocus
+                        aria-label="修改课程名称"
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void submitRename(c);
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setRenamingId(null);
+                          }
+                        }}
+                        data-testid="home-rename-input"
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={renamingBusy || !renameDraft.trim()}
+                        onClick={() => void submitRename(c)}
+                        data-testid="home-rename-save-btn"
+                      >
+                        保存
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => setRenamingId(null)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <Link href={`/courses/${c.id}`} className="course-card-title">
+                      {c.title}
+                    </Link>
+                  )}
+
                   {c.isDemo ? (
                     <span className="tag tag-brand">示例</span>
                   ) : st ? (
@@ -179,11 +246,22 @@ export function HomeClient({
                   </Link>
                 </div>
 
-                {!c.isDemo && (
+                {!c.isDemo && !readOnlyDemo && (
                   <div className="row" style={{ gap: 4 }}>
                     <Link href={`/courses/${c.id}?tab=build`} className="btn btn-sm btn-ghost">
                       构建
                     </Link>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => {
+                        setRenameDraft(c.title);
+                        setRenamingId(c.id);
+                      }}
+                      data-testid="home-rename-course-btn"
+                    >
+                      重命名
+                    </button>
                     <button
                       type="button"
                       className="btn btn-sm btn-danger-ghost"

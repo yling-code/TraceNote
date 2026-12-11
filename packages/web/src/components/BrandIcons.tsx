@@ -146,6 +146,65 @@ export function IconDownload() {
   );
 }
 
+export function IconPrint() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M5.2 6V2.8h7.6V6M5.2 13H3.6A1.4 1.4 0 0 1 2.2 11.6V7.4A1.4 1.4 0 0 1 3.6 6h10.8a1.4 1.4 0 0 1 1.4 1.4v4.2a1.4 1.4 0 0 1-1.4 1.4h-1.6"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <rect
+        x="5.2"
+        y="10.5"
+        width="7.6"
+        height="4.7"
+        rx="0.8"
+        stroke="currentColor"
+        strokeWidth="1.4"
+      />
+    </svg>
+  );
+}
+
+export function IconSearch() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <circle cx="8" cy="8" r="4.8" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M11.6 11.6 15 15" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export function IconZoom() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M11.2 3.2h3.6v3.6M6.8 14.8H3.2v-3.6M14.8 3.2l-4.2 4.2M3.2 14.8l4.2-4.2"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function IconEdit() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M11.9 3.3a1.5 1.5 0 0 1 2.1 2.1l-7.6 7.6-3.1.8.8-3.1 7.8-7.4Z"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 export function ThemeToggleButton() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
 

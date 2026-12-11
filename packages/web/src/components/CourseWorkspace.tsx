@@ -5,15 +5,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   formatCourseUnitSummary,
   groupChaptersByParent,
+  type AnkiCard,
   type Capabilities,
   type Citation,
+  type Course,
+  type ExerciseSolveMode,
   type Job,
   type PageRange,
   type SourceContentMode,
 } from '@course-notes/core/shared';
+import { extractFormulaIndexFromAnkiCards, filterTocGroups } from '@/lib/toc-search';
 import type { WebChapterDetail, WebCourseOverview, WebIngestResponse } from '@/lib/view-types';
 import { AnkiPanel } from './AnkiPanel';
-import { IconSidebar, ThemeToggleButton, TraceNoteMark } from './BrandIcons';
+import { IconEdit, IconSearch, IconSidebar, ThemeToggleButton, TraceNoteMark } from './BrandIcons';
 import { EstimateCard } from './EstimateCard';
 import { JobMonitor } from './JobMonitor';
 import { NotesLayerView } from './NotesLayerView';
@@ -30,6 +34,7 @@ export function CourseWorkspace({
   capabilities,
   initialTab,
   readOnlyDemo = false,
+  initialFormulaIndex = {},
 }: {
   initialOverview: WebCourseOverview;
   initialDetail: WebChapterDetail | null;
@@ -37,6 +42,7 @@ export function CourseWorkspace({
   capabilities: Capabilities;
   initialTab?: string;
   readOnlyDemo?: boolean;
+  initialFormulaIndex?: Record<string, string[]>;
 }) {
   const [overview, setOverview] = useState(initialOverview);
   const [tab, setTab] = useState<MainTab>(
@@ -45,6 +51,13 @@ export function CourseWorkspace({
       : 'reader',
   );
   const [tocCollapsed, setTocCollapsed] = useState(false);
+  const [tocQuery, setTocQuery] = useState('');
+  const [formulaIndex, setFormulaIndex] = useState<Record<string, string[]>>(initialFormulaIndex);
+
+  // Course inline rename state
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState(initialOverview.course.title);
+  const [renameSaving, setRenameSaving] = useState(false);
 
   const { course, chapters } = overview;
   const pdfSources = course.sources.filter((s) => s.kind === 'pdf');
@@ -79,9 +92,13 @@ export function CourseWorkspace({
   const [buildErr, setBuildErr] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
 
-  const tocGroups = useMemo(
+  const rawTocGroups = useMemo(
     () => groupChaptersByParent(chapters, course.sources),
     [chapters, course.sources],
+  );
+  const { groups: visibleTocGroups, matchedFormulaByChapter } = useMemo(
+    () => filterTocGroups(rawTocGroups, tocQuery, formulaIndex),
+    [rawTocGroups, tocQuery, formulaIndex],
   );
   const unitSummary = useMemo(() => formatCourseUnitSummary(course, chapters), [course, chapters]);
   const chapterIndexMap = useMemo(
@@ -92,17 +109,26 @@ export function CourseWorkspace({
 
   // Auto-expand the parent group containing the active chapter
   useEffect(() => {
-    const activeGroup = tocGroups.find((g) => g.isGroup && g.chapterIds.includes(chapterId));
+    const activeGroup = rawTocGroups.find((g) => g.isGroup && g.chapterIds.includes(chapterId));
     if (activeGroup) {
       setExpandedGroups((prev) =>
         prev[activeGroup.key] ? prev : { ...prev, [activeGroup.key]: true },
       );
     }
-  }, [tocGroups, chapterId]);
+  }, [rawTocGroups, chapterId]);
 
   useEffect(() => {
     setOverview(initialOverview);
   }, [initialOverview]);
+
+  // Keep formula search index updated as chapter details load
+  useEffect(() => {
+    const formulas = detail?.notes?.formulas;
+    if (!formulas?.length || !detail?.chapter.id) return;
+    const chId = detail.chapter.id;
+    const names = formulas.map((f) => f.name.trim()).filter(Boolean);
+    setFormulaIndex((prev) => ({ ...prev, [chId]: names }));
+  }, [detail?.chapter.id, detail?.notes?.formulas]);
 
   // Keep selected chapter valid if chapters are re-chunked via configure_sources
   useEffect(() => {
@@ -112,7 +138,12 @@ export function CourseWorkspace({
   }, [chapters, chapterId]);
 
   const refresh = useCallback(async () => {
-    const r = await fetch(`/api/courses/${encodeURIComponent(course.id)}`);
+    const [r, exportRes] = await Promise.all([
+      fetch(`/api/courses/${encodeURIComponent(course.id)}`),
+      fetch(`/api/courses/${encodeURIComponent(course.id)}/export?preview=1&format=anki-csv`).catch(
+        () => null,
+      ),
+    ]);
     if (r.ok) {
       const d = (await r.json()) as WebCourseOverview & { jobs?: Job[] };
       setOverview({
@@ -129,6 +160,12 @@ export function CourseWorkspace({
         setJobRunning(false);
       }
       setDetailVersion((v) => v + 1);
+    }
+    if (exportRes?.ok) {
+      const ed = (await exportRes.json().catch(() => null)) as { cards?: AnkiCard[] } | null;
+      if (ed?.cards) {
+        setFormulaIndex(extractFormulaIndexFromAnkiCards(ed.cards));
+      }
     }
   }, [course.id]);
 
@@ -207,17 +244,76 @@ export function CourseWorkspace({
     }
   };
 
-  const triggerBuild = async (mode: 'trial' | 'full') => {
+  const handleSaveCourseRename = async () => {
+    const trimmed = renameDraft.trim();
+    if (!trimmed || trimmed === course.title) {
+      setRenaming(false);
+      setRenameDraft(course.title);
+      return;
+    }
+    setRenameSaving(true);
+    try {
+      const r = await fetch(`/api/courses/${encodeURIComponent(course.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: trimmed, description: course.description }),
+      });
+      const d = (await r.json()) as { course?: Course; error?: string };
+      if (!r.ok || !d.course) throw new Error(d.error || '重命名失败');
+      setOverview((prev) => ({ ...prev, course: d.course! }));
+      setRenaming(false);
+    } catch {
+      /* keep editing */
+    } finally {
+      setRenameSaving(false);
+    }
+  };
+
+  const triggerBuild = async (
+    mode: 'trial' | 'full',
+    explicitChapterIds?: string[],
+    exerciseSolveMode?: ExerciseSolveMode,
+  ) => {
     setStarting(true);
     setBuildErr(null);
     try {
       const r = await fetch(`/api/courses/${encodeURIComponent(course.id)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'build', mode, maxChapters: 1, useMock }),
+        body: JSON.stringify({
+          action: 'build',
+          mode,
+          maxChapters: 1,
+          chapterIds: explicitChapterIds?.length ? explicitChapterIds : undefined,
+          exerciseSolveMode,
+          useMock,
+        }),
       });
       const d = (await r.json()) as { job?: Job; error?: string };
       if (!r.ok || !d.job) throw new Error(d.error || '启动构建失败');
+      setActiveJobId(d.job.id);
+      setJobRunning(true);
+    } catch (e) {
+      setBuildErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const triggerBackfillAnswers = async () => {
+    setStarting(true);
+    setBuildErr(null);
+    try {
+      const r = await fetch(`/api/courses/${encodeURIComponent(course.id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'backfill_answers',
+          useMock,
+        }),
+      });
+      const d = (await r.json()) as { job?: Job; error?: string };
+      if (!r.ok || !d.job) throw new Error(d.error || '启动答案回填任务失败');
       setActiveJobId(d.job.id);
       setJobRunning(true);
     } catch (e) {
@@ -290,10 +386,12 @@ export function CourseWorkspace({
 
   const readyChapters = chapters.filter((c) => c.notesStatus === 'ready').length;
   const activeChapterSummary = chapters.find((c) => c.id === chapterId);
+  const canRename = !readOnlyDemo && !course.isDemo;
 
   const renderTocChapterButton = (ch: (typeof chapters)[number], displayTitle?: string) => {
     const active = ch.id === chapterId;
     const idx = chapterIndexMap.get(ch.id) ?? 1;
+    const matchedFormula = matchedFormulaByChapter[ch.id];
     return (
       <button
         key={ch.id}
@@ -324,6 +422,7 @@ export function CourseWorkspace({
             )}
           </span>
         </div>
+        {matchedFormula && <div className="toc-formula-hit">公式：{matchedFormula}</div>}
       </button>
     );
   };
@@ -331,7 +430,7 @@ export function CourseWorkspace({
   return (
     <div>
       {/* Single 48px unified application topbar — eliminates stacked headers */}
-      <header className="topbar topbar-workspace">
+      <header className="topbar topbar-workspace no-print">
         <div className="topbar-left">
           <Link href="/" className="brand" title="返回溯记工作台">
             <TraceNoteMark size={20} />
@@ -343,10 +442,74 @@ export function CourseWorkspace({
           <Link href="/" className="crumb-back">
             ← 工作台
           </Link>
-          <span className="workspace-course-title" title={course.title}>
-            {course.title}
-          </span>
-          {course.isDemo && <span className="tag tag-brand">示例</span>}
+
+          {renaming ? (
+            <div className="row" style={{ gap: 5, flexWrap: 'nowrap', minWidth: 0 }}>
+              <input
+                className="input"
+                style={{ height: 28, width: 190, padding: '2px 8px', fontSize: 13 }}
+                value={renameDraft}
+                autoFocus
+                aria-label="修改课程名称"
+                onChange={(e) => setRenameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleSaveCourseRename();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setRenaming(false);
+                    setRenameDraft(course.title);
+                  }
+                }}
+                data-testid="workspace-rename-input"
+              />
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                disabled={renameSaving || !renameDraft.trim()}
+                onClick={() => void handleSaveCourseRename()}
+                data-testid="workspace-rename-save-btn"
+              >
+                保存
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ height: 26, padding: '0 6px', fontSize: 12 }}
+                onClick={() => {
+                  setRenaming(false);
+                  setRenameDraft(course.title);
+                }}
+              >
+                取消
+              </button>
+            </div>
+          ) : (
+            <div className="row" style={{ gap: 4, flexWrap: 'nowrap', minWidth: 0 }}>
+              <span className="workspace-course-title" title={course.title}>
+                {course.title}
+              </span>
+              {canRename && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{ height: 24, padding: '0 5px', flexShrink: 0 }}
+                  title="重命名课程"
+                  aria-label="重命名课程"
+                  onClick={() => {
+                    setRenameDraft(course.title);
+                    setRenaming(true);
+                  }}
+                  data-testid="workspace-rename-btn"
+                >
+                  <IconEdit />
+                </button>
+              )}
+              {course.isDemo && <span className="tag tag-brand">示例</span>}
+            </div>
+          )}
         </div>
 
         <div className="topbar-center">
@@ -428,7 +591,7 @@ export function CourseWorkspace({
       {tab === 'reader' && (
         <div className={`reader-frame${tocCollapsed ? ' toc-collapsed' : ''}`}>
           {!tocCollapsed && (
-            <aside className="toc-pane" aria-label="课程章节目录">
+            <aside className="toc-pane no-print" aria-label="课程章节目录">
               <div className="pane-toolbar">
                 <strong style={{ fontSize: 12.5, color: 'var(--ink-2)' }}>章节目录</strong>
                 <div className="row" style={{ gap: 6 }}>
@@ -448,67 +611,104 @@ export function CourseWorkspace({
                 </div>
               </div>
 
-              <div className="toc-list">
-                {tocGroups.map((group) => {
-                  if (!group.isGroup) {
-                    return renderTocChapterButton(group.chapters[0]!);
-                  }
-                  const isOpen = Boolean(expandedGroups[group.key]);
-                  const hasActive = group.chapterIds.includes(chapterId);
-                  return (
-                    <div key={group.key} className="toc-group" data-testid="toc-parent-group">
-                      <button
-                        type="button"
-                        aria-expanded={isOpen}
-                        className={`toc-group-head${hasActive ? ' has-active' : ''}`}
-                        onClick={() =>
-                          setExpandedGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))
-                        }
-                      >
-                        <div className="toc-item-top">
-                          <span className="row" style={{ gap: 4, flexWrap: 'nowrap', minWidth: 0 }}>
-                            <span className={`toc-chevron${isOpen ? ' open' : ''}`}>▸</span>
-                            <span className="toc-item-title">{group.title}</span>
-                          </span>
-                          <span className="toc-item-idx">
-                            {group.readyCount}/{group.chapters.length}
-                          </span>
-                        </div>
-                        <div className="toc-item-meta" style={{ paddingLeft: 16 }}>
-                          <span>
-                            {group.pageStart ? `p.${group.pageStart}–${group.pageEnd}` : '逐字稿'}
-                            {group.hasExercise ? ' · 含习题' : ''}
-                          </span>
-                          <span>
-                            {group.hasWarnings ? (
-                              <span style={{ color: 'var(--amber)' }}>含提示</span>
-                            ) : (
-                              `${group.chapters.length} 节`
-                            )}
-                          </span>
-                        </div>
-                      </button>
+              <div className="toc-search-wrap">
+                <div className="search-box search-box-compact">
+                  <IconSearch />
+                  <input
+                    type="search"
+                    className="search-box-input"
+                    placeholder="搜章节、分组或公式…"
+                    aria-label="按章节标题、分组名、公式名即时筛选目录"
+                    value={tocQuery}
+                    onChange={(e) => setTocQuery(e.target.value)}
+                    data-testid="toc-search-input"
+                  />
+                  {tocQuery && (
+                    <button
+                      type="button"
+                      className="search-box-clear"
+                      onClick={() => setTocQuery('')}
+                      aria-label="清空目录筛选"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              </div>
 
-                      {isOpen && (
-                        <div className="toc-group-children">
-                          {group.chapters.map((ch) => {
-                            const prefix = `${group.title} — `;
-                            const baseTitle = ch.title.startsWith(prefix)
-                              ? ch.title.slice(prefix.length)
-                              : ch.title;
-                            const subTitle =
-                              ch.parentTitle &&
-                              ch.parentTitle !== group.title &&
-                              !baseTitle.includes(ch.parentTitle)
-                                ? `${ch.parentTitle} · ${baseTitle}`
-                                : baseTitle;
-                            return renderTocChapterButton(ch, subTitle);
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+              <div className="toc-list">
+                {visibleTocGroups.length === 0 ? (
+                  <div className="muted" style={{ padding: '12px 8px', fontSize: 12.5 }}>
+                    无匹配章节或公式
+                  </div>
+                ) : (
+                  visibleTocGroups.map((group) => {
+                    if (!group.isGroup) {
+                      return renderTocChapterButton(group.chapters[0]!);
+                    }
+                    const isOpen = tocQuery.trim().length > 0 || Boolean(expandedGroups[group.key]);
+                    const hasActive = group.chapterIds.includes(chapterId);
+                    return (
+                      <div key={group.key} className="toc-group" data-testid="toc-parent-group">
+                        <button
+                          type="button"
+                          aria-expanded={isOpen}
+                          className={`toc-group-head${hasActive ? ' has-active' : ''}`}
+                          onClick={() =>
+                            setExpandedGroups((prev) => ({
+                              ...prev,
+                              [group.key]: !prev[group.key],
+                            }))
+                          }
+                        >
+                          <div className="toc-item-top">
+                            <span
+                              className="row"
+                              style={{ gap: 4, flexWrap: 'nowrap', minWidth: 0 }}
+                            >
+                              <span className={`toc-chevron${isOpen ? ' open' : ''}`}>▸</span>
+                              <span className="toc-item-title">{group.title}</span>
+                            </span>
+                            <span className="toc-item-idx">
+                              {group.readyCount}/{group.chapters.length}
+                            </span>
+                          </div>
+                          <div className="toc-item-meta" style={{ paddingLeft: 16 }}>
+                            <span>
+                              {group.pageStart ? `p.${group.pageStart}–${group.pageEnd}` : '逐字稿'}
+                              {group.hasExercise ? ' · 含习题' : ''}
+                            </span>
+                            <span>
+                              {group.hasWarnings ? (
+                                <span style={{ color: 'var(--amber)' }}>含提示</span>
+                              ) : (
+                                `${group.chapters.length} 节`
+                              )}
+                            </span>
+                          </div>
+                        </button>
+
+                        {isOpen && (
+                          <div className="toc-group-children">
+                            {group.chapters.map((ch) => {
+                              const prefix = `${group.title} — `;
+                              const baseTitle = ch.title.startsWith(prefix)
+                                ? ch.title.slice(prefix.length)
+                                : ch.title;
+                              const subTitle =
+                                ch.parentTitle &&
+                                ch.parentTitle !== group.title &&
+                                !baseTitle.includes(ch.parentTitle)
+                                  ? `${ch.parentTitle} · ${baseTitle}`
+                                  : baseTitle;
+                              return renderTocChapterButton(ch, subTitle);
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
               </div>
 
               <div className="toc-foot">
@@ -521,7 +721,7 @@ export function CourseWorkspace({
             </aside>
           )}
 
-          <section className="source-pane" aria-label="原文对照视图">
+          <section className="source-pane no-print" aria-label="原文对照视图">
             {sourceTab === 'pdf' && pdfSources.length > 0 ? (
               <PdfPane
                 courseId={course.id}
@@ -625,6 +825,7 @@ export function CourseWorkspace({
       {tab === 'quiz' && (
         <QuizPanel
           courseId={course.id}
+          courseTitle={course.title}
           chapters={chapters}
           sources={course.sources}
           isDemo={course.isDemo}
@@ -650,13 +851,13 @@ export function CourseWorkspace({
       )}
 
       {tab === 'build' && !course.isDemo && !readOnlyDemo && (
-        <div className="page-wrap stack" style={{ maxWidth: 920, gap: 16 }}>
+        <div className="page-wrap stack" style={{ maxWidth: 940, gap: 16 }}>
           <div className="surface-sheet row-between" style={{ padding: '14px 18px', gap: 12 }}>
             <div>
               <strong style={{ fontSize: 14.5 }}>课程讲义与资料管理</strong>
               <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
                 当前已导入 {course.sources.length} 份资料（{unitSummary.cardSummary}
-                ）；追加新讲义或习题册时，已完成章节严格跳过、零重复计费。
+                ）；支持追加讲义、习题册或配套答案册，已完成旧章节严格跳过、零重复计费。
               </div>
             </div>
             <Link
@@ -664,7 +865,7 @@ export function CourseWorkspace({
               className="btn btn-primary btn-sm"
               data-testid="build-append-sources-btn"
             >
-              + 追加新讲义 / 习题
+              + 追加讲义 / 习题 / 答案册
             </Link>
           </div>
           {course.estimate && (
@@ -678,6 +879,7 @@ export function CourseWorkspace({
               error={buildErr}
               onToggleMock={setUseMock}
               onStartBuild={triggerBuild}
+              onStartBackfill={triggerBackfillAnswers}
               onReconfigureSources={reconfigureCourseSources}
             />
           )}

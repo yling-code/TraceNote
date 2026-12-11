@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   MANUAL_OVERRIDE_MAX_CHARS,
   formatTimestamp,
@@ -12,8 +13,9 @@ import {
   type ManualPageOverride,
 } from '@course-notes/core/shared';
 import type { WebMissingScanPageInfo } from '@/lib/view-types';
-import { IconPage } from './BrandIcons';
+import { IconDownload, IconPage, IconPrint } from './BrandIcons';
 import { CitationBadgeList } from './CitationBadge';
+import { DiagramBlock } from './DiagramBlock';
 import { MathFormula, MathText } from './MathText';
 
 interface ScanCandidatePage {
@@ -63,8 +65,27 @@ export function NotesLayerView({
   onRegenerateChapter?: (chapterId: string) => void;
 }) {
   const [layer, setLayer] = useState<'summary' | 'formulas' | 'full'>('summary');
+  const [isPrinting, setIsPrinting] = useState(false);
   const canEdit = !readOnlyDemo && !isDemo;
   const isExerciseChapter = chapter.kind === 'exercise' || notes?.chapterKind === 'exercise';
+
+  useEffect(() => {
+    const onBefore = () => setIsPrinting(true);
+    const onAfter = () => setIsPrinting(false);
+    window.addEventListener('beforeprint', onBefore);
+    window.addEventListener('afterprint', onAfter);
+    return () => {
+      window.removeEventListener('beforeprint', onBefore);
+      window.removeEventListener('afterprint', onAfter);
+    };
+  }, []);
+
+  const handlePrint = () => {
+    flushSync(() => setIsPrinting(true));
+    window.print();
+  };
+
+  const notesMdHref = `/api/courses/${encodeURIComponent(courseId)}/export?format=notes_md`;
 
   const candidatePages = useMemo<ScanCandidatePage[]>(() => {
     const byKey = new Map<string, ScanCandidatePage>();
@@ -206,7 +227,7 @@ export function NotesLayerView({
   const renderScanSection = () => {
     if (!showScanSection) return null;
     return (
-      <div className="scan-override-block" data-testid="scan-missing-pages-block">
+      <div className="scan-override-block no-print" data-testid="scan-missing-pages-block">
         <div className="row-between" style={{ gap: 10 }}>
           <div className="row" style={{ gap: 6 }}>
             {missingScanPages.length > 0 ? (
@@ -436,7 +457,7 @@ export function NotesLayerView({
 
   return (
     <>
-      <div className="pane-toolbar">
+      <div className="pane-toolbar no-print">
         <div className="segmented" role="tablist" aria-label="笔记层级切换">
           <button
             type="button"
@@ -468,9 +489,29 @@ export function NotesLayerView({
           </button>
         </div>
 
-        <span className="muted mono num hide-xs" style={{ fontSize: 12 }}>
-          {rangeParts.join(' · ')}
-        </span>
+        <div className="row" style={{ gap: 4, flexWrap: 'nowrap', flexShrink: 0 }}>
+          <a
+            href={notesMdHref}
+            className="btn btn-sm btn-ghost"
+            style={{ height: 27, padding: '0 8px', fontSize: 12 }}
+            title="导出全课三层精读笔记 Markdown（含公式、引用与示意图）"
+            data-testid="reader-export-markdown-btn"
+          >
+            <IconDownload />
+            <span>导出 Markdown</span>
+          </a>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            style={{ height: 27, padding: '0 8px', fontSize: 12 }}
+            onClick={handlePrint}
+            title="打印或另存本章完整笔记为白底 PDF（含提要、公式与完整笔记）"
+            data-testid="reader-print-btn"
+          >
+            <IconPrint />
+            <span>打印 / PDF</span>
+          </button>
+        </div>
       </div>
 
       <div className="notes-scroll">
@@ -484,7 +525,7 @@ export function NotesLayerView({
               {isExerciseChapter && onOpenQuizForChapter && (
                 <button
                   type="button"
-                  className="btn btn-sm btn-primary"
+                  className="btn btn-sm btn-primary no-print"
                   onClick={() => onOpenQuizForChapter(chapter.id)}
                 >
                   前往刷本章（{extractedCount} 题）
@@ -521,7 +562,7 @@ export function NotesLayerView({
             ) : null;
           })()}
 
-          {layer === 'summary' && (
+          {(layer === 'summary' || isPrinting) && (
             <div>
               <div className="notes-lead">
                 <MathText text={notes.summary.overview} />
@@ -589,8 +630,14 @@ export function NotesLayerView({
             </div>
           )}
 
-          {layer === 'formulas' && (
+          {(layer === 'formulas' || (isPrinting && notes.formulas.length > 0)) && (
             <div className="notes-sec">
+              {isPrinting && (
+                <h3 className="notes-sec-title">
+                  <span>公式速查</span>
+                  <span className="mono num">{notes.formulas.length}</span>
+                </h3>
+              )}
               {!notes.formulas.length ? (
                 <div className="muted">本章暂无独立提炼的公式条目。</div>
               ) : (
@@ -636,7 +683,7 @@ export function NotesLayerView({
             </div>
           )}
 
-          {layer === 'full' && (
+          {(layer === 'full' || isPrinting) && (
             <div>
               {notes.full.concepts.length > 0 && (
                 <section className="notes-sec">
@@ -660,6 +707,7 @@ export function NotesLayerView({
                           inline
                         />
                       </div>
+                      {c.diagram && <DiagramBlock diagram={c.diagram} />}
                     </div>
                   ))}
                 </section>
@@ -695,6 +743,7 @@ export function NotesLayerView({
                           </li>
                         ))}
                       </ol>
+                      {d.diagram && <DiagramBlock diagram={d.diagram} />}
                     </div>
                   ))}
                 </section>

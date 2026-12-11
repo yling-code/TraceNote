@@ -1,21 +1,33 @@
 'use client';
 
 import Link from 'next/link';
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import {
   formatCourseUnitSummary,
   parsePageRanges,
   type Capabilities,
   type Course,
+  type ExerciseSolveMode,
   type Job,
   type PageRange,
   type SourceContentMode,
 } from '@course-notes/core/shared';
-import type { WebAppendSourcesResponse, WebIngestResponse } from '@/lib/view-types';
-import { EstimateCard } from '@/components/EstimateCard';
+import type {
+  WebAppendSourcesResponse,
+  WebChapterSummary,
+  WebCourseOverview,
+  WebIngestResponse,
+} from '@/lib/view-types';
+import { EstimateCard, type SelectableChapterItem } from '@/components/EstimateCard';
 import { JobMonitor } from '@/components/JobMonitor';
 
 type ImportMode = 'create' | 'append';
+
+type IngestedViewState = {
+  course: Course;
+  chapters: SelectableChapterItem[];
+  estimate: WebIngestResponse['estimate'];
+};
 
 export function ImportClient({
   initialCapabilities,
@@ -48,7 +60,7 @@ export function ImportClient({
   const [pastedTextName, setPastedTextName] = useState('课堂逐字稿.txt');
   const [useMock, setUseMock] = useState(initialCapabilities.mode === 'unconfigured');
   const [ingesting, setIngesting] = useState(false);
-  const [ingested, setIngested] = useState<WebIngestResponse | null>(null);
+  const [ingested, setIngested] = useState<IngestedViewState | null>(null);
   const [addedChapterIds, setAddedChapterIds] = useState<string[]>([]);
   const [appendNotice, setAppendNotice] = useState<string | null>(null);
   const [job, setJob] = useState<Job | null>(null);
@@ -60,7 +72,9 @@ export function ImportClient({
   );
 
   const rangeValidationError = useMemo(() => {
-    if (contentMode === 'lecture' || !exerciseRangeText.trim()) return null;
+    if (contentMode === 'lecture' || contentMode === 'answer_key' || !exerciseRangeText.trim()) {
+      return null;
+    }
     try {
       parsePageRanges(exerciseRangeText);
       return null;
@@ -68,6 +82,26 @@ export function ImportClient({
       return err instanceof Error ? err.message : String(err);
     }
   }, [contentMode, exerciseRangeText]);
+
+  const hydrateCourseOverview = useCallback(
+    async (courseId: string, fallback: IngestedViewState) => {
+      try {
+        const res = await fetch(`/api/courses/${encodeURIComponent(courseId)}`);
+        if (!res.ok) return;
+        const d = (await res.json()) as WebCourseOverview;
+        if (d.course && d.chapters) {
+          setIngested({
+            course: d.course,
+            chapters: d.chapters as WebChapterSummary[],
+            estimate: d.course.estimate ?? fallback.estimate,
+          });
+        }
+      } catch {
+        /* keep fallback */
+      }
+    },
+    [],
+  );
 
   const switchMode = (next: ImportMode) => {
     setImportMode(next);
@@ -99,7 +133,7 @@ export function ImportClient({
         form.append('pastedTextName', pastedTextName.trim() || '粘贴逐字稿.txt');
       }
       form.append('contentMode', contentMode);
-      if (contentMode !== 'lecture' && exerciseRangeText.trim()) {
+      if (contentMode !== 'lecture' && contentMode !== 'answer_key' && exerciseRangeText.trim()) {
         form.append('exercisePageRanges', exerciseRangeText.trim());
       }
       for (const f of files) form.append('files', f);
@@ -113,23 +147,33 @@ export function ImportClient({
         WebIngestResponse & { error?: string };
       if (!res.ok) throw new Error(data.error || '导入与预分析失败');
 
-      setIngested({
+      const nextState: IngestedViewState = {
         course: data.course,
         chapters: data.chapters,
         estimate: data.estimate,
-      });
+      };
+      setIngested(nextState);
       setJob(null);
 
       if (importMode === 'append') {
         const addedChs = data.addedChapters ?? [];
         const addedSrcs = data.addedSources ?? [];
+        const addedAnswerKeys = addedSrcs.filter((s) => s.contentMode === 'answer_key');
         setAddedChapterIds(addedChs.map((c) => c.id));
-        setAppendNotice(
-          `已向「${data.course.title}」追加 ${addedSrcs.length} 份资料、新增 ${addedChs.length} 节；已有已完成章节已按缓存哈希锁定，后续构建零重跑、零重复计费。`,
-        );
+        if (addedAnswerKeys.length > 0 && addedChs.length === 0) {
+          setAppendNotice(
+            `已向「${data.course.title}」追加配套答案册（${addedAnswerKeys.map((s) => s.name).join('、')}）；原有章节零重跑，可直接点击右侧「执行答案回填」对齐答案。`,
+          );
+        } else {
+          setAppendNotice(
+            `已向「${data.course.title}」追加 ${addedSrcs.length} 份资料、新增 ${addedChs.length} 节；已有已完成章节已按缓存哈希锁定，后续构建零重跑、零重复计费。`,
+          );
+        }
       } else {
         setAddedChapterIds([]);
       }
+
+      await hydrateCourseOverview(data.course.id, nextState);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -155,11 +199,21 @@ export function ImportClient({
       }),
     });
     const data = (await res.json()) as WebIngestResponse & { error?: string };
-    if (!res.ok) throw new Error(data.error || '更新习题模式失败');
-    setIngested(data);
+    if (!res.ok) throw new Error(data.error || '更新解析模式失败');
+    const nextState: IngestedViewState = {
+      course: data.course,
+      chapters: data.chapters,
+      estimate: data.estimate,
+    };
+    setIngested(nextState);
+    await hydrateCourseOverview(data.course.id, nextState);
   };
 
-  const startBuild = async (mode: 'trial' | 'full', explicitChapterIds?: string[]) => {
+  const startBuild = async (
+    mode: 'trial' | 'full',
+    explicitChapterIds?: string[],
+    exerciseSolveMode?: ExerciseSolveMode,
+  ) => {
     if (!ingested) return;
     setError(null);
     try {
@@ -171,11 +225,32 @@ export function ImportClient({
           mode,
           maxChapters: 1,
           chapterIds: explicitChapterIds?.length ? explicitChapterIds : undefined,
+          exerciseSolveMode,
           useMock,
         }),
       });
       const d = (await res.json()) as { job?: Job; error?: string };
       if (!res.ok || !d.job) throw new Error(d.error || '启动构建任务失败');
+      setJob(d.job);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const startBackfill = async () => {
+    if (!ingested) return;
+    setError(null);
+    try {
+      const res = await fetch(`/api/courses/${encodeURIComponent(ingested.course.id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'backfill_answers',
+          useMock,
+        }),
+      });
+      const d = (await res.json()) as { job?: Job; error?: string };
+      if (!res.ok || !d.job) throw new Error(d.error || '启动答案回填任务失败');
       setJob(d.job);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -188,7 +263,7 @@ export function ImportClient({
         <div>
           <h1 className="page-title">导入课程资料</h1>
           <p className="page-sub">
-            支持新建课程，或直接往已有课程续接新讲义 / 习题册与逐字稿；已完成旧节零重跑。
+            支持新建课程，或向已有课程追加讲义、习题册与配套答案册；已完成旧节严格跳过。
           </p>
         </div>
         <Link href="/" className="btn btn-sm">
@@ -292,8 +367,8 @@ export function ImportClient({
                     })}
                   </select>
                   <span className="field-hint">
-                    新上传的 PDF 将按文件名独立成组并续接在已有章节之后；原已完成章节、VLM
-                    缓存与错题记录 100% 保留且零重复计费。
+                    新讲义 / 习题 PDF
+                    按文件名独立成组续接；若选择「配套答案册」，不会打乱原有章节，可一键按题号回填答案。
                   </span>
                 </>
               ) : (
@@ -307,8 +382,8 @@ export function ImportClient({
           <div className="field">
             <label htmlFor="course-files">
               {importMode === 'append'
-                ? '新增讲义 / 习题与字幕文件（.pdf / .srt / .vtt / .md / .txt）'
-                : '讲义与字幕文件（.pdf / .srt / .vtt / .md / .txt）'}
+                ? '新增讲义 / 习题 / 答案册与字幕文件（.pdf / .srt / .vtt / .md / .txt）'
+                : '讲义、习题册与字幕文件（.pdf / .srt / .vtt / .md / .txt）'}
             </label>
             <input
               id="course-files"
@@ -332,28 +407,34 @@ export function ImportClient({
 
           <div className="field" data-testid="import-exercise-mode-field">
             <div className="row-between">
-              <label>PDF 习题模式</label>
-              <div className="segmented" role="group" aria-label="PDF 习题模式选择">
+              <label>PDF 解析模式</label>
+              <div className="segmented" role="group" aria-label="PDF 解析模式选择">
                 {(
                   [
                     ['auto', '自动识别'],
                     ['exercise', '习题模式'],
                     ['lecture', '纯讲义'],
+                    ['answer_key', '配套答案册'],
                   ] as const
                 ).map(([mode, label]) => (
                   <button
                     key={mode}
                     type="button"
                     className={`seg-btn${contentMode === mode ? ' active' : ''}`}
-                    style={{ height: 26, fontSize: 12.5, padding: '0 10px' }}
+                    style={{ height: 26, fontSize: 12.5, padding: '0 9px' }}
                     onClick={() => setContentMode(mode)}
+                    data-testid={`import-content-mode-${mode}`}
                   >
                     {label}
                   </button>
                 ))}
               </div>
             </div>
-            {contentMode !== 'lecture' ? (
+            {contentMode === 'answer_key' ? (
+              <span className="field-hint">
+                独立答案册不切分为正文讲义章；导入后可一键按题号执行答案回填，并在刷题页原地预览答案册高清原页。
+              </span>
+            ) : contentMode !== 'lecture' ? (
               <>
                 <input
                   id="exercise-page-ranges"
@@ -441,41 +522,40 @@ export function ImportClient({
                       </div>
                     </div>
                     <div>
-                      <strong style={{ color: 'var(--ink)' }}>2. 多讲义按文件名自动归组折叠</strong>
+                      <strong style={{ color: 'var(--ink)' }}>2. 支持独立「配套答案册」回填</strong>
                       <div className="muted" style={{ marginTop: 2 }}>
-                        多份 PDF 自动以去除 .pdf 后缀的文件名折叠分组，不同讲义的「第 1
-                        节」不会混淆。
+                        习题册无答案时可先按「仅拆原题」极速建库，随后追加答案册 PDF
+                        一键按题号回填并关联答案册原页图。
                       </div>
                     </div>
                     <div>
-                      <strong style={{ color: 'var(--ink)' }}>
-                        3. 新追加 PDF 即享 v0.2 习题模式
-                      </strong>
+                      <strong style={{ color: 'var(--ink)' }}>3. 按份 / 按章精准勾选构建</strong>
                       <div className="muted" style={{ marginTop: 2 }}>
-                        即使是早期创建的课程，新追加的习题 PDF 也能直接开启每 2 页全量拆题。
+                        支持展开章节清单自由勾选待构建章节或某一份讲义，精准控制 Token 消耗。
                       </div>
                     </div>
                   </>
                 ) : (
                   <>
                     <div>
-                      <strong style={{ color: 'var(--ink)' }}>1. 本地解析与习题页识别</strong>
+                      <strong style={{ color: 'var(--ink)' }}>1. 本地解析与四档来源模式</strong>
                       <div className="muted" style={{ marginTop: 2 }}>
-                        提取 PDF
-                        目录/书签、自动检测扫描页、公式页与习题/答案页，并与逐字稿做单调对齐。
+                        支持自动识别、习题册全量拆题、纯讲义与独立配套答案册，流式导入 200 MB+
+                        整本教材。
                       </div>
                     </div>
                     <div>
-                      <strong style={{ color: 'var(--ink)' }}>2. 首节试跑，无缝升级全课</strong>
+                      <strong style={{ color: 'var(--ink)' }}>2. 选章构建与极速仅拆原题</strong>
                       <div className="muted" style={{ marginTop: 2 }}>
-                        先试跑首节检验公式与拆题质量，随后全课构建会自动跳过已落盘章节与习题批次。
+                        可先试跑或勾选目标章节构建；无答案习题支持仅拆原题，后续按需单题 AI
+                        求解或答案册回填。
                       </div>
                     </div>
                     <div>
                       <strong style={{ color: 'var(--ink)' }}>3. 当前环境状态</strong>
                       <div className="muted" style={{ marginTop: 2 }}>
                         {initialCapabilities.mode === 'multimodal'
-                          ? `多模态已就绪（${initialCapabilities.vlmModel || initialCapabilities.llmModel}），支持扫描页识图。`
+                          ? `多模态已就绪（${initialCapabilities.vlmModel || initialCapabilities.llmModel}），支持扫描页识图与看原图解题。`
                           : initialCapabilities.mode === 'text_only'
                             ? `纯文本模型已就绪（${initialCapabilities.llmModel}），扫描页支持手动补录文字并单章重建。`
                             : '尚未配置 API Key，解析后可勾选「离线演练」体验完整任务流。'}
@@ -495,9 +575,14 @@ export function ImportClient({
               useMock={useMock}
               addedChapterCount={addedChapterIds.length}
               onToggleMock={setUseMock}
-              onStartBuild={(mode) => startBuild(mode)}
+              onStartBuild={(mode, explicitIds, solveMode) =>
+                startBuild(mode, explicitIds, solveMode)
+              }
+              onStartBackfill={startBackfill}
               onBuildAddedChapters={
-                addedChapterIds.length > 0 ? () => startBuild('full', addedChapterIds) : undefined
+                addedChapterIds.length > 0
+                  ? (solveMode) => startBuild('full', addedChapterIds, solveMode)
+                  : undefined
               }
               onReconfigureSources={reconfigureIngestedSources}
               showOpenLink
@@ -506,7 +591,12 @@ export function ImportClient({
 
           {job && ingested && (
             <div className="stack" style={{ gap: 12 }}>
-              <JobMonitor jobId={job.id} />
+              <JobMonitor
+                jobId={job.id}
+                onJobDone={() => {
+                  void hydrateCourseOverview(ingested.course.id, ingested);
+                }}
+              />
               <div className="row" style={{ justifyContent: 'flex-end' }}>
                 <Link href={`/courses/${ingested.course.id}`} className="btn btn-primary">
                   进入课程

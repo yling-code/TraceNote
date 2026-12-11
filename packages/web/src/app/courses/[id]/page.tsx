@@ -1,6 +1,7 @@
 import { notFound } from 'next/navigation';
 import { CourseWorkspace } from '@/components/CourseWorkspace';
 import { ensureBootstrapped, isReadOnlyDemoMode } from '@/lib/core-bridge';
+import { extractFormulaIndexFromAnkiCards } from '@/lib/toc-search';
 
 export const dynamic = 'force-dynamic';
 
@@ -18,11 +19,13 @@ export default async function CourseDetailPage({ params, searchParams }: Props) 
   if (!overview || (readOnlyDemo && !overview.course.isDemo)) notFound();
 
   const firstCh = overview.chapters[0]?.id;
-  const [initialDetail, jobs, capabilities] = await Promise.all([
+  const [initialDetail, jobs, capabilities, allCards] = await Promise.all([
     firstCh ? svc.getChapterDetail(id, firstCh) : Promise.resolve(null),
     svc.listJobs(id),
     svc.checkCapabilities(),
+    svc.getCourseAnkiCards(id),
   ]);
+  const initialFormulaIndex = extractFormulaIndexFromAnkiCards(allCards);
 
   return (
     <CourseWorkspace
@@ -32,6 +35,7 @@ export default async function CourseDetailPage({ params, searchParams }: Props) 
       capabilities={capabilities}
       initialTab={tab}
       readOnlyDemo={readOnlyDemo}
+      initialFormulaIndex={initialFormulaIndex}
     />
   );
 }

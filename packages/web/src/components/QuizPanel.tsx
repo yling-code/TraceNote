@@ -1,21 +1,27 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   buildMasteryHashIndex,
   detectFigureQuestion,
+  exportMistakeBookToMarkdown,
   filterQuestionsByMastery,
+  formatChapterBreadcrumb,
   getChapterGroupTitle,
   getChapterParentLabels,
   gradeChoiceAnswer,
   groupChaptersByParent,
   resolveChapterIdsForScope,
+  resolveQuestionAnswerStatus,
   resolveQuestionMastery,
   summarizeMastery,
   type Chapter,
   type Citation,
+  type Course,
   type MasteryStatus,
   type Question,
+  type QuestionAnswerStatus,
   type QuestionMasteryEntry,
   type Source,
 } from '@course-notes/core/shared';
@@ -24,8 +30,11 @@ import {
   loadLocalMasteryMap,
   updateLocalQuestionMasteryWithStatus,
 } from '@/lib/local-mastery';
+import { IconDownload, IconEdit, IconPage, IconPrint, IconSearch } from './BrandIcons';
 import { CitationBadgeList } from './CitationBadge';
+import { DiagramBlock } from './DiagramBlock';
 import { MathText } from './MathText';
+import { MediaLightbox, PdfPageInlinePreview } from './PdfPageInlinePreview';
 
 const TYPE_LABEL: Record<Question['type'], string> = {
   choice: '选择题',
@@ -46,6 +55,145 @@ const MASTERY_BADGE: Record<MasteryStatus, { label: string; cls: string }> = {
   wrong: { label: '错题', cls: 'tag tag-danger' },
 };
 
+const ANSWER_STATUS_BADGE: Record<QuestionAnswerStatus, { label: string; cls: string }> = {
+  pending: { label: '待补答案', cls: 'tag tag-amber' },
+  official: { label: '官方答案', cls: 'tag' },
+  inferred: { label: '模型解答', cls: 'tag tag-amber' },
+  user_edited: { label: '已手改', cls: 'tag tag-green' },
+};
+
+export type QuizSourceFilter =
+  'all' | 'pending' | 'official' | 'inferred' | 'user_edited' | 'figure';
+
+export interface ResolvedPdfTarget {
+  sourceId: string;
+  sourceName?: string;
+  page: number;
+  citation: Citation;
+  isAnswerKey: boolean;
+}
+
+const ANSWER_FIGURE_HINT_RE =
+  /(?:如图|下图|上图|图中|图示|所示|见图|附图|图\s*\d|作图|画图|插图|示意图|结构图|流程图|状态图|方框图|电路图|信号流图|波形图|曲线图|函数图像|受力图|根轨迹|伯德图|奈奎斯特图|相平面|树(?!立|木|林)|有向图|无向图|坐标系|数轴|\[插图|Figure\s*\d|Fig\.\s*\d)/i;
+
+export function answerMentionsFigure(q: Pick<Question, 'answer' | 'explanation'>): boolean {
+  return ANSWER_FIGURE_HINT_RE.test(`${q.answer ?? ''}\n${q.explanation ?? ''}`);
+}
+
+export function resolveQuestionPdfTargets(
+  q: Pick<Question, 'chapterId' | 'citations'>,
+  chapters: Chapter[],
+  sources?: Source[],
+): {
+  questionPdf: ResolvedPdfTarget | null;
+  answerKeyPdfs: ResolvedPdfTarget[];
+} {
+  const pdfSources = (sources ?? []).filter((s) => s.kind === 'pdf');
+  const sourceById = new Map(pdfSources.map((s) => [s.id, s]));
+  const answerKeyIds = new Set(
+    pdfSources.filter((s) => s.contentMode === 'answer_key').map((s) => s.id),
+  );
+  const defaultBodyPdf = pdfSources.find((s) => s.contentMode !== 'answer_key') ?? pdfSources[0];
+  const chapter = chapters.find((c) => c.id === q.chapterId);
+
+  let questionPdf: ResolvedPdfTarget | null = null;
+  const answerKeyPdfs: ResolvedPdfTarget[] = [];
+  const seenAnsKeys = new Set<string>();
+
+  for (const cite of q.citations) {
+    if (cite.kind !== 'pdf' || typeof cite.page !== 'number' || cite.page < 1) continue;
+    const isAnswerKeyByLabel = /答案册/.test(cite.label);
+    const isAnswerKeyBySource = Boolean(cite.sourceId && answerKeyIds.has(cite.sourceId));
+    const isAnswerKey = isAnswerKeyByLabel || isAnswerKeyBySource;
+
+    const fallbackSourceId = isAnswerKey
+      ? pdfSources.find((s) => s.contentMode === 'answer_key')?.id
+      : (chapter?.pdfSourceId ?? defaultBodyPdf?.id);
+    const resolvedSourceId = cite.sourceId ?? fallbackSourceId;
+    if (!resolvedSourceId) continue;
+
+    const srcMeta = sourceById.get(resolvedSourceId);
+    const target: ResolvedPdfTarget = {
+      sourceId: resolvedSourceId,
+      sourceName: srcMeta?.name,
+      page: cite.page,
+      citation: cite.sourceId ? cite : { ...cite, sourceId: resolvedSourceId },
+      isAnswerKey,
+    };
+
+    if (isAnswerKey) {
+      const dedupeKey = `${target.sourceId}:${target.page}`;
+      if (!seenAnsKeys.has(dedupeKey)) {
+        seenAnsKeys.add(dedupeKey);
+        answerKeyPdfs.push(target);
+      }
+    } else if (!questionPdf) {
+      questionPdf = target;
+    }
+  }
+
+  return { questionPdf, answerKeyPdfs };
+}
+
+function normalizeSearchProblemToken(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[–—－.．]/g, '-')
+    .replace(/\s+/g, '');
+}
+
+export function filterQuestionsForQuizView(params: {
+  questions: Question[];
+  masteryMap: Record<string, QuestionMasteryEntry>;
+  masteryFilter: 'all' | 'needs_review' | 'unmarked' | 'mastered';
+  sourceFilter: QuizSourceFilter;
+  searchQuery: string;
+  chapterTitleById?: Map<string, string>;
+}): Question[] {
+  const afterMastery = filterQuestionsByMastery(
+    params.questions,
+    params.masteryMap,
+    params.masteryFilter,
+  );
+
+  const afterSource =
+    params.sourceFilter === 'all'
+      ? afterMastery
+      : afterMastery.filter((q) => {
+          if (params.sourceFilter === 'figure') {
+            return detectFigureQuestion(q).hasFigure;
+          }
+          return resolveQuestionAnswerStatus(q) === params.sourceFilter;
+        });
+
+  const rawQuery = params.searchQuery.trim().toLowerCase();
+  if (!rawQuery) return afterSource;
+
+  const normQuery = normalizeSearchProblemToken(rawQuery);
+  return afterSource.filter((q, idx) => {
+    const chTitle = params.chapterTitleById?.get(q.chapterId) ?? '';
+    const idxLabel = `#${String(idx + 1).padStart(2, '0')}`;
+    const haystack = [
+      idxLabel,
+      q.sourceNumber ?? '',
+      q.stem,
+      ...(q.options ?? []),
+      q.answer,
+      q.explanation,
+      q.userNote ?? '',
+      chTitle,
+    ]
+      .join('\n')
+      .toLowerCase();
+
+    if (haystack.includes(rawQuery)) return true;
+    if (q.sourceNumber && normalizeSearchProblemToken(q.sourceNumber).includes(normQuery)) {
+      return true;
+    }
+    return false;
+  });
+}
+
 export { detectFigureQuestion };
 
 function parseScopeValue(scope: string): { chapterId?: string; parentTitle?: string } {
@@ -54,8 +202,16 @@ function parseScopeValue(scope: string): { chapterId?: string; parentTitle?: str
   return {};
 }
 
+interface QuestionEditorDraft {
+  answer: string;
+  explanation: string;
+  userNote: string;
+  userImageIds: string[];
+}
+
 export function QuizPanel({
   courseId,
+  courseTitle,
   chapters,
   sources,
   isDemo = false,
@@ -67,6 +223,7 @@ export function QuizPanel({
   onCourseStatsUpdated,
 }: {
   courseId: string;
+  courseTitle?: string;
   chapters: Chapter[];
   sources?: Source[];
   isDemo?: boolean;
@@ -83,6 +240,9 @@ export function QuizPanel({
   const [masteryFilter, setMasteryFilter] = useState<
     'all' | 'needs_review' | 'unmarked' | 'mastered'
   >('all');
+  const [sourceFilter, setSourceFilter] = useState<QuizSourceFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+
   const [questions, setQuestions] = useState<Question[]>([]);
   const [masteryMap, setMasteryMap] = useState<Record<string, QuestionMasteryEntry>>({});
   const [loading, setLoading] = useState(true);
@@ -91,6 +251,34 @@ export function QuizPanel({
   const [savingId, setSavingId] = useState<string | null>(null);
   const [localFallbackActive, setLocalFallbackActive] = useState(readOnlyDemo);
   const [masteryNotice, setMasteryNotice] = useState<string | null>(null);
+
+  // Per-question inline PDF figure expand/collapse overrides
+  const [stemPdfExpanded, setStemPdfExpanded] = useState<Record<string, boolean>>({});
+  const [answerPdfExpanded, setAnswerPdfExpanded] = useState<Record<string, boolean>>({});
+
+  // Single-question on-demand AI solving states
+  const [solvingMap, setSolvingMap] = useState<Record<string, 'text' | 'vision'>>({});
+  const [solveErrors, setSolveErrors] = useState<
+    Record<string, { message: string; offerTextFallback: boolean }>
+  >({});
+
+  // Inline answer & note editor + Ctrl+V image upload states
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<QuestionEditorDraft>({
+    answer: '',
+    explanation: '',
+    userNote: '',
+    userImageIds: [],
+  });
+  const [savingEditId, setSavingEditId] = useState<string | null>(null);
+  const [uploadingImgId, setUploadingImgId] = useState<string | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [zoomedUserImage, setZoomedUserImage] = useState<{ url: string; title: string } | null>(
+    null,
+  );
+
+  // Print mode expands visible answers cleanly during window.print()
+  const [isPrinting, setIsPrinting] = useState(false);
 
   const [showMorePicker, setShowMorePicker] = useState(false);
   const [moreTargetChapterId, setMoreTargetChapterId] = useState(chapters[0]?.id ?? '');
@@ -104,13 +292,30 @@ export function QuizPanel({
     }
   }, [initialChapterId]);
 
+  useEffect(() => {
+    const onBefore = () => setIsPrinting(true);
+    const onAfter = () => setIsPrinting(false);
+    window.addEventListener('beforeprint', onBefore);
+    window.addEventListener('afterprint', onAfter);
+    return () => {
+      window.removeEventListener('beforeprint', onBefore);
+      window.removeEventListener('afterprint', onAfter);
+    };
+  }, []);
+
   const chapterGroups = useMemo(
     () => groupChaptersByParent(chapters, sources),
     [chapters, sources],
   );
+  const chapterBreadcrumbById = useMemo(
+    () => new Map(chapters.map((c) => [c.id, formatChapterBreadcrumb(c)])),
+    [chapters],
+  );
   const parsedScope = useMemo(() => parseScopeValue(scope), [scope]);
   const unitLabel = useMemo(() => {
-    const pdfCount = (sources ?? []).filter((s) => s.kind === 'pdf').length;
+    const pdfCount = (sources ?? []).filter(
+      (s) => s.kind === 'pdf' && s.contentMode !== 'answer_key',
+    ).length;
     if (
       pdfCount >= 2 ||
       chapters.some((c) => c.origin === 'semantic_chunk' || Boolean(getChapterGroupTitle(c)))
@@ -175,9 +380,40 @@ export function QuizPanel({
 
   const hashIndex = useMemo(() => buildMasteryHashIndex(masteryMap), [masteryMap]);
   const summary = useMemo(() => summarizeMastery(questions, masteryMap), [questions, masteryMap]);
-  const visibleQuestions = useMemo(
+
+  const masteryFilteredQuestions = useMemo(
     () => filterQuestionsByMastery(questions, masteryMap, masteryFilter),
     [questions, masteryMap, masteryFilter],
+  );
+
+  const sourceCounts = useMemo(() => {
+    const counts = {
+      all: masteryFilteredQuestions.length,
+      pending: 0,
+      official: 0,
+      inferred: 0,
+      user_edited: 0,
+      figure: 0,
+    };
+    for (const q of masteryFilteredQuestions) {
+      const st = resolveQuestionAnswerStatus(q);
+      counts[st]++;
+      if (detectFigureQuestion(q).hasFigure) counts.figure++;
+    }
+    return counts;
+  }, [masteryFilteredQuestions]);
+
+  const visibleQuestions = useMemo(
+    () =>
+      filterQuestionsForQuizView({
+        questions,
+        masteryMap,
+        masteryFilter,
+        sourceFilter,
+        searchQuery,
+        chapterTitleById: chapterBreadcrumbById,
+      }),
+    [questions, masteryMap, masteryFilter, sourceFilter, searchQuery, chapterBreadcrumbById],
   );
 
   const isRight = (q: Question, picked?: string) => gradeChoiceAnswer(q, picked);
@@ -215,7 +451,6 @@ export function QuizPanel({
       return;
     }
 
-    // Optimistic UI update
     const prevSnapshot = masteryMap;
     setMasteryMap((prev) => {
       const copy = { ...prev };
@@ -320,8 +555,197 @@ export function QuizPanel({
     }
   };
 
+  const canMutateQuestions = !readOnlyDemo && !isDemo;
+
+  const handleSolveQuestion = async (q: Question, mode: 'text' | 'vision') => {
+    if (!canMutateQuestions || solvingMap[q.id]) return;
+    setSolvingMap((prev) => ({ ...prev, [q.id]: mode }));
+    setSolveErrors((prev) => {
+      const copy = { ...prev };
+      delete copy[q.id];
+      return copy;
+    });
+    try {
+      const res = await fetch(
+        `/api/courses/${encodeURIComponent(courseId)}/questions/${encodeURIComponent(q.id)}/solve`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode,
+            includeDiagram: true,
+            useMock,
+            ...(useMock && mode === 'vision' ? { mockVlm: true } : {}),
+          }),
+        },
+      );
+      const data = (await res.json()) as {
+        question?: Question;
+        error?: string;
+      };
+      if (!res.ok || !data.question) {
+        const msg = data.error || '单题求解失败';
+        const offerTextFallback =
+          mode === 'vision' && /视觉模型|VLM|pdftoppm|poppler|页码出处/i.test(msg);
+        setSolveErrors((prev) => ({
+          ...prev,
+          [q.id]: { message: msg, offerTextFallback },
+        }));
+        return;
+      }
+      setQuestions((prev) => prev.map((item) => (item.id === q.id ? data.question! : item)));
+      setRevealed((prev) => ({ ...prev, [q.id]: true }));
+      if (editingId === q.id) {
+        setEditingId(null);
+      }
+      await onCourseStatsUpdated?.();
+    } catch (err) {
+      setSolveErrors((prev) => ({
+        ...prev,
+        [q.id]: {
+          message: err instanceof Error ? err.message : String(err),
+          offerTextFallback: mode === 'vision',
+        },
+      }));
+    } finally {
+      setSolvingMap((prev) => {
+        const copy = { ...prev };
+        delete copy[q.id];
+        return copy;
+      });
+    }
+  };
+
+  const openInlineEditor = (q: Question) => {
+    if (!canMutateQuestions) return;
+    setEditingId(q.id);
+    setEditError(null);
+    setEditDraft({
+      answer: q.answer ?? '',
+      explanation: q.explanation ?? '',
+      userNote: q.userNote ?? '',
+      userImageIds: [...(q.userImageIds ?? [])],
+    });
+    setRevealed((prev) => ({ ...prev, [q.id]: true }));
+  };
+
+  const uploadImagesForQuestion = async (q: Question, filesToUpload: File[]) => {
+    if (!canMutateQuestions || !filesToUpload.length) return;
+    setUploadingImgId(q.id);
+    setEditError(null);
+    try {
+      const addedIds: string[] = [];
+      let latestQuestion: Question | null = null;
+      for (const file of filesToUpload) {
+        const form = new FormData();
+        form.append('image', file);
+        const res = await fetch(
+          `/api/courses/${encodeURIComponent(courseId)}/questions/${encodeURIComponent(q.id)}/images`,
+          {
+            method: 'POST',
+            body: form,
+          },
+        );
+        const data = (await res.json()) as {
+          imageId?: string;
+          question?: Question;
+          error?: string;
+        };
+        if (!res.ok || !data.imageId) {
+          throw new Error(data.error || '图片上传失败');
+        }
+        addedIds.push(data.imageId);
+        if (data.question) latestQuestion = data.question;
+      }
+      setEditDraft((prev) => ({
+        ...prev,
+        userImageIds: [...new Set([...prev.userImageIds, ...addedIds])],
+      }));
+      if (latestQuestion) {
+        setQuestions((prev) => prev.map((item) => (item.id === q.id ? latestQuestion! : item)));
+      }
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingImgId(null);
+    }
+  };
+
+  const handleEditorPaste = (q: Question, e: React.ClipboardEvent) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imageFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) imageFiles.push(f);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      void uploadImagesForQuestion(q, imageFiles);
+    }
+  };
+
+  const handleSaveQuestionEdit = async (q: Question) => {
+    if (!canMutateQuestions || savingEditId) return;
+    setSavingEditId(q.id);
+    setEditError(null);
+    try {
+      const res = await fetch(
+        `/api/courses/${encodeURIComponent(courseId)}/questions/${encodeURIComponent(q.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            answer: editDraft.answer,
+            explanation: editDraft.explanation,
+            userNote: editDraft.userNote,
+            userImageIds: editDraft.userImageIds,
+          }),
+        },
+      );
+      const data = (await res.json()) as { question?: Question; error?: string };
+      if (!res.ok || !data.question) {
+        throw new Error(data.error || '保存答案修改失败');
+      }
+      setQuestions((prev) => prev.map((item) => (item.id === q.id ? data.question! : item)));
+      setEditingId(null);
+      setRevealed((prev) => ({ ...prev, [q.id]: true }));
+      await onCourseStatsUpdated?.();
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingEditId(null);
+    }
+  };
+
+  const handleRestoreOriginalQuestion = async (q: Question) => {
+    if (!canMutateQuestions || savingEditId) return;
+    setSavingEditId(q.id);
+    setEditError(null);
+    try {
+      const res = await fetch(
+        `/api/courses/${encodeURIComponent(courseId)}/questions/${encodeURIComponent(q.id)}`,
+        {
+          method: 'DELETE',
+        },
+      );
+      const data = (await res.json()) as { question?: Question; error?: string };
+      if (!res.ok || !data.question) {
+        throw new Error(data.error || '恢复原版失败');
+      }
+      setQuestions((prev) => prev.map((item) => (item.id === q.id ? data.question! : item)));
+      setEditingId(null);
+      await onCourseStatsUpdated?.();
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingEditId(null);
+    }
+  };
+
   const runGenerateMore = async (targetChId: string) => {
-    if (!targetChId || readOnlyDemo || isDemo) return;
+    if (!targetChId || !canMutateQuestions) return;
     setGeneratingMore(true);
     setMoreError(null);
     setMoreNotice(null);
@@ -370,7 +794,46 @@ export function QuizPanel({
     }
   };
 
-  const canGenerateMore = !readOnlyDemo && !isDemo && chapters.length > 0;
+  const mistakesMdHref = useMemo(() => {
+    const sp = new URLSearchParams({ format: 'mistakes_md' });
+    if (parsedScope.chapterId) sp.set('chapterId', parsedScope.chapterId);
+    if (parsedScope.parentTitle) sp.set('parentTitle', parsedScope.parentTitle);
+    return `/api/courses/${encodeURIComponent(courseId)}/export?${sp.toString()}`;
+  }, [courseId, parsedScope.chapterId, parsedScope.parentTitle]);
+
+  const handleClientMistakesMdExport = (e: React.MouseEvent) => {
+    if (!readOnlyDemo && !localFallbackActive) return; // let native server attachment download proceed
+    e.preventDefault();
+    const fakeCourse: Pick<Course, 'title' | 'description'> = {
+      title: courseTitle || '溯记课程',
+    };
+    const allowed = resolveChapterIdsForScope(chapters, parsedScope, sources);
+    const scopedChapters = allowed ? chapters.filter((c) => allowed.has(c.id)) : chapters;
+    const md = exportMistakeBookToMarkdown({
+      course: fakeCourse,
+      chapters: scopedChapters,
+      questions,
+      masteryMap,
+    });
+    const safeName =
+      (courseTitle || courseId).replace(/[^\w\u4e00-\u9fff-]+/g, '_').slice(0, 40) || courseId;
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${safeName}_错题本.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handlePrint = () => {
+    flushSync(() => setIsPrinting(true));
+    window.print();
+  };
+
+  const canGenerateMore = canMutateQuestions && chapters.length > 0;
   const hasSessionOrMarks =
     Object.keys(answers).length > 0 ||
     summary.mastered > 0 ||
@@ -378,13 +841,26 @@ export function QuizPanel({
     summary.wrong > 0;
 
   return (
-    <div className="page-wrap stack" style={{ maxWidth: 940, gap: 16 }}>
-      <div className="anki-toolbar">
+    <div className="page-wrap stack quiz-print-root" style={{ maxWidth: 1040, gap: 14 }}>
+      <div className="print-only print-doc-head">
+        <h1>
+          {courseTitle ? `${courseTitle} · ` : ''}
+          {masteryFilter === 'needs_review' ? '错题与待复习讲义' : '章节题库与解析'}
+        </h1>
+        <p>
+          共 {visibleQuestions.length} 题
+          {summary.wrong > 0 || summary.review > 0
+            ? `（错题 ${summary.wrong} · 再看一遍 ${summary.review}）`
+            : ''}
+        </p>
+      </div>
+
+      <div className="anki-toolbar no-print" style={{ paddingBottom: 12 }}>
         <div className="row" style={{ gap: 10 }}>
           <strong style={{ fontSize: 16 }}>章节题库</strong>
           <select
             className="select"
-            style={{ width: 'auto', maxWidth: 270, height: 32, padding: '4px 10px' }}
+            style={{ width: 'auto', maxWidth: 220, height: 32, padding: '4px 10px' }}
             value={scope}
             onChange={(e) => setScope(e.target.value)}
             aria-label="筛选章节或父章"
@@ -468,13 +944,29 @@ export function QuizPanel({
           </div>
         </div>
 
-        <div className="row" style={{ gap: 8 }}>
-          {summary.wrong > 0 && (
-            <span className="tag tag-danger mono num">错题 {summary.wrong}</span>
-          )}
-          {summary.review > 0 && (
-            <span className="tag tag-amber mono num">待看 {summary.review}</span>
-          )}
+        <div className="row" style={{ gap: 6 }}>
+          <a
+            href={mistakesMdHref}
+            onClick={handleClientMistakesMdExport}
+            className="btn btn-sm"
+            style={{ height: 30, padding: '0 10px' }}
+            title="导出当前范围错题与待复习本 Markdown（保留 LaTeX 公式、页码与示意图）"
+            data-testid="quiz-export-markdown-btn"
+          >
+            <IconDownload />
+            <span>导出 Markdown</span>
+          </a>
+          <button
+            type="button"
+            className="btn btn-sm"
+            style={{ height: 30, padding: '0 10px' }}
+            onClick={handlePrint}
+            title="考前打印或另存为干净白底 PDF（自动展开当前可见题目的答案、公式与示意图）"
+            data-testid="quiz-print-btn"
+          >
+            <IconPrint />
+            <span>打印 / PDF</span>
+          </button>
           {canGenerateMore && (
             <button
               type="button"
@@ -504,14 +996,72 @@ export function QuizPanel({
         </div>
       </div>
 
+      {/* Instant search + answer provenance & figure filter strip */}
+      <div className="quiz-subtoolbar no-print">
+        <div className="search-box" style={{ minWidth: 230, flex: '1 1 240px', maxWidth: 340 }}>
+          <IconSearch />
+          <input
+            type="search"
+            className="search-box-input"
+            placeholder="搜题号（如 2-26）、关键词、解析或章节…"
+            aria-label="按题号、题干、答案、解析、章节即时搜索"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            data-testid="quiz-search-input"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="search-box-clear"
+              onClick={() => setSearchQuery('')}
+              aria-label="清空搜索"
+            >
+              ×
+            </button>
+          )}
+        </div>
+
+        <div
+          className="anki-filter-bar"
+          role="group"
+          aria-label="答案状态与题型筛选"
+          data-testid="quiz-source-filter"
+        >
+          {(
+            [
+              ['all', '全部来源', sourceCounts.all],
+              ['pending', '待补答案', sourceCounts.pending],
+              ['official', '官方答案', sourceCounts.official],
+              ['inferred', '模型解答', sourceCounts.inferred],
+              ['user_edited', '已手改', sourceCounts.user_edited],
+              ['figure', '含图题', sourceCounts.figure],
+            ] as const
+          ).map(([key, label, count]) => (
+            <button
+              key={key}
+              type="button"
+              className={`filter-chip${sourceFilter === key ? ' active' : ''}`}
+              style={{ height: 27, padding: '0 9px', fontSize: 12.5 }}
+              onClick={() => setSourceFilter(key)}
+              data-testid={`quiz-source-filter-${key}`}
+            >
+              <span>{label}</span>
+              <span className="mono num muted" style={{ fontSize: 11.5 }}>
+                {count}
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+
       {masteryNotice && (
-        <div className="notice-strip notice-amber" data-testid="mastery-storage-notice">
+        <div className="notice-strip notice-amber no-print" data-testid="mastery-storage-notice">
           <span>{masteryNotice}</span>
         </div>
       )}
 
       {canGenerateMore && showMorePicker && !parsedScope.chapterId && (
-        <div className="notice-strip" data-testid="more-questions-chapter-picker">
+        <div className="notice-strip no-print" data-testid="more-questions-chapter-picker">
           <div className="row" style={{ gap: 8 }}>
             <span style={{ fontSize: 13, fontWeight: 550, color: 'var(--ink)' }}>
               按章补充新题：
@@ -560,8 +1110,8 @@ export function QuizPanel({
         </div>
       )}
 
-      {moreNotice && <div className="notice-strip notice-brand">{moreNotice}</div>}
-      {moreError && <div className="notice-strip notice-danger">{moreError}</div>}
+      {moreNotice && <div className="notice-strip notice-brand no-print">{moreNotice}</div>}
+      {moreError && <div className="notice-strip notice-danger no-print">{moreError}</div>}
 
       {loading ? (
         <div className="surface-sheet muted">正在加载题库…</div>
@@ -570,25 +1120,65 @@ export function QuizPanel({
       ) : !visibleQuestions.length ? (
         <div className="surface-sheet row-between">
           <span className="muted">
-            {masteryFilter === 'needs_review'
-              ? '当前范围内暂无标记为「不会（错题）」或「再看一遍」的题目。'
-              : masteryFilter === 'unmarked'
-                ? '当前范围内全部题目均已标记状态，没有剩余未做新题。'
-                : '当前范围内暂无标记为「已掌握」的题目。'}
+            {searchQuery.trim()
+              ? `未找到与「${searchQuery.trim()}」匹配的题目。`
+              : sourceFilter !== 'all'
+                ? '当前答案状态 / 题型筛选下暂无匹配题目。'
+                : masteryFilter === 'needs_review'
+                  ? '当前范围内暂无标记为「不会（错题）」或「再看一遍」的题目。'
+                  : masteryFilter === 'unmarked'
+                    ? '当前范围内全部题目均已标记状态，没有剩余未做新题。'
+                    : '当前范围内暂无标记为「已掌握」的题目。'}
           </span>
-          <button type="button" className="btn btn-sm" onClick={() => setMasteryFilter('all')}>
-            查看全部题目
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              setMasteryFilter('all');
+              setSourceFilter('all');
+              setSearchQuery('');
+            }}
+          >
+            重置筛选
           </button>
         </div>
       ) : (
         visibleQuestions.map((q, idx) => {
           const picked = answers[q.id];
-          const open = Boolean(revealed[q.id]) || (q.type === 'choice' && Boolean(picked));
+          const ansStatus = resolveQuestionAnswerStatus(q);
+          const hasAnswerText = ansStatus !== 'pending' && q.answer.trim().length > 0;
+          const isEditing = editingId === q.id;
+          const open =
+            isPrinting ||
+            isEditing ||
+            Boolean(revealed[q.id]) ||
+            (q.type === 'choice' && Boolean(picked));
           const chTitle = chapters.find((c) => c.id === q.chapterId)?.title;
           const masteryEntry = resolveQuestionMastery(q, masteryMap, hashIndex);
           const currentStatus = masteryEntry?.status;
-          const choiceAnsweredWrong = q.type === 'choice' && Boolean(picked) && !isRight(q, picked);
+          const choiceAnsweredWrong =
+            hasAnswerText && q.type === 'choice' && Boolean(picked) && !isRight(q, picked);
+
           const figInfo = detectFigureQuestion(q);
+          const { questionPdf, answerKeyPdfs } = resolveQuestionPdfTargets(q, chapters, sources);
+
+          const isStemPdfOpen =
+            stemPdfExpanded[q.id] !== undefined
+              ? stemPdfExpanded[q.id]!
+              : Boolean(figInfo.hasFigure && questionPdf);
+
+          const defaultAnsPdfOpen = answerMentionsFigure(q);
+          const isAnsPdfOpen =
+            answerPdfExpanded[q.id] !== undefined ? answerPdfExpanded[q.id]! : defaultAnsPdfOpen;
+
+          const solvingMode = solvingMap[q.id];
+          const solveErr = solveErrors[q.id];
+          const canVisionSolve = Boolean(questionPdf);
+          const hasUserOverride =
+            ansStatus === 'user_edited' ||
+            Boolean(q.solvedBy) ||
+            Boolean(q.userNote?.trim()) ||
+            Boolean(q.userImageIds?.length);
 
           return (
             <article
@@ -598,20 +1188,21 @@ export function QuizPanel({
               data-testid="quiz-question-card"
             >
               <div className="row-between">
-                <div className="row" style={{ gap: 8 }}>
+                <div className="row" style={{ gap: 7 }}>
                   <span className="mono muted num" style={{ fontSize: 12.5, fontWeight: 600 }}>
                     #{String(idx + 1).padStart(2, '0')}
                   </span>
                   {q.sourceNumber && <span className="tag mono">{q.sourceNumber}</span>}
                   <span className="tag tag-brand">{TYPE_LABEL[q.type]}</span>
                   <span className="tag">{DIFF_LABEL[q.difficulty]}</span>
+                  <span className={ANSWER_STATUS_BADGE[ansStatus].cls}>
+                    {ANSWER_STATUS_BADGE[ansStatus].label}
+                    {ansStatus === 'inferred' && q.solvedBy === 'vision' ? ' · 看图' : ''}
+                  </span>
                   {figInfo.hasFigure && (
-                    <span
-                      className="tag tag-amber"
-                      title="本题涉及图示，可点击下方「查看原题图」跳转至原书页面"
-                    >
+                    <span className="tag tag-amber">
                       带图题
-                      {figInfo.pdfCitation?.page ? ` · 原书 p.${figInfo.pdfCitation.page}` : ''}
+                      {questionPdf ? ` · 原书 p.${questionPdf.page}` : ''}
                     </span>
                   )}
                   {currentStatus && (
@@ -638,30 +1229,61 @@ export function QuizPanel({
                 <MathText text={q.stem} />
               </div>
 
-              {figInfo.hasFigure && figInfo.pdfCitation && (
-                <div className="row" style={{ gap: 8 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onJump(figInfo.pdfCitation!)}
-                    data-testid="quiz-view-figure-btn"
-                  >
-                    查看原题图（原书 p.{figInfo.pdfCitation.page}）
-                  </button>
-                  <span className="muted" style={{ fontSize: 12 }}>
-                    点击跳至阅读器查看原书插图后作答
-                  </span>
-                </div>
-              )}
+              {/* Inline Original Book Figure / Page Preview */}
+              {questionPdf &&
+                (isStemPdfOpen ? (
+                  <PdfPageInlinePreview
+                    courseId={courseId}
+                    sourceId={questionPdf.sourceId}
+                    page={questionPdf.page}
+                    title={
+                      figInfo.hasFigure
+                        ? `原书题图预览 · 第 ${questionPdf.page} 页`
+                        : `原书第 ${questionPdf.page} 页`
+                    }
+                    badgeText={questionPdf.sourceName}
+                    onJumpToReader={() => onJump(questionPdf.citation)}
+                    onCollapse={() => setStemPdfExpanded((prev) => ({ ...prev, [q.id]: false }))}
+                    testId="quiz-stem-pdf-preview"
+                  />
+                ) : (
+                  <div className="row no-print" style={{ gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      style={{ height: 26, padding: '0 9px', fontSize: 12 }}
+                      onClick={() => setStemPdfExpanded((prev) => ({ ...prev, [q.id]: true }))}
+                      data-testid="quiz-expand-source-pdf-btn"
+                    >
+                      <IconPage />
+                      <span>
+                        {figInfo.hasFigure
+                          ? `展开原书题图（p.${questionPdf.page}）`
+                          : `展开原书 p.${questionPdf.page}`}
+                      </span>
+                    </button>
+                    {figInfo.hasFigure && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                        onClick={() => onJump(questionPdf.citation)}
+                        data-testid="quiz-view-figure-btn"
+                      >
+                        跳至阅读器
+                      </button>
+                    )}
+                  </div>
+                ))}
 
               {q.type === 'choice' && q.options?.length ? (
                 <div className="stack" style={{ gap: 7 }}>
                   {q.options.map((opt, oi) => {
                     const cls = [
                       'quiz-opt',
-                      open && isRight(q, opt) ? 'correct' : '',
-                      open && picked === opt && !isRight(q, opt) ? 'wrong' : '',
-                      !open && picked === opt ? 'selected' : '',
+                      open && hasAnswerText && isRight(q, opt) ? 'correct' : '',
+                      open && hasAnswerText && picked === opt && !isRight(q, opt) ? 'wrong' : '',
+                      (!open || !hasAnswerText) && picked === opt ? 'selected' : '',
                     ]
                       .filter(Boolean)
                       .join(' ');
@@ -681,7 +1303,7 @@ export function QuizPanel({
                   })}
                 </div>
               ) : (
-                <div className="stack" style={{ gap: 8 }}>
+                <div className="stack no-print" style={{ gap: 8 }}>
                   <textarea
                     className="textarea"
                     style={{ minHeight: 68 }}
@@ -689,48 +1311,498 @@ export function QuizPanel({
                     value={answers[q.id] ?? ''}
                     onChange={(e) => setAnswers((a) => ({ ...a, [q.id]: e.target.value }))}
                   />
-                  <div className="row">
+                  <div className="row" style={{ gap: 8 }}>
                     <button
                       type="button"
-                      className="btn btn-sm btn-primary"
+                      className={`btn btn-sm${ansStatus === 'pending' && canMutateQuestions ? '' : ' btn-primary'}`}
                       onClick={() => setRevealed((r) => ({ ...r, [q.id]: !r[q.id] }))}
                     >
-                      {open ? '收起解析' : '核对答案'}
+                      {open ? '收起解析' : ansStatus === 'pending' ? '展开状态' : '核对答案'}
                     </button>
+
+                    {ansStatus === 'pending' && canMutateQuestions && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={Boolean(solvingMode)}
+                          onClick={() =>
+                            handleSolveQuestion(
+                              q,
+                              figInfo.hasFigure && canVisionSolve ? 'vision' : 'text',
+                            )
+                          }
+                          data-testid="quiz-ai-solve-btn"
+                        >
+                          {solvingMode
+                            ? 'AI 求解中…'
+                            : figInfo.hasFigure && canVisionSolve
+                              ? '看原图 AI 求解'
+                              : 'AI 求解'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => openInlineEditor(q)}
+                          data-testid="quiz-edit-answer-btn"
+                        >
+                          <IconEdit />
+                          <span>编辑答案</span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               )}
 
+              {/* For pending choice questions, also expose prominent AI solve & Edit bar right below options */}
+              {q.type === 'choice' && ansStatus === 'pending' && canMutateQuestions && !open && (
+                <div className="row no-print" style={{ gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={Boolean(solvingMode)}
+                    onClick={() =>
+                      handleSolveQuestion(
+                        q,
+                        figInfo.hasFigure && canVisionSolve ? 'vision' : 'text',
+                      )
+                    }
+                    data-testid="quiz-ai-solve-btn"
+                  >
+                    {solvingMode
+                      ? 'AI 求解中…'
+                      : figInfo.hasFigure && canVisionSolve
+                        ? '看原图 AI 求解'
+                        : 'AI 求解'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => openInlineEditor(q)}
+                    data-testid="quiz-edit-answer-btn"
+                  >
+                    <IconEdit />
+                    <span>编辑答案</span>
+                  </button>
+                </div>
+              )}
+
+              {solveErr && (
+                <div className="notice-strip notice-danger no-print" data-testid="quiz-solve-error">
+                  <span>{solveErr.message}</span>
+                  {solveErr.offerTextFallback && canMutateQuestions && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={Boolean(solvingMode)}
+                      onClick={() => handleSolveQuestion(q, 'text')}
+                      data-testid="quiz-solve-text-fallback-btn"
+                    >
+                      降级纯文本求解
+                    </button>
+                  )}
+                </div>
+              )}
+
               {open && (
-                <div className="quiz-answer-sheet stack" style={{ gap: 6 }}>
-                  {q.answerInferred && (
+                <div className="quiz-answer-sheet stack" style={{ gap: 10 }}>
+                  {ansStatus === 'inferred' && (
                     <div
                       className="notice-strip notice-amber"
                       style={{ padding: '6px 10px', fontSize: 12.5 }}
                       data-testid="quiz-inferred-answer-warning"
                     >
                       <span>
-                        原书未附标准答案，以下为模型推导解答，仅供参考，请结合原书与课堂笔记核对。
+                        原书未附标准答案，以下为模型
+                        {q.solvedBy === 'vision' ? '结合原页插图推导的' : '推导'}
+                        解答，仅供参考，请结合原书与课堂笔记核对。
                       </span>
                     </div>
                   )}
-                  <div className="row" style={{ gap: 8, alignItems: 'baseline' }}>
-                    <div>
-                      <strong style={{ color: 'var(--ink)' }}>答案：</strong>
-                      <MathText text={q.answer} />
-                    </div>
-                    {q.answerInferred && (
-                      <span className="tag tag-amber" title="原书未附答案，由模型推导求解">
-                        模型解答 · 仅供参考
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ color: 'var(--ink-2)' }}>
-                    <strong style={{ color: 'var(--ink)' }}>解析：</strong>
-                    <MathText text={q.explanation} />
-                  </div>
 
-                  <div className="mastery-bar" data-testid="quiz-mastery-actions">
+                  {!isEditing && (
+                    <>
+                      {ansStatus === 'pending' && !q.answer.trim() ? (
+                        <div className="row-between" style={{ gap: 10 }}>
+                          <span className="muted">
+                            本题当前仅拆出原题（尚无参考答案），可按需发起单题 AI
+                            求解、录入个人答案，或在构建页导入配套答案册一键回填。
+                          </span>
+                          {canMutateQuestions && (
+                            <div className="row no-print" style={{ gap: 6 }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                disabled={Boolean(solvingMode)}
+                                onClick={() =>
+                                  handleSolveQuestion(
+                                    q,
+                                    figInfo.hasFigure && canVisionSolve ? 'vision' : 'text',
+                                  )
+                                }
+                                data-testid="quiz-sheet-ai-solve-btn"
+                              >
+                                {solvingMode
+                                  ? 'AI 求解中…'
+                                  : figInfo.hasFigure && canVisionSolve
+                                    ? '看原图 AI 求解'
+                                    : 'AI 求解'}
+                              </button>
+                              {figInfo.hasFigure && canVisionSolve && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  disabled={Boolean(solvingMode)}
+                                  onClick={() => handleSolveQuestion(q, 'text')}
+                                >
+                                  纯文本求解
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => openInlineEditor(q)}
+                              >
+                                <IconEdit />
+                                <span>编辑答案</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <>
+                          <div className="row-between" style={{ gap: 8, alignItems: 'flex-start' }}>
+                            <div className="row" style={{ gap: 8, alignItems: 'baseline' }}>
+                              <div>
+                                <strong style={{ color: 'var(--ink)' }}>答案：</strong>
+                                <MathText text={q.answer} />
+                              </div>
+                              {ansStatus === 'inferred' && (
+                                <span
+                                  className="tag tag-amber"
+                                  title="原书未附答案，由模型推导求解"
+                                >
+                                  模型解答{q.solvedBy === 'vision' ? ' · 看原图' : ''} · 仅供参考
+                                </span>
+                              )}
+                              {ansStatus === 'user_edited' && (
+                                <span className="tag tag-green">已手改</span>
+                              )}
+                            </div>
+
+                            {canMutateQuestions && (
+                              <div className="row no-print" style={{ gap: 6 }}>
+                                {canVisionSolve && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-ghost"
+                                    style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                    disabled={Boolean(solvingMode)}
+                                    onClick={() => handleSolveQuestion(q, 'vision')}
+                                    data-testid="quiz-vision-resolve-btn"
+                                  >
+                                    {solvingMode === 'vision' ? '看图重解中…' : '看原图重解'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                  disabled={Boolean(solvingMode)}
+                                  onClick={() => handleSolveQuestion(q, 'text')}
+                                  data-testid="quiz-text-resolve-btn"
+                                >
+                                  {solvingMode === 'text' ? '求解中…' : '重新求解'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                  onClick={() => openInlineEditor(q)}
+                                  data-testid="quiz-edit-answer-btn"
+                                >
+                                  <IconEdit />
+                                  <span>编辑答案</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {q.explanation.trim() && (
+                            <div style={{ color: 'var(--ink-2)' }}>
+                              <strong style={{ color: 'var(--ink)' }}>解析：</strong>
+                              <MathText text={q.explanation} />
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {/* Universal DiagramBlock (Mermaid / Sanitized SVG) */}
+                      {q.diagram && <DiagramBlock diagram={q.diagram} />}
+
+                      {/* User Personal Note & Attached Images */}
+                      {q.userNote?.trim() && (
+                        <div className="quiz-user-note" data-testid="quiz-user-note-display">
+                          <strong style={{ color: 'var(--brand-ink)', fontSize: 12.5 }}>
+                            个人笔记：
+                          </strong>
+                          <div style={{ marginTop: 2 }}>
+                            <MathText text={q.userNote} />
+                          </div>
+                        </div>
+                      )}
+
+                      {q.userImageIds && q.userImageIds.length > 0 && (
+                        <div className="quiz-image-strip" data-testid="quiz-user-images-display">
+                          {q.userImageIds.map((imgId, imgIdx) => {
+                            const url = `/api/courses/${encodeURIComponent(courseId)}/question-images/${encodeURIComponent(imgId)}`;
+                            return (
+                              <button
+                                key={imgId}
+                                type="button"
+                                className="quiz-image-thumb-btn"
+                                title="点击放大查看配图"
+                                onClick={() =>
+                                  setZoomedUserImage({
+                                    url,
+                                    title: `${q.sourceNumber || `第 ${idx + 1} 题`} · 解析配图 ${imgIdx + 1}`,
+                                  })
+                                }
+                              >
+                                <img
+                                  src={url}
+                                  alt={`解析配图 ${imgIdx + 1}`}
+                                  className="quiz-image-thumb"
+                                  loading="lazy"
+                                />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Companion Answer-Key PDF Inline High-Res Page Preview */}
+                      {answerKeyPdfs.length > 0 &&
+                        (isAnsPdfOpen ? (
+                          <div className="stack" style={{ gap: 8 }}>
+                            {answerKeyPdfs.map((ak) => (
+                              <PdfPageInlinePreview
+                                key={`${ak.sourceId}:${ak.page}`}
+                                courseId={courseId}
+                                sourceId={ak.sourceId}
+                                page={ak.page}
+                                title={`配套答案册原页 · 第 ${ak.page} 页`}
+                                badgeText={ak.sourceName}
+                                onJumpToReader={() => onJump(ak.citation)}
+                                onCollapse={() =>
+                                  setAnswerPdfExpanded((prev) => ({ ...prev, [q.id]: false }))
+                                }
+                                testId="quiz-answer-key-pdf-preview"
+                              />
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="row no-print" style={{ gap: 8 }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              style={{ height: 26, padding: '0 9px', fontSize: 12 }}
+                              onClick={() =>
+                                setAnswerPdfExpanded((prev) => ({ ...prev, [q.id]: true }))
+                              }
+                              data-testid="quiz-expand-answer-key-pdf-btn"
+                            >
+                              <IconPage />
+                              <span>
+                                展开答案册原页（
+                                {answerKeyPdfs.map((a) => `p.${a.page}`).join(', ')}）
+                              </span>
+                            </button>
+                          </div>
+                        ))}
+                    </>
+                  )}
+
+                  {/* Inline Answer / Explanation / Personal Note Editor with Ctrl+V Image Paste */}
+                  {isEditing && canMutateQuestions && (
+                    <div
+                      className="quiz-inline-editor stack no-print"
+                      onPaste={(e) => handleEditorPaste(q, e)}
+                      data-testid="quiz-inline-editor"
+                    >
+                      <div className="row-between">
+                        <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
+                          编辑参考答案与个人笔记
+                        </strong>
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          支持 $...$ 公式 · 直接按 Ctrl+V 即可粘贴剪贴板截图
+                        </span>
+                      </div>
+
+                      <div className="field">
+                        <label htmlFor={`edit-ans-${q.id}`}>参考答案</label>
+                        <input
+                          id={`edit-ans-${q.id}`}
+                          className="input"
+                          placeholder="如：B 或 $\frac{1}{s+2}$"
+                          value={editDraft.answer}
+                          onChange={(e) =>
+                            setEditDraft((prev) => ({ ...prev, answer: e.target.value }))
+                          }
+                          data-testid="quiz-edit-answer-input"
+                        />
+                      </div>
+
+                      <div className="field">
+                        <label htmlFor={`edit-exp-${q.id}`}>解析步骤</label>
+                        <textarea
+                          id={`edit-exp-${q.id}`}
+                          className="textarea"
+                          style={{ minHeight: 88 }}
+                          placeholder="输入分步推导或订正要点（支持 $...$ / $$...$$ 公式）…"
+                          value={editDraft.explanation}
+                          onChange={(e) =>
+                            setEditDraft((prev) => ({ ...prev, explanation: e.target.value }))
+                          }
+                          data-testid="quiz-edit-explanation-input"
+                        />
+                      </div>
+
+                      <div className="field">
+                        <label htmlFor={`edit-note-${q.id}`}>个人笔记（可选）</label>
+                        <textarea
+                          id={`edit-note-${q.id}`}
+                          className="textarea"
+                          style={{ minHeight: 60 }}
+                          placeholder="记录自己的易错点、二级结论或考前提醒…"
+                          value={editDraft.userNote}
+                          onChange={(e) =>
+                            setEditDraft((prev) => ({ ...prev, userNote: e.target.value }))
+                          }
+                          data-testid="quiz-edit-note-input"
+                        />
+                      </div>
+
+                      <div className="field">
+                        <div className="row-between">
+                          <label>
+                            解析配图（在编辑区内按 <span className="mono">Ctrl+V</span>{' '}
+                            粘贴截图，或选择图片）
+                          </label>
+                          <label
+                            className="btn btn-sm"
+                            style={{ height: 26, fontSize: 12, cursor: 'pointer' }}
+                          >
+                            <span>{uploadingImgId === q.id ? '上传中…' : '+ 上传配图'}</span>
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp,image/gif"
+                              multiple
+                              style={{ display: 'none' }}
+                              disabled={uploadingImgId === q.id}
+                              onChange={(e) => {
+                                const pickedFiles = Array.from(e.target.files ?? []);
+                                e.currentTarget.value = '';
+                                if (pickedFiles.length) {
+                                  void uploadImagesForQuestion(q, pickedFiles);
+                                }
+                              }}
+                              data-testid="quiz-upload-image-input"
+                            />
+                          </label>
+                        </div>
+
+                        {editDraft.userImageIds.length > 0 && (
+                          <div className="quiz-image-strip" style={{ marginTop: 4 }}>
+                            {editDraft.userImageIds.map((imgId, imgIdx) => {
+                              const url = `/api/courses/${encodeURIComponent(courseId)}/question-images/${encodeURIComponent(imgId)}`;
+                              return (
+                                <div key={imgId} className="quiz-image-edit-item">
+                                  <button
+                                    type="button"
+                                    className="quiz-image-thumb-btn"
+                                    onClick={() =>
+                                      setZoomedUserImage({
+                                        url,
+                                        title: `配图预览 ${imgIdx + 1}`,
+                                      })
+                                    }
+                                  >
+                                    <img
+                                      src={url}
+                                      alt={`已上传配图 ${imgIdx + 1}`}
+                                      className="quiz-image-thumb"
+                                    />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="quiz-image-remove-btn"
+                                    aria-label={`移除配图 ${imgIdx + 1}`}
+                                    title="移除此配图"
+                                    onClick={() =>
+                                      setEditDraft((prev) => ({
+                                        ...prev,
+                                        userImageIds: prev.userImageIds.filter((x) => x !== imgId),
+                                      }))
+                                    }
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {editError && (
+                        <div className="field-hint" style={{ color: 'var(--danger)' }}>
+                          {editError}
+                        </div>
+                      )}
+
+                      <div className="row-between" style={{ paddingTop: 4 }}>
+                        <div>
+                          {hasUserOverride && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger-ghost"
+                              disabled={savingEditId === q.id}
+                              onClick={() => handleRestoreOriginalQuestion(q)}
+                              data-testid="quiz-restore-original-btn"
+                            >
+                              恢复原版
+                            </button>
+                          )}
+                        </div>
+                        <div className="row" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            disabled={savingEditId === q.id}
+                            onClick={() => {
+                              setEditingId(null);
+                              setEditError(null);
+                            }}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            disabled={savingEditId === q.id || uploadingImgId === q.id}
+                            onClick={() => handleSaveQuestionEdit(q)}
+                            data-testid="quiz-save-edit-btn"
+                          >
+                            {savingEditId === q.id ? '保存中…' : '保存'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="mastery-bar no-print" data-testid="quiz-mastery-actions">
                     <div className="row" style={{ gap: 7 }}>
                       <button
                         type="button"
@@ -778,6 +1850,16 @@ export function QuizPanel({
             </article>
           );
         })
+      )}
+
+      {zoomedUserImage && (
+        <MediaLightbox title={zoomedUserImage.title} onClose={() => setZoomedUserImage(null)}>
+          <img
+            src={zoomedUserImage.url}
+            alt={zoomedUserImage.title}
+            className="lightbox-user-img"
+          />
+        </MediaLightbox>
       )}
     </div>
   );
