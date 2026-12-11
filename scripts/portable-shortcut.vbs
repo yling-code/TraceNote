@@ -39,7 +39,15 @@ shortcutName = ChrW(&H6EAF) & ChrW(&H8BB0) & " " & ChrW(&H00B7) & " TraceNote"
 lnkPath = desktopDir & "\" & shortcutName & ".lnk"
 sysDir = fso.GetSpecialFolder(1)
 
-Set sc = sh.CreateShortcut(lnkPath)
+' WshShell.CreateShortcut uses legacy ANSI codepage for the output .lnk filename on non-CJK Windows.
+' Save to a pure-ASCII temp .lnk first, then move via Unicode-safe FileSystemObject.MoveFile.
+Dim tmpLnkPath
+tmpLnkPath = fso.GetSpecialFolder(2) & "\TraceNote_tmp_" & CStr(CLng(Timer * 100)) & ".lnk"
+If fso.FileExists(tmpLnkPath) Then
+  fso.DeleteFile tmpLnkPath, True
+End If
+
+Set sc = sh.CreateShortcut(tmpLnkPath)
 sc.TargetPath = sysDir & "\wscript.exe"
 sc.Arguments = "//nologo """ & targetVbs & """"
 sc.WorkingDirectory = rootDir
@@ -49,6 +57,12 @@ End If
 sc.Description = "TraceNote - Local Academic Notes Workbench"
 sc.WindowStyle = 7
 sc.Save
+
+If fso.FileExists(lnkPath) Then
+  fso.DeleteFile lnkPath, True
+End If
+fso.CopyFile tmpLnkPath, lnkPath, True
+fso.DeleteFile tmpLnkPath, True
 
 If Not isSilent Then
   MsgBox ChrW(&H5DF2) & ChrW(&H521B) & ChrW(&H5EFA) & ChrW(&H684C) & ChrW(&H9762) & ChrW(&H5FEB) & ChrW(&H6377) & ChrW(&H65B9) & ChrW(&H5F0F) & ChrW(&HFF1A) & shortcutName & vbCrLf & lnkPath, vbInformation, "TraceNote"

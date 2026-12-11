@@ -110,12 +110,15 @@ async function main() {
     const scTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tn-shortcut-smoke-'));
     try {
       execFileSync('cscript.exe', ['//nologo', shortcutVbs, '/silent', `/out:${scTmp}`], {
-        stdio: 'ignore',
+        stdio: 'inherit',
         windowsHide: true,
       });
       const expectedLnk = path.join(scTmp, '溯记 · TraceNote.lnk');
       if (!fs.existsSync(expectedLnk) || fs.statSync(expectedLnk).size < 100) {
-        throw new Error(`创建桌面快捷方式脚本未生成合法 .lnk 文件：${expectedLnk}`);
+        const entries = fs.readdirSync(scTmp);
+        throw new Error(
+          `创建桌面快捷方式脚本未生成合法 .lnk 文件：${expectedLnk}（实际目录内容：${JSON.stringify(entries)}）`,
+        );
       }
     } finally {
       fs.rmSync(scTmp, { recursive: true, force: true });
