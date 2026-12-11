@@ -4,15 +4,15 @@
 [![Windows Portable Release](https://github.com/yling-code/TraceNote/actions/workflows/release-portable.yml/badge.svg)](https://github.com/yling-code/TraceNote/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-155e5f.svg)](./LICENSE)
 
-[简体中文](./README.md) · **English**
+[简体中文](./README.md) · **English** · [Changelog](./CHANGELOG.md)
 
-**PDF Handouts / Problem Books + Transcripts → Source-Linked 3-Layer Notes + Full Exercise Extraction & Mistake Queue + 3D Flashcards (Local-First)**
+**PDF Handouts / Problem Books / Solution Manuals + Lecture Transcripts → Source-Linked 3-Layer Notes + Full Exercise Mistake Queue + 3D Flashcards (100% Local-First)**
 
-- **Ready in One Double-Click**: [**Download Windows Zero-Install Portable ZIP (GitHub Releases)**](https://github.com/yling-code/TraceNote/releases) — runs silently with zero console windows and includes a built-in zero-API-key Calculus demo course
-- **Built for Real Textbooks, Answer Books & Scanned PDFs**: Stream 200 MB+ textbooks via HTTP Range chunks, preview **source figures & companion answer-book pages inline** inside quiz cards with zoomable Lightbox, backfill official answers by problem number, or solve single questions with vision AI & `Ctrl+V` image paste
-- **Traceable Review & Local Privacy**: Every formula, takeaway, and quiz item links back to exact pages (`pdf:p2` / `答案册·p12` / `transcript:03:46`), with adaptive Mermaid/SVG diagrams, 3D flashcards, Anki (CSV) / Excel (`.xlsx`) / Markdown exports, and clean exam print layouts
+- **Zero-Install Launch**: [**Download Windows Portable ZIP (GitHub Releases)**](https://github.com/yling-code/TraceNote/releases) — extract and double-click to launch silently in a standalone app window with a built-in zero-API-key Calculus demo course
+- **Built for Whole Textbooks & Problem Workbooks**: Stream 200 MB+ PDFs page-by-page, pick specific chapters to build, backfill official answers from a separate solution manual PDF by problem number, and cleanly separate **Original Book Exercises** from **AI Practice Questions**
+- **Traceable Study Loop & Local Privacy**: Every formula, takeaway, and question links back to exact pages (`pdf:p2` / `答案册·p12` / `transcript:03:46`), with visual Mermaid/SVG explanation diagrams, 3D flashcards, Anki (CSV) / Excel (`.xlsx`) / Markdown export, and white-paper exam printing
 
-[Screenshots](#screenshots) · [Quick Start](#quick-start) · [What's New in v0.3](#whats-new-in-v03) · [Changelog](CHANGELOG.md) · [Key Features](#key-features) · [Providers](#provider-configuration-works-with-text-only-deepseek) · [Architecture](#architecture) · [CLI](#cli-commands) · [FAQ](#faq)
+[Screenshots](#screenshots) · [Quick Start](#quick-start) · [Key Features](#key-features) · [Models & Estimated Cost](#models--estimated-cost) · [FAQ](#faq) · [Changelog](./CHANGELOG.md) · [For Developers](#for-developers)
 
 ---
 
@@ -23,17 +23,17 @@
 | ![Three-Layer Reader and PDF Jump](./docs/screenshots/02-reader-pdf-jump.png) | ![Dark Theme 3D Focus Flashcard Studio](./docs/screenshots/06b-dark-anki-studio.png) |
 
 <details>
-<summary>Show more screenshots (Course Workbench / 3-State Mastery Quiz / Light Flashcards & Dual CSV / Scanned Page Override / Exercise Estimator)</summary>
+<summary>Show more screenshots (Course Workbench / 3-State Mastery Quiz / Light Flashcards / Scanned Page Override / Import Estimator / Settings)</summary>
 
 | Course Workbench | Quiz Practice with 3-State Mastery & Mistake Filter |
 | :---: | :---: |
 | ![TraceNote Course Workbench](./docs/screenshots/01-home-demo.png) | ![Chapter Quiz Page](./docs/screenshots/04-quiz-page.png) |
 
-| Light Mode 3D Flashcards (Lightweight Filters + Dual CSV Export) | Dark Theme Reader & Scanned Page Missing List / Manual Paste |
+| Light Mode 3D Flashcards (Filters + Anki / Excel Export) | Dark Theme Reader & Scanned Page Missing List / Manual Paste |
 | :---: | :---: |
 | ![Light Anki 3D Flashcard Studio](./docs/screenshots/05-anki-csv-preview.png) | ![Dark Theme Reader and Scan Warning](./docs/screenshots/06-dark-theme-scan-warning.png) |
 
-| Exercise Mode Setup, Free Ingest Estimation & Build Progress | Layered Provider & Environment Settings |
+| Exercise Mode Setup, Free Ingest Estimation & Build Progress | Model & Environment Settings |
 | :---: | :---: |
 | ![Import Estimate and Build Progress](./docs/screenshots/07-import-estimate-job.png) | ![Model and Environment Settings](./docs/screenshots/08-settings-advanced.png) |
 
@@ -41,180 +41,137 @@
 
 ---
 
-## Key Features
-
-1. **Zero-API-Key Demo Out of the Box**: First boot seeds a complete read-only Calculus demo course (6-page bookmarked PDF with formulas & simulated scan page, 14-min transcript, 3 chapters of 3-layer notes, 12 questions, and purified high-signal flashcards) — explore everything before entering any key.
-2. **Minimal Dependencies & Local Privacy**: No `ffmpeg`, no `better-sqlite3` native compilation; all course files and mastery logs live under `./data`. Runs with a single text-only LLM key (e.g., DeepSeek). Scanned PDF pages can be recovered via manual text paste + single-chapter rebuild, or OCR'd automatically with a Vision LLM (VLM) + `poppler-utils`.
-3. **Full Exercise Workbook Extraction & Trial-to-Full Reuse**: Automatically detects dense problem pages and answer keys (or lets you mark an entire PDF or page ranges like `12-24, 35-42` as **Exercise Mode**). Extracts all problems in 2-page batches without the 4–6 questions/chapter cap, skipping finished chapters, VLM pages, and batches via `inputHash` with zero duplicate API calls.
-4. **Single-Call Three-Layer Notes & Inline Citations**: Lecture chapters use one structured JSON LLM call to produce **Summary / Formula Sheet / Full Notes** (offline KaTeX rendering) plus adaptive chapter quizzes. Clicking inline badges (`pdf:p2`, `transcript:03:46`, or `推断`) jumps straight to the PDF page or highlights the transcript segment.
-5. **3-State Mastery Queue, 4-Way Filter & Per-Chapter "Generate More"**: Every question type features **Mastered / Review Again / Missed (Mistake Queue)** buttons backed by `mastery.jsonl` with `dedupeHash` content rebinding across rebuilds, cleanly separated into **All / Mistakes & Review / Unmarked / Mastered** tabs (so new unmarked problems never flood your mistake queue), plus per-chapter **Generate More** (`questions-extra/`).
-6. **High-Signal 3D Flashcard Studio + Anki (CSV) & Native Excel (`.xlsx`) Export**: Eliminates filler summary cards and clearly separates **All High-Signal**, **Mistakes & Review Only (excludes unmarked)**, and **All Unmastered**. Export **Anki 2.1.55+ UTF-8 (no BOM) CSV** or a **native styled `.xlsx` workbook** (column widths 42/68/24, `wrapText`, top alignment, bold pine-teal header, frozen row 1 — ready on double-click in Excel/WPS).
-7. **Incremental Source Appending, Multi-PDF Grouping & Crash-Resilient Resume**: Append new PDFs, problem books, or transcripts to any existing course with zero re-runs on finished chapters; multi-PDF handouts and bookmark-less page-chunked PDFs automatically group by PDF filename; `bootId` heartbeats and exclusive locks guarantee zero double-charging on resume.
-
----
-
-## What's New in v0.3 (Full history in [CHANGELOG.md](CHANGELOG.md))
-
-- **On-Demand Inline Source & Answer-Book PDF Previews + 200 MB+ Byte-Range Streaming**: Original textbook and answer-book page previews stay collapsed by default (preventing spoiler walls on lecture practice questions) and expand inline on click with a zoomable fullscreen Lightbox and 256 KB HTTP Range streaming.
-- **Companion Answer-Key Mode & One-Click Answer Backfill**: Adds a 4th **Companion Answer Book (`answer_key`)** source mode alongside an **Extract-Only (Zero Blind Solving)** speed option — extract problems fast, then import an independent solution manual to stitch multi-page proofs, strip leading difficulty/tag metadata lines from brief answers, match by problem number, inject `答案册·pN` citations, and preserve user-edited or official answers.
-- **Universal `<DiagramBlock />` Engine + One-Click "Draw Diagram Only"**: Renders adaptive Mermaid diagrams (`securityLevel: 'strict'`) and whitelist-sanitized geometric SVGs (`sanitizeDiagramSvg`), plus a dedicated `diagram_only` button on every quiz card that draws a problem-specific visual diagram while keeping existing official or hand-edited answers untouched.
-- **Book Exercises vs. AI Practice Separation + On-Demand Solve & `Ctrl+V` Image Paste**: Top-level quiz switcher separates **Original Book Exercises** from **AI Practice Questions** with honest badges; solve pending problems or re-solve via Vision/Text LLM, edit answers/notes inline, and paste clipboard screenshots via **`Ctrl+V`** into `question-overrides.json`.
-- **Selective Chapter/PDF Build, Instant Search, Connection Testing & Exam Print**: Per-chapter/per-PDF (`chapterIds`) checklist builds, instant quiz/TOC search & filters, inline course rename, one-click LLM/VLM connection testing (using a 32×32 PNG compatible with Qwen-VL minimum dimension checks), plus Markdown export and `@media print` exam sheets.
-- **Built on the Complete v0.2 Foundation**: Zero-black-window silent Windows launcher (`启动溯记.vbs`), custom `.ico` desktop shortcut, zero-rerun incremental source appending, strict anti-solving VLM OCR + manual scan paste, 3-state `mastery.jsonl` mistake queue, and 3D flashcards with Anki CSV & native `.xlsx` export.
-
----
-
 ## Quick Start
 
-### Option 1: Windows Zero-Install Portable ZIP (Zero-Black-Window, Bundled Node 22 + Poppler)
-
-No Node.js, pnpm, Python, or Poppler installation required:
+**Windows Portable ZIP (Recommended)** — no Node.js, Python, or Poppler installation required:
 
 1. Download the latest `TraceNote-windows-portable-v*.zip` from [**GitHub Releases**](https://github.com/yling-code/TraceNote/releases);
-2. **Extract the full archive** to a reasonably short local folder (e.g. `D:\TraceNote\` to stay well under Windows's 260-char path limit; verified in paths containing spaces and CJK characters);
-3. Double-click **`启动溯记.vbs`** (or **`启动溯记.bat`**) — starts the background server silently (no console window; logs saved to `data/logs/server.log`) and opens **`http://localhost:3000`** in Chrome/Edge standalone `--app=` window mode (or default browser). Double-clicking again while running raises a window without launching a duplicate server;
-4. **Desktop Shortcut**: Double-click **`创建桌面快捷方式.vbs`** to create a desktop shortcut (`溯记 · TraceNote`) with the custom `assets/tracenote.ico`;
-5. **Graceful Stop**: Click **Stop Local Server** at the bottom of `/settings` or double-click **`停止溯记.bat`** to terminate the process tree and clean `data/server.pid`.
+2. **Extract the full archive** to a short local folder (e.g., `D:\TraceNote\` to stay well under Windows's 260-char path limit);
+3. Double-click **`启动溯记.vbs`** (or **`启动溯记.bat`**) — starts the local server silently with zero console windows and opens a standalone app window (optionally double-click **`创建桌面快捷方式.vbs`** to create a custom-icon desktop shortcut);
+4. Explore the built-in Calculus demo right away, or open **Settings** (`/settings`) to enter your API key and click **Test Connection** before importing your own course PDFs.
 
-> **Seamless Upgrades**: All courses, notes, and `mastery.jsonl` records are stored inside the `data/` folder next to `启动溯记.vbs`. Copy `data/` into a newer portable release folder to keep 100% of your progress.
+> - **Graceful Stop**: Click **Stop Local Server** at the bottom of `/settings`, or double-click **`停止溯记.bat`**.
+> - **Lossless Upgrades**: All courses, notes, caches, and mastery logs live in the `data/` folder next to `启动溯记.vbs`. Copy `data/` into a newer portable release folder to keep 100% of your data.
 
-### Option 2: Run from Source (Requires Node.js >= 22 & pnpm)
+---
 
-- **Windows Silent Launcher & Desktop Shortcut**: Clone the repo and double-click **`启动溯记.vbs`** (or **`一键启动.bat`**) to silently build on demand and open the standalone app window; double-click **`创建桌面快捷方式.vbs`** for a desktop icon; stop anytime via **`停止溯记.bat`** or `/settings`.
-- **Manual Terminal Launch (Windows / macOS / Linux)**:
+## Key Features
+
+1. **Three-Layer Source-Linked Lecture Notes (Summary / Formula Sheet / Full Notes)**
+   - Import lecture PDFs (including 200 MB+ textbooks) and/or transcripts (`.txt` / `.srt` / `.vtt`) to generate offline KaTeX-rendered notes with clickable page & timestamp citations (`pdf:p2`, `transcript:03:46`).
+2. **Full Problem-Book Extraction + Companion Solution Manual Auto-Backfill**
+   - Automatically detect or manually mark exercise pages to extract every original problem losslessly (with an **Extract-Only** fast mode that skips blind AI guessing);
+   - Import any standalone **Companion Answer Book (`answer_key`)** PDF (whole-book or per-chapter, text or scanned) to stitch multi-page proofs, strip leading difficulty/tag metadata lines from brief answers, backfill official solutions by problem number, attach `答案册·pN` page jumps, and skip re-running finished chapters.
+3. **Original Book Exercises vs. AI Practice Separation + On-Demand Page Previews & Visual Diagrams**
+   - Top-level quiz switcher separates **All / Original Book Exercises / AI Practice Questions** with honest badges, paired with a 3-state mistake queue (**Mastered / Review Again / Missed**) and instant search;
+   - **Collapsed by default (no spoilers)**: expand original figure pages or companion answer-book pages inline on click with a fullscreen zoom Lightbox without leaving the quiz;
+   - **All-discipline visual explanations**: renders adaptive Mermaid and whitelist-sanitized geometric SVG diagrams, plus a one-click **"Draw Diagram Only"** button per question that generates a tailored diagram while preserving official or edited answers untouched.
+4. **On-Demand Single-Question AI / Vision Solve + Inline Editing & `Ctrl+V` Image Paste**
+   - Solve unanswered or diagram-heavy problems on demand by sending the original PDF page image directly to your Vision LLM;
+   - Edit answers, explanations, and personal notes inline, paste clipboard screenshots directly via **`Ctrl+V`**, and protect your edits permanently from rebuilds and backfills.
+5. **Selective Chapter Build, Incremental Appending & Crash-Resilient Resume**
+   - Drop an entire textbook in once and check only the chapters or PDFs you want to build now; append new chapters or answer books anytime with zero duplicate billing on finished chapters or cached VLM pages.
+6. **High-Signal 3D Flashcards, Anki / Excel / Markdown Exports & Exam Print**
+   - Keyboard-friendly 3D flashcard studio focused on formulas, pitfalls, and mistakes;
+   - Export **Anki 2.1.55+ UTF-8 (no BOM) CSV**, **native styled Excel (`.xlsx`)** workbooks, **Markdown** notes & mistake books (Obsidian / Notion ready), or clean white-paper **Print / Save as PDF** exam sheets.
+
+---
+
+## Models & Estimated Cost
+
+Configure keys in **Settings** (`/settings`, stored locally in `data/config.json`) and click **Test Connection** to verify in seconds:
+
+| Setup | Best For | How to Configure | Typical Cost |
+| :--- | :--- | :--- | :--- |
+| **Text-Only LLM (Lowest Barrier)** | Text-layer PDFs & transcripts | Configure DeepSeek or any OpenAI-compatible text endpoint; leave VLM empty | ~¥0.5–¥2 per 200-page text PDF |
+| **Text LLM + Vision LLM (Recommended)** | Scanned PDFs & dense formula/figure books | DeepSeek for text + separate Vision LLM (e.g., Qwen-VL / Gemini) | ~¥0.015 / scanned page (permanently cached once scanned) |
+| **Single Multimodal LLM** | One vision-capable API key | Fill text endpoint and select "Reuse Text Model" for VLM | Provider standard rates |
+
+> **No Vision Model for Scanned Pages?** TraceNote lists all missing scan pages with click-to-jump links so you can paste recovered text manually and regenerate just that chapter.
+
+---
+
+## FAQ
+
+**Q: Can I try TraceNote without installing Node.js or paying for an API key?**
+Yes. Download the Windows Portable ZIP from Releases and double-click `启动溯记.vbs` to explore the built-in Calculus demo course immediately.
+
+**Q: I have a separate Solution Manual PDF. Will adding it re-run my finished chapters?**
+No. Open your course → **Build** tab → **Append Sources**, mark the solution PDF as **Companion Answer Book (`answer_key`)**, and run **Backfill Answers**. Existing chapters and VLM caches are skipped with zero duplicate billing.
+
+**Q: How do I practice only original textbook problems without AI-generated review questions mixed in?**
+Use the **Original Book Exercises** tab at the top of the Quiz page — mastery counts, filters, printing, and Markdown export all follow your selection.
+
+**Q: Do I need to manually split a 200 MB textbook PDF by chapter before uploading?**
+No. TraceNote streams uploads directly to disk, loads pages lazily via 256 KB HTTP Range chunks, and lets you select individual chapters to build first.
+
+**Q: What is the difference between Anki (CSV) and Excel (`.xlsx`) export?**
+- **Anki (CSV)**: UTF-8 without BOM with Anki 2.1.55+ headers and MathJax formulas ready for Anki Desktop;
+- **Excel (`.xlsx`)**: Native workbook with pre-sized columns, text wrapping, frozen pine-teal header row — opens cleanly on double-click in Excel or WPS.
+
+---
+
+## For Developers
+
+<details>
+<summary>Expand: Run from Source / Docker Compose / Architecture / CLI / Real-API E2E Script</summary>
+
+### Run from Source (Node.js >= 22 & pnpm)
+
+- Windows: double-click **`启动溯记.vbs`** (or **`一键启动.bat`**) at repo root;
+- Terminal (Windows / macOS / Linux):
   ```bash
   pnpm install
   pnpm build
   pnpm web:start
   # Open http://localhost:3000
   ```
+- For VLM OCR on scanned PDFs, `pdftoppm` is bundled in the Windows Portable ZIP and Docker image; from source install via `winget install oschwartz10612.Poppler` / `brew install poppler` / `sudo apt install poppler-utils poppler-data`.
 
-### Option 3: Docker Compose (Includes Lightweight `poppler-utils`, No `ffmpeg`)
+### Docker Compose
 
 ```bash
-# 1. Copy env template (optional — you can configure keys later in /settings or try the demo first)
-cp .env.example .env
-
-# 2. Build and start locally (bound to 127.0.0.1:3000, persisted in ./data)
+cp .env.example .env   # optional — keys can also be configured in /settings
 docker compose up -d --build
-
-# 3. Open http://localhost:3000
+# Binds 127.0.0.1:3000 only; data persists under ./data
 ```
 
-> **Read-Only Online Demo Mode**: Set `COURSE_NOTES_READONLY_DEMO=1` (enabled automatically on Vercel) to lock all mutating endpoints with dual-layer `403 READONLY_DEMO` protection while allowing full interactive reading, `localStorage`-backed quiz mastery, and client-side Blob CSV downloads.
+Set `COURSE_NOTES_READONLY_DEMO=1` for public read-only demo deployments (all mutating API routes return `403 READONLY_DEMO`; quiz mastery falls back to browser `localStorage`).
 
----
+### Architecture
 
-## Provider Configuration (Works with Text-Only DeepSeek)
+Three-package monorepo: `packages/core` (parsers, chaptering, job engine, answer-key backfill, exporters, atomic JSON/JSONL store), `packages/web` (thin Next.js App Router UI), and `packages/cli`. Zero native C++ dependencies. See [DECISIONS.md](./DECISIONS.md) for architectural ADRs.
 
-Configure models in **Settings (`/settings`)** (stored in local `data/config.json`, API keys masked in UI) or via root `.env` (see [.env.example](./.env.example)):
-
-| Mode | Best For | Configuration |
-| :--- | :--- | :--- |
-| **Text-Only Mode (Lowest Barrier)** | Only a text LLM key (e.g., DeepSeek) | Set `COURSE_NOTES_LLM_API_KEY` (DeepSeek preset). Text PDFs, exercise workbooks, and transcripts run end-to-end; scanned pages support manual text paste + single-chapter rebuild. |
-| **Single Multimodal Provider** | `qwen-vl-max`, `gemini-2.5-flash`, `gpt-4o-mini`, or local OpenAI-compatible gateways | Enter endpoint & key and set VLM mode to Reuse Current Model (`same`). |
-| **Split LLM + VLM (Best Value)** | Text via DeepSeek, scanned/formula pages via Qwen-VL or Gemini | Set DeepSeek for LLM and choose Separate VLM (`separate`) with your vision endpoint & model. |
-
-> **Scanned OCR Dependency**: Local VLM rendering uses `pdftoppm` (**pre-bundled in both the Windows Portable ZIP and Docker image**; when running from source: Windows `winget install oschwartz10612.Poppler`, macOS `brew install poppler`, Linux `sudo apt install poppler-utils poppler-data`).
-
----
-
-## Architecture
-
-> Workspace package names (`@course-notes/core`, `@course-notes/cli`, `@course-notes/web`), `COURSE_NOTES_*` env vars, and `./data` layout remain 100% backward-compatible with v0.1 data. See [DECISIONS.md](./DECISIONS.md) (D-01 to D-18) for full rationale.
-
-```mermaid
-flowchart TB
-    subgraph Surfaces["Thin Delivery Surfaces (Zero Domain Business Logic)"]
-        WEB["packages/web (TraceNote Web Workbench: Next.js App Router + offline pdfjs + KaTeX)"]
-        CLI["packages/cli (course-notes build / status / export / questions / mastery / manual-page)"]
-    end
-
-    subgraph Core["packages/core (Pure TypeScript Library, Zero UI/C++ Dependencies)"]
-        SHARED["@course-notes/core/shared (Browser-safe types / Parent groups / Mastery filters / Dual CSV / Citations)"]
-        FACADE["CourseNotesService (Single Public Facade with built-in readOnly 403 guard)"]
-        INGEST["Free ingest: PDF/Text parsing + Scan/Formula/Exercise/Answer detection + Chunking + DP Alignment + Estimator"]
-        BUILD["Paid build: VLM OCR + 3-Layer Notes / 2-Page Exercise Batching + Extra Questions + Purified Flashcards"]
-        ENGINE["Product-as-Truth JobEngine: Batch/Chapter inputHash + Text Hydration (manual>vlm>text) + bootId Lock"]
-        STORE["FSStore: Windows-safe atomic writes + mastery.jsonl log + manual-pages overrides"]
-    end
-
-    WEB -.->|"Client components import only"| SHARED
-    WEB -->|"Server / API routes call only"| FACADE
-    CLI -->|"Calls only"| FACADE
-    FACADE --> INGEST
-    FACADE --> BUILD
-    BUILD --> ENGINE
-    FACADE --> STORE
-    ENGINE --> STORE
-```
-
----
-
-## CLI Commands
+### CLI Commands
 
 ```bash
-# Seed demo course and inspect status (shows exercise chapters, mastery summary & missing scan pages)
 pnpm cli status --seed-demo
 pnpm cli status crs_demo_calculus
-
-# Free local analysis & cost estimation with Exercise Mode and page ranges (0 API calls)
 pnpm cli build --title "Calculus Workbook" --pdf ./workbook.pdf --content-mode exercise --exercise-pages "5-20" --estimate-only
-
-# Trial Chapter 1 or single-chapter build (add --mock for offline zero-cost dry run)
-pnpm cli build --title "Probability Ch.1" --pdf ./slides.pdf --transcript ./lecture.srt --trial --mock
-
-# Append a new exercise PDF to an existing course (finished old chapters skip with 0 duplicate calls)
-pnpm cli build --course <courseId> --pdf ./chapter2-exercises.pdf --content-mode exercise --mock
-
-# Generate more non-duplicate questions for a chapter (persisted in questions-extra/)
+pnpm cli build --title "Lecture 1" --pdf ./slides.pdf --transcript ./lecture.srt --trial --mock
+pnpm cli build --course <courseId> --pdf ./ch2-exercises.pdf --content-mode exercise --mock
 pnpm cli questions --course <courseId> --chapter ch_01 --count 5 --mock
-
-# Inspect or set question mastery status (mastered / review / wrong / clear)
 pnpm cli mastery --course <courseId> --set <questionId>:wrong
-
-# Manually paste text for a scanned PDF page and regenerate only the affected chapter
-pnpm cli manual-page --course <courseId> --source <sourceId> --page 6 --text "Rolle's theorem proof..." --regenerate --mock
-
-# Export Anki CSV, native formatted Excel (.xlsx), or legacy Excel BOM CSV (supports --only-needs-review)
+pnpm cli manual-page --course <courseId> --source <sourceId> --page 6 --text "Rolle's theorem..." --regenerate --mock
 pnpm cli export --course crs_demo_calculus --format anki-csv --out ./demo-anki.csv
 pnpm cli export --course crs_demo_calculus --format excel-xlsx --only-needs-review --out ./demo-mistakes.xlsx
-pnpm cli export --course crs_demo_calculus --format excel-csv --include-concepts --out ./demo-excel.csv
 ```
 
-### Real-API E2E Script & Automated Checks
+### Real-API End-to-End Script
 
-```bash
-# Full build, test suite, lint, and format checks
-pnpm build && pnpm test && pnpm lint && pnpm format:check
-
-# Real API E2E check via scripts/e2e-real-api.mjs
-COURSE_NOTES_LLM_API_KEY="sk-your-key" \
-COURSE_NOTES_LLM_BASE_URL="https://api.deepseek.com/v1" \
-COURSE_NOTES_LLM_MODEL="deepseek-chat" \
-node scripts/e2e-real-api.mjs --pdf ./slides.pdf --transcript ./lecture.srt --trial
+```powershell
+$env:COURSE_NOTES_LLM_API_KEY="sk-your-deepseek-key"
+$env:COURSE_NOTES_LLM_BASE_URL="https://api.deepseek.com/v1"
+$env:COURSE_NOTES_LLM_MODEL="deepseek-chat"
+node scripts/e2e-real-api.mjs --pdf .\slides.pdf --transcript .\lecture.srt --trial
 ```
 
----
-
-## FAQ
-
-- **Can I try TraceNote without Node.js or an API key?**  
-  Yes. On Windows, extract the Portable ZIP from GitHub Releases and double-click `启动溯记.vbs` (zero-black-window silent launch) to explore the built-in Calculus demo course immediately, or double-click `创建桌面快捷方式.vbs` for a desktop icon.
-- **If I append a second PDF to a course I already built, will Chapter 1 be re-run and charged again?**  
-  No. Switching `/import` to **Append to Existing Course** (or clicking **+ Append Handouts / Exercises** on the Build tab) parses only the new files and appends new sections after existing chapters. Previously completed chapters (including legacy v0.1 courses) strictly match `inputHash` and skip with zero duplicate API calls, preserving all VLM caches and `mastery.jsonl` records.
-- **What happens with scanned PDFs if I have no VLM key?**  
-  TraceNote never crashes: it lists every missing scanned page in the chapter reader (click to jump to the PDF page) and provides an inline **Manual Text Paste & Rebuild Chapter** entry without shifting chapter IDs.
-- **Are problem books or merged exercise pages still capped at 4–6 questions per chapter?**  
-  No. Exercise pages (detected automatically or marked manually for the whole PDF / specific page ranges) run through a 2-page batch extractor that preserves sibling math problems and merges answer key pages.
-- **What is the difference between Export Anki (CSV) and Export Excel (`.xlsx`)?**  
-  - **Export Anki (CSV)** (`anki-csv`): **UTF-8 without BOM**, including Anki 2.1.55+ header directives (`#separator:Comma`, `#html:true`, `#deck:`) and MathJax formulas for one-click Anki Desktop import.
-  - **Export Excel (`.xlsx`)** (`excel-xlsx`): **Native OOXML `.xlsx` workbook** with 3 clear columns, explicit column widths (42 / 68 / 24), `wrapText`, top alignment, bold pale pine-teal header, and frozen row 1 — opening cleanly on double-click in Windows Excel and WPS (legacy `excel-csv` also remains supported).
+</details>
 
 ---
 
 ## Credits & License
 
-- **Built Collaboratively With**: **Gemini**, **Claude**, and **DeepSeek** (architecture & engineering, cross-model audit, UI redesign, and product evolution).
-- **Chinese Documentation**: [README.md](./README.md)
+- **Multi-Model Collaboration**: Built jointly with **Gemini**, **Claude**, and **DeepSeek** (architecture, cross-auditing, UI redesign, and iterative polish).
+- **Changelog & Chinese Docs**: Full release history in [CHANGELOG.md](./CHANGELOG.md); Chinese README in [README.md](./README.md).
 - **License**: MIT © [yling-code](https://github.com/yling-code) — see [LICENSE](./LICENSE).
