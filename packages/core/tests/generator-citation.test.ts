@@ -307,14 +307,108 @@ describe('Single-call structured 3-tier generator & citation verification', () =
     expect(res.questionsArtifact.questions[1]?.options).toBeUndefined();
 
     const batch = LLMExerciseBatchOutputSchema.parse({
-      questions: [],
+      questions: [
+        {
+          sourceNumber: 1,
+          type: 'fill',
+          difficulty: '基础',
+          stem: '负反馈闭环传递函数分母为 1+G(s)H(s) 的空是？',
+          answer: '1+G(s)H(s)',
+          explanation: '梅森公式基本结论',
+          refs: 'P1',
+        },
+        {
+          sourceNumber: 2,
+          type: 'short',
+          difficulty: '易',
+          stem: '简述闭环系统稳定性定义。',
+          answer: '有界输入产生有界输出',
+          explanation: 'BIBO 稳定',
+          refs: 'P1',
+        },
+        {
+          sourceNumber: 3,
+          type: 'calc',
+          difficulty: '中等',
+          stem: '求二阶系统阻尼比。',
+          answer: '0.5',
+          explanation: '由特征方程对比系数求得',
+          refs: 'P2',
+        },
+        {
+          sourceNumber: 4,
+          type: '选择题',
+          difficulty: '中',
+          stem: '系统稳态误差取决于？',
+          options: ['A. 开环增益', 'B. 系统型别与输入'],
+          answer: 'B',
+          explanation: '终值定理',
+          refs: 'P2',
+        },
+      ],
       answerEntries: [{ sourceNumber: 3, answer: 42, refs: 'P2' }],
       questionTypes: '选择题、计算题',
       pitfalls: [],
       formulas: [],
     });
+    expect(batch.questions.map((q) => [q.type, q.difficulty])).toEqual([
+      ['fill_blank', 'easy'],
+      ['short_answer', 'easy'],
+      ['calculation', 'medium'],
+      ['choice', 'medium'],
+    ]);
     expect(batch.answerEntries[0]).toEqual({ sourceNumber: '3', answer: '42', refs: ['P2'] });
     expect(batch.questionTypes).toEqual(['选择题', '计算题']);
+
+    // Also verify missing `full` object (e.g. short/exercise section) defaults cleanly instead of throwing
+    const omittedFullLlm: LLMProvider = {
+      modelName: 'test-no-full',
+      async completeJson() {
+        return {
+          model: 'test-no-full',
+          finishReason: 'stop',
+          inputTokens: 100,
+          outputTokens: 150,
+          estimatedCost: 0.001,
+          currency: 'CNY',
+          content: JSON.stringify({
+            summary: { overview: '习题小结', keyTakeaways: [{ text: '核心考点', refs: ['P1'] }] },
+            questions: [
+              {
+                type: 'short',
+                difficulty: '难',
+                stem: '说明劳斯判据特殊情况处理。',
+                answer: '辅助多项式求导替代全零行',
+                explanation: '劳斯表全零行规则',
+                refs: ['P1'],
+              },
+            ],
+          }),
+        };
+      },
+    };
+    const noFullRes = await generateChapterArtifacts({
+      courseId: 'crs_1',
+      chapter,
+      modality: 'pdf_only',
+      pureTextMode: false,
+      sources: [source],
+      segmentMap,
+      llm: omittedFullLlm,
+      jsonMode: 'json_object',
+      maxOutputTokens: 6144,
+      inputHash: 'h4',
+    });
+    expect(noFullRes.notes.full).toEqual({
+      concepts: [],
+      derivations: [],
+      examples: [],
+      pitfalls: [],
+    });
+    expect(noFullRes.questionsArtifact.questions[0]).toMatchObject({
+      type: 'short_answer',
+      difficulty: 'hard',
+    });
   });
 });
 

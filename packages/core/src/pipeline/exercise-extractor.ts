@@ -147,7 +147,7 @@ const EXERCISE_SYSTEM_PROMPT = [
   '3. 无题量上限：当前批次有多少道原题就提取多少道（包括多小题拆题或题组），保留原题号 sourceNumber（如 "习题1-24"、"例1-1"、"3"）。',
   '4. 答案规则：优先保留原书答案与原解答；若原书未提供答案，请完整求解并将 answerInferred 设为 true；若当前页是集中参考答案页，请同时把题号与答案填入 answerEntries[{sourceNumber,answer,refs}]。',
   '5. 每道题和每条易错点/公式必须填 refs 数组，且只能引用输入给定的短号（如 ["P19"]），严禁编造编号；choice 题必须含至少 2 个 options。',
-  '6. JSON 键：questions[{sourceNumber,answerInferred,type,difficulty,stem,options,answer,explanation,refs}], answerEntries[{sourceNumber,answer,refs}], questionTypes[string], pitfalls[{text,refs}], formulas[{name,latex,variables,conditions,refs}]。',
+  '6. JSON 键：questions[{sourceNumber,answerInferred,type,difficulty,stem,options,answer,explanation,refs}], answerEntries[{sourceNumber,answer,refs}], questionTypes[string], pitfalls[{text,refs}], formulas[{name,latex,variables,conditions,refs}]；type 仅限 "choice" | "fill_blank" | "short_answer" | "calculation"，difficulty 仅限 "easy" | "medium" | "hard"。',
 ].join('\n');
 
 function buildExerciseBatchPrompt(params: {

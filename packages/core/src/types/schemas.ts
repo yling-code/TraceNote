@@ -556,12 +556,120 @@ const LLMFormulaItemSchema = z.object({
   refs: Refs,
 });
 
+function coerceDifficulty(val: unknown): unknown {
+  if (val === undefined || val === null) return 'medium';
+  if (typeof val !== 'string') return val;
+  const s = val.trim().toLowerCase();
+  if (!s) return 'medium';
+  if (
+    s === 'easy' ||
+    s === 'simple' ||
+    s === 'basic' ||
+    s === 'beginner' ||
+    s === 'low' ||
+    s === '1' ||
+    /^(?:易|简单|基础|入门|容易|偏易|较低|基础题)$/.test(s)
+  ) {
+    return 'easy';
+  }
+  if (
+    s === 'medium' ||
+    s === 'mid' ||
+    s === 'normal' ||
+    s === 'moderate' ||
+    s === 'intermediate' ||
+    s === '2' ||
+    /^(?:中|中等|适中|一般|普通|中档|进阶|中等题)$/.test(s)
+  ) {
+    return 'medium';
+  }
+  if (
+    s === 'hard' ||
+    s === 'difficult' ||
+    s === 'advanced' ||
+    s === 'high' ||
+    s === 'complex' ||
+    s === 'challenge' ||
+    s === '3' ||
+    /^(?:难|困难|较难|偏难|高难|综合|拔高|难题|压轴)$/.test(s)
+  ) {
+    return 'hard';
+  }
+  return s;
+}
+
+function coerceQuestionType(val: unknown): unknown {
+  if (typeof val !== 'string') return val;
+  const s = val
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (
+    s === 'choice' ||
+    s === 'multiple_choice' ||
+    s === 'single_choice' ||
+    s === 'mcq' ||
+    s === 'select' ||
+    s === 'selection' ||
+    /^(?:选择|选择题|单选|单选题|多选|多选题)$/.test(s)
+  ) {
+    return 'choice';
+  }
+  if (
+    s === 'fill_blank' ||
+    s === 'fill' ||
+    s === 'blank' ||
+    s === 'fill_in_blank' ||
+    s === 'fill_in_the_blank' ||
+    s === 'cloze' ||
+    /^(?:填空|填空题)$/.test(s)
+  ) {
+    return 'fill_blank';
+  }
+  if (
+    s === 'short_answer' ||
+    s === 'short' ||
+    s === 'essay' ||
+    s === 'qa' ||
+    s === 'q&a' ||
+    s === 'concept' ||
+    s === 'definition' ||
+    s === 'explain' ||
+    s === 'true_false' ||
+    s === 'boolean' ||
+    /^(?:简答|简答题|问答|问答题|论述|论述题|概念|概念题|判断|判断题)$/.test(s)
+  ) {
+    return 'short_answer';
+  }
+  if (
+    s === 'calculation' ||
+    s === 'calc' ||
+    s === 'compute' ||
+    s === 'computation' ||
+    s === 'math' ||
+    s === 'problem' ||
+    s === 'solve' ||
+    s === 'proof' ||
+    s === 'prove' ||
+    s === 'derivation' ||
+    s === 'derive' ||
+    s === 'analysis' ||
+    s === 'design' ||
+    /^(?:计算|计算题|证明|证明题|推导|推导题|综合|综合题|分析|分析题|解答|解答题|应用|应用题|画图|作图|作图题)$/.test(
+      s,
+    )
+  ) {
+    return 'calculation';
+  }
+  return s;
+}
+
 const LLMQuestionItemSchema = z
   .object({
     sourceNumber: z.preprocess(coerceOptionalString, z.string().optional()),
     answerInferred: z.boolean().optional(),
-    type: QuestionTypeSchema,
-    difficulty: DifficultyLevelSchema.default('medium'),
+    type: z.preprocess(coerceQuestionType, QuestionTypeSchema),
+    difficulty: z.preprocess(coerceDifficulty, DifficultyLevelSchema).default('medium'),
     stem: z.string().min(1),
     options: z.preprocess(
       (v) => (v === undefined || v === null ? undefined : coerceLinesToArray(v)),
@@ -581,11 +689,44 @@ const LLMQuestionItemSchema = z
     }
   });
 
+const LLMChapterFullSchema = z.object({
+  concepts: z
+    .array(z.object({ title: z.string().min(1), explanation: z.string().min(1), refs: Refs }))
+    .default([])
+    .transform((a) => a.slice(0, 6)),
+  derivations: z
+    .array(
+      z.object({
+        title: z.string().min(1),
+        steps: z.preprocess(coerceLinesToArray, z.array(z.string().min(1)).min(1)),
+        refs: Refs,
+      }),
+    )
+    .default([])
+    .transform((a) => a.slice(0, 3)),
+  examples: z
+    .array(
+      z.object({
+        title: z.string().min(1),
+        problem: z.string().min(1),
+        solution: z.string().min(1),
+        refs: Refs,
+      }),
+    )
+    .default([])
+    .transform((a) => a.slice(0, 3)),
+  pitfalls: z
+    .array(z.object({ text: z.string().min(1), refs: Refs }))
+    .default([])
+    .transform((a) => a.slice(0, 5)),
+});
+
 export const LLMChapterOutputSchema = z.object({
   summary: z.object({
     overview: z.string().min(1),
     keyTakeaways: z
       .array(z.object({ text: z.string().min(1), refs: Refs }))
+      .default([])
       .transform((a) => a.slice(0, 6)),
     examFocus: z
       .array(z.object({ text: z.string().min(1), refs: Refs }))
@@ -596,37 +737,7 @@ export const LLMChapterOutputSchema = z.object({
     .array(LLMFormulaItemSchema)
     .default([])
     .transform((a) => a.slice(0, 8)),
-  full: z.object({
-    concepts: z
-      .array(z.object({ title: z.string().min(1), explanation: z.string().min(1), refs: Refs }))
-      .default([])
-      .transform((a) => a.slice(0, 6)),
-    derivations: z
-      .array(
-        z.object({
-          title: z.string().min(1),
-          steps: z.preprocess(coerceLinesToArray, z.array(z.string().min(1)).min(1)),
-          refs: Refs,
-        }),
-      )
-      .default([])
-      .transform((a) => a.slice(0, 3)),
-    examples: z
-      .array(
-        z.object({
-          title: z.string().min(1),
-          problem: z.string().min(1),
-          solution: z.string().min(1),
-          refs: Refs,
-        }),
-      )
-      .default([])
-      .transform((a) => a.slice(0, 3)),
-    pitfalls: z
-      .array(z.object({ text: z.string().min(1), refs: Refs }))
-      .default([])
-      .transform((a) => a.slice(0, 5)),
-  }),
+  full: z.preprocess((v) => (v === undefined || v === null ? {} : v), LLMChapterFullSchema),
   supplements: z
     .array(z.object({ title: z.string().min(1), content: z.string().min(1), refs: Refs }))
     .default([])

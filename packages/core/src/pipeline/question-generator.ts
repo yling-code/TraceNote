@@ -27,7 +27,7 @@ const MORE_QUESTIONS_SYSTEM_PROMPT = [
   '1. 严禁与「已有题干列表」重复或仅作同义改写；优先覆盖未出题考点、公式变式、反例判断与综合计算。',
   '2. 正文用「纯文本 + $...$ / $$...$$ LaTeX + \\n 换行」，JSON 字符串内反斜杠双写（如 \\\\frac）。',
   '3. 每道题必须填 refs 数组，且只能引用输入给定短号（如 ["P3"],["T002"],["§5"]）；choice 题必须含至少 2 个 options。',
-  '4. JSON 键：questions[{type,difficulty,stem,options,answer,explanation,refs}]。',
+  '4. JSON 键：questions[{type,difficulty,stem,options,answer,explanation,refs}]；type 仅限 "choice" | "fill_blank" | "short_answer" | "calculation"，difficulty 仅限 "easy" | "medium" | "hard"。',
 ].join('\n');
 
 const FOCUS_DESC: Record<MoreQuestionsFocus, string> = {
