@@ -43,7 +43,9 @@
 
 ## Quick Start
 
-**Windows Portable ZIP (Recommended)** — no Node.js, Python, or Poppler installation required:
+### Option 1: Windows Portable ZIP (Zero-Install · Recommended)
+
+No Node.js, Python, or Poppler installation required:
 
 1. Download the latest `TraceNote-windows-portable-v*.zip` from [**GitHub Releases**](https://github.com/yling-code/TraceNote/releases);
 2. **Extract the full archive** to a short local folder (e.g., `D:\TraceNote\` to stay well under Windows's 260-char path limit);
@@ -52,6 +54,32 @@
 
 > - **Graceful Stop**: Click **Stop Local Server** at the bottom of `/settings`, or double-click **`停止溯记.bat`**.
 > - **Lossless Upgrades**: All courses, notes, caches, and mastery logs live in the `data/` folder next to `启动溯记.vbs`. Copy `data/` into a newer portable release folder to keep 100% of your data.
+
+### Option 2: Run from Source (macOS / Linux / Hand Repo URL to an AI Coding Agent)
+
+Prerequisites: `Node.js >= 22`, `pnpm` (and Poppler `pdftoppm` if you need VLM OCR for scanned PDFs).
+
+```bash
+git clone https://github.com/yling-code/TraceNote.git
+cd TraceNote
+pnpm install
+pnpm build
+pnpm web:start
+# Open http://localhost:3000
+```
+
+- **Windows silent launcher**: After installing dependencies, you can double-click **`启动溯记.vbs`** (or **`一键启动.bat`**) at the repo root, **`创建桌面快捷方式.vbs`** for a desktop shortcut, and **`停止溯记.bat`** to stop.
+- **Poppler (`pdftoppm`, optional for scanned-page VLM OCR)**: Windows `winget install oschwartz10612.Poppler`; macOS `brew install poppler`; Linux `sudo apt install poppler-utils poppler-data`.
+
+### Option 3: Docker Compose (Poppler Pre-Installed)
+
+```bash
+git clone https://github.com/yling-code/TraceNote.git
+cd TraceNote
+cp .env.example .env   # optional — API keys can also be configured in /settings
+docker compose up -d --build
+# Binds 127.0.0.1:3000 only; data persists under ./data
+```
 
 ---
 
@@ -114,33 +142,15 @@ No. TraceNote streams uploads directly to disk, loads pages lazily via 256 KB HT
 ## For Developers
 
 <details>
-<summary>Expand: Run from Source / Docker Compose / Architecture / CLI / Real-API E2E Script</summary>
-
-### Run from Source (Node.js >= 22 & pnpm)
-
-- Windows: double-click **`启动溯记.vbs`** (or **`一键启动.bat`**) at repo root;
-- Terminal (Windows / macOS / Linux):
-  ```bash
-  pnpm install
-  pnpm build
-  pnpm web:start
-  # Open http://localhost:3000
-  ```
-- For VLM OCR on scanned PDFs, `pdftoppm` is bundled in the Windows Portable ZIP and Docker image; from source install via `winget install oschwartz10612.Poppler` / `brew install poppler` / `sudo apt install poppler-utils poppler-data`.
-
-### Docker Compose
-
-```bash
-cp .env.example .env   # optional — keys can also be configured in /settings
-docker compose up -d --build
-# Binds 127.0.0.1:3000 only; data persists under ./data
-```
-
-Set `COURSE_NOTES_READONLY_DEMO=1` for public read-only demo deployments (all mutating API routes return `403 READONLY_DEMO`; quiz mastery falls back to browser `localStorage`).
+<summary>Expand: Architecture / Read-Only Demo Mode / CLI / Real-API E2E Script</summary>
 
 ### Architecture
 
 Three-package monorepo: `packages/core` (parsers, chaptering, job engine, answer-key backfill, exporters, atomic JSON/JSONL store), `packages/web` (thin Next.js App Router UI), and `packages/cli`. Zero native C++ dependencies. See [DECISIONS.md](./DECISIONS.md) for architectural ADRs.
+
+### Read-Only Demo Deployment
+
+Set `COURSE_NOTES_READONLY_DEMO=1` for public read-only demo deployments (all mutating API routes return `403 READONLY_DEMO`; quiz mastery falls back to browser `localStorage`).
 
 ### CLI Commands
 

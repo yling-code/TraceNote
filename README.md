@@ -43,7 +43,9 @@
 
 ## 快速上手
 
-**Windows 免安装便携版（推荐）**——无需安装 Node.js、Python 或 Poppler，4 步直接用：
+### 方式一：Windows 免安装便携版（零依赖 · 推荐直接下载）
+
+无需安装 Node.js、Python 或 Poppler，4 步直接用：
 
 1. 前往 [**GitHub Releases**](https://github.com/yling-code/TraceNote/releases) 下载最新版 `TraceNote-windows-portable-v*.zip`；
 2. **完整解压**到本地较短目录（推荐如 `D:\TraceNote\`，避免 Windows 路径过长）；
@@ -52,6 +54,32 @@
 
 > - **安全退出**：在网页「设置」页底部点击 **「停止本地服务」**，或双击目录内的 **`停止溯记.bat`**。
 > - **升级不丢数据**：所有课程、笔记与错题记录全部存在解压目录下的 `data/` 文件夹；以后下载新版时，只需把旧版 `data/` 文件夹复制进新版目录即可 100% 无损继承。
+
+### 方式二：从源码安装启动（适合 macOS / Linux，或直接把仓库链接交给 AI Agent 自动装）
+
+前置环境：`Node.js >= 22`、`pnpm`（若需解析纯图片扫描 PDF，再装 Poppler 提供 `pdftoppm`）。
+
+```bash
+git clone https://github.com/yling-code/TraceNote.git
+cd TraceNote
+pnpm install
+pnpm build
+pnpm web:start
+# 浏览器打开 http://localhost:3000
+```
+
+- **Windows 无黑框启动**：装完依赖后可直接双击根目录 **`启动溯记.vbs`**（或 **`一键启动.bat`**）静默构建并启动，双击 **`创建桌面快捷方式.vbs`** 生成桌面图标，双击 **`停止溯记.bat`** 安全停服。
+- **扫描页识图依赖（可选，启用 VLM 识图时需要）**：Windows 执行 `winget install oschwartz10612.Poppler`；macOS 执行 `brew install poppler`；Linux 执行 `sudo apt install poppler-utils poppler-data`。
+
+### 方式三：Docker Compose（内置 Poppler，一键容器部署）
+
+```bash
+git clone https://github.com/yling-code/TraceNote.git
+cd TraceNote
+cp .env.example .env   # 可选，也可启动后在网页 /settings 填写 API Key
+docker compose up -d --build
+# 仅绑定本机 127.0.0.1:3000，数据持久化至 ./data
+```
 
 ---
 
@@ -115,33 +143,15 @@
 ## 开发者与命令行
 
 <details>
-<summary>展开查看：源码启动 / Docker 部署 / 系统架构 / CLI 命令行 / 端到端测试脚本</summary>
-
-### 从源码启动（需 Node.js >= 22 与 pnpm）
-
-- Windows：克隆仓库后双击根目录 **`启动溯记.vbs`**（或 **`一键启动.bat`**）即可自动按需构建并静默拉起窗口；
-- 命令行（Windows / macOS / Linux）：
-  ```bash
-  pnpm install
-  pnpm build
-  pnpm web:start
-  # 浏览器打开 http://localhost:3000
-  ```
-- 启用扫描页 VLM 识图时需系统已安装 `pdftoppm`（Windows 便携包与 Docker 已内置；源码环境可执行 `winget install oschwartz10612.Poppler` / `brew install poppler` / `sudo apt install poppler-utils poppler-data`）。
-
-### Docker Compose 部署
-
-```bash
-cp .env.example .env   # 可选，也可启动后在网页 /settings 填写 Key
-docker compose up -d --build
-# 仅绑定 127.0.0.1:3000，数据持久化至 ./data
-```
-
-公共只读演示站可设置环境变量 `COURSE_NOTES_READONLY_DEMO=1`（全部写接口返回 `403 READONLY_DEMO`，刷题标记降级至浏览器 `localStorage`）。
+<summary>展开查看：系统架构 / 只读演示部署 / CLI 命令行 / 端到端测试脚本</summary>
 
 ### 系统架构
 
 Monorepo 三层解耦：`packages/core`（解析/切章/任务引擎/答案回填/导出/存储）、`packages/web`（Next.js App Router 薄封装界面）、`packages/cli`（命令行入口）。零原生 C++ 依赖，完整架构演进决策见 [DECISIONS.md](./DECISIONS.md)。
+
+### 公共只读演示模式
+
+部署公共只读体验站时设置环境变量 `COURSE_NOTES_READONLY_DEMO=1`（全部写接口返回 `403 READONLY_DEMO`，刷题标记自动降级至浏览器 `localStorage`）。
 
 ### CLI 常用命令
 
