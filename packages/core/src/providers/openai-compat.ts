@@ -142,6 +142,8 @@ export class OpenAICompatProvider implements LLMProvider, VLMProvider {
   }
 
   async ocrPage(req: VisionOcrRequest): Promise<VisionOcrResponse> {
+    const allBuffers = [req.pngBuffer, ...(req.extraPngBuffers ?? [])];
+    const pageCount = allBuffers.length;
     const data = await this.postChat(
       {
         model: this.config.model,
@@ -155,10 +157,10 @@ export class OpenAICompatProvider implements LLMProvider, VLMProvider {
                 type: 'text',
                 text: req.prompt ?? VLM_OCR_DEFAULT_PROMPT,
               },
-              {
+              ...allBuffers.map((buf) => ({
                 type: 'image_url',
-                image_url: { url: `data:image/png;base64,${req.pngBuffer.toString('base64')}` },
-              },
+                image_url: { url: `data:image/png;base64,${buf.toString('base64')}` },
+              })),
             ],
           },
         ],
@@ -173,12 +175,20 @@ export class OpenAICompatProvider implements LLMProvider, VLMProvider {
       );
     }
     const text = readMsg(data.choices?.[0]?.message?.content).trim();
+    const inputTokens = data.usage?.prompt_tokens ?? 1200 * pageCount;
+    const outputTokens = data.usage?.completion_tokens ?? Math.ceil(text.length / 1.6);
+    const p = this.config.pricing;
+    const tokenCost = (inputTokens / 1e6) * p.inputPerMTok + (outputTokens / 1e6) * p.outputPerMTok;
+    const imageCost = pageCount * (p.imagePerPage ?? 0);
+    const estimatedCost = Math.round((tokenCost + imageCost) * 10000) / 10000;
     return {
       text,
       model: data.model || this.config.model,
       finishReason,
-      inputTokens: data.usage?.prompt_tokens ?? 1200,
-      outputTokens: data.usage?.completion_tokens ?? Math.ceil(text.length / 1.6),
+      inputTokens,
+      outputTokens,
+      estimatedCost,
+      currency: p.currency,
     };
   }
 }

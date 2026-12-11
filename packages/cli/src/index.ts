@@ -19,11 +19,11 @@ import {
   formatJobDetail,
 } from './formatters.js';
 
-const USAGE = `溯记 / 课程笔记工厂 (course-notes) CLI v0.2.1
+const USAGE = `溯记 / 课程笔记工厂 (course-notes) CLI v0.3.0
 用法：
-  course-notes build       --title <名> [--pdf <f>] [--transcript <f>] [--course <id>] [--content-mode auto|lecture|exercise] [--exercise-pages "12-24,30-35"] [--exercise-batch-pages 2] [--chapter <chId>] [--trial] [--max-chapters N] [--max-pages N] [--estimate-only] [--resume <jobId>] [--retry <jobId>] [--mock] [--data-dir <dir>]
+  course-notes build       --title <名> [--pdf <f>] [--transcript <f>] [--course <id>] [--content-mode auto|lecture|exercise|answer_key] [--exercise-pages "12-24,30-35"] [--exercise-batch-pages 2] [--chapter <chId>] [--trial] [--max-chapters N] [--max-pages N] [--estimate-only] [--resume <jobId>] [--retry <jobId>] [--mock] [--data-dir <dir>]
   course-notes status      [courseId] [--job <jobId>] [--cancel <jobId>] [--seed-demo] [--json] [--data-dir <dir>]
-  course-notes export      --course <id> [--format anki-csv|excel-csv|excel-xlsx] [--chapter <chId>] [--parent <title>] [--include-concepts] [--only-needs-review] [--only-unmastered] [--out <path|->] [--data-dir <dir>]
+  course-notes export      --course <id> [--format anki-csv|excel-csv|excel-xlsx|notes_md|mistakes_md] [--chapter <chId>] [--parent <title>] [--include-concepts] [--only-needs-review] [--only-unmastered] [--out <path|->] [--data-dir <dir>]
   course-notes questions   --course <id> --chapter <chId> [--count 5] [--focus mixed|choice|calculation|weak_points] [--mock] [--json] [--data-dir <dir>]
   course-notes mastery     --course <id> [--chapter <chId>] [--parent <title>] [--set <qId>:<mastered|review|wrong|clear>] [--reset] [--json] [--data-dir <dir>]
   course-notes manual-page --course <id> --source <srcId> --page <N> [--text <str> | --file <path> | --clear] [--regenerate] [--mock] [--json] [--data-dir <dir>]`;

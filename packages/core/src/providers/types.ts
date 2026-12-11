@@ -43,7 +43,11 @@ export interface TextCompletionResponse {
 
 export interface VisionOcrRequest {
   pngBuffer: Buffer;
+  /** Optional additional page PNG buffers for multi-page vision tasks (e.g., cross-page figure problems). */
+  extraPngBuffers?: Buffer[];
   page: number;
+  /** Optional full list of 1-based page numbers represented by pngBuffer + extraPngBuffers. */
+  pages?: number[];
   sourceId: string;
   prompt?: string;
   signal?: AbortSignal;
@@ -55,6 +59,8 @@ export interface VisionOcrResponse {
   finishReason?: string;
   inputTokens: number;
   outputTokens: number;
+  estimatedCost?: number;
+  currency?: Currency;
 }
 
 export interface LLMProvider {

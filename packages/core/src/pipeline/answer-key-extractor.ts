@@ -923,8 +923,31 @@ export function matchAndBackfillQuestions(params: {
     const qChapterNum = resolveTargetChapterNum(qParsed, target.chapter);
     const candidateIndices = entriesByItem.get(qParsed.itemNum) ?? [];
 
+    // P1-3: When the target question has NO chapter number and multiple answer-key candidates
+    // share the same item number, never guess across chapters — abandon and keep pending
+    // (the only safe exception is a chapterless single-paper key uniquely disambiguated by sectionPrefix).
+    if (qChapterNum === null && candidateIndices.length > 1) {
+      const anyEntryHasChapter = candidateIndices.some((idx) => {
+        const e = entries[idx]!;
+        return (e.parsedNumber.chapterNum ?? e.contextChapterNum) !== null;
+      });
+      if (!qParsed.sectionPrefix || anyEntryHasChapter) {
+        if (status === 'pending') remainingPendingCount++;
+        continue;
+      }
+      const sameSectionCandidates = candidateIndices.filter(
+        (idx) => entries[idx]!.parsedNumber.sectionPrefix === qParsed.sectionPrefix,
+      );
+      if (sameSectionCandidates.length !== 1) {
+        if (status === 'pending') remainingPendingCount++;
+        continue;
+      }
+    }
+
+    const MIN_CONFIDENT_SCORE = 50;
     let bestIdx = -1;
     let bestScore = -1;
+    let bestTieCount = 0;
 
     for (const idx of candidateIndices) {
       const e = entries[idx]!;
@@ -950,26 +973,37 @@ export function matchAndBackfillQuestions(params: {
         continue;
       }
 
-      let score = 0;
+      // Base confidence score: requires either exact chapter match or unambiguous single candidate
+      let baseScore = 0;
       if (qChapterNum !== null && eChapterNum !== null && qChapterNum === eChapterNum) {
-        score += 100;
-        if (qParsed.hasChapterPrefix && e.parsedNumber.hasChapterPrefix) score += 20;
-      } else if (qChapterNum === null && eChapterNum === null) {
-        // Unqualified on both sides: require unambiguous single match
-        if (candidateIndices.length === 1) score += 40;
-        else score += 10;
-      } else {
-        // One side has chapter, other side lacks chapter
-        score += candidateIndices.length === 1 ? 50 : 15;
-        if (qChapterNum === null && eChapterNum === target.chapter.index) score += 10;
+        baseScore = 100;
+        if (qParsed.hasChapterPrefix && e.parsedNumber.hasChapterPrefix) baseScore += 20;
+      } else if (candidateIndices.length === 1) {
+        baseScore = qChapterNum === null && eChapterNum === null ? 60 : 55;
+      } else if (
+        qChapterNum === null &&
+        eChapterNum === null &&
+        qParsed.sectionPrefix &&
+        e.parsedNumber.sectionPrefix === qParsed.sectionPrefix
+      ) {
+        baseScore = 60;
       }
 
+      // Reject low-confidence ambiguous matches before applying secondary bonuses
+      if (baseScore < MIN_CONFIDENT_SCORE) {
+        continue;
+      }
+
+      let score = baseScore;
       if (
         qParsed.sectionPrefix &&
         e.parsedNumber.sectionPrefix &&
         qParsed.sectionPrefix === e.parsedNumber.sectionPrefix
       ) {
         score += 30;
+      } else if (!qParsed.sectionPrefix && !e.parsedNumber.sectionPrefix) {
+        // Exact structural parity (e.g., plain "1." prefers plain "1." over "一、1" in same chapter)
+        score += 10;
       }
 
       // Shape alignment bonus (choice answer letter for choice questions)
@@ -977,16 +1011,17 @@ export function matchAndBackfillQuestions(params: {
       const isChoiceAns = CHOICE_SHAPE_RE.test(e.answer.trim());
       if (isChoiceQ === isChoiceAns) score += 15;
 
-      // Prefer unused entry when multiple sections share item numbers
-      if (!usedEntryIndices.has(idx)) score += 25;
-
       if (score > bestScore) {
         bestScore = score;
         bestIdx = idx;
+        bestTieCount = 1;
+      } else if (score === bestScore) {
+        bestTieCount++;
       }
     }
 
-    if (bestIdx < 0) {
+    // Abandon if no candidate cleared the confidence threshold OR if highest score tied
+    if (bestIdx < 0 || bestTieCount > 1) {
       if (status === 'pending') remainingPendingCount++;
       continue;
     }

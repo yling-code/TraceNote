@@ -576,9 +576,11 @@ export class MockProvider implements LLMProvider, VLMProvider {
       page: req.page,
     });
     if (req.prompt?.includes('单题看图求解')) {
+      const pageLabel =
+        req.pages && req.pages.length > 1 ? `p.${req.pages.join(', p.')}` : `p.${req.page}`;
       const payload = {
-        answer: `模拟看图求解答案（原书 p.${req.page}）：$G(s)=\\frac{K}{s(s+1)}$`,
-        explanation: `结合原书第 ${req.page} 页插图读取拓扑/坐标参数并逐步化简求解。`,
+        answer: `模拟看图求解答案（原书 ${pageLabel}）：$G(s)=\\frac{K}{s(s+1)}$`,
+        explanation: `结合原书第 ${req.pages?.join('、') ?? req.page} 页插图读取拓扑/坐标参数并逐步化简求解。`,
         diagram: {
           kind: 'mermaid',
           code: 'flowchart LR\n  R[输入] --> G[前向通道] --> C[输出]',
@@ -589,8 +591,10 @@ export class MockProvider implements LLMProvider, VLMProvider {
         text: JSON.stringify(payload),
         model: this.modelName,
         finishReason: 'stop',
-        inputTokens: 1200,
+        inputTokens: 1200 * (1 + (req.extraPngBuffers?.length ?? 0)),
         outputTokens: 160,
+        estimatedCost: 0,
+        currency: 'CNY',
       };
     }
     return {
@@ -599,6 +603,8 @@ export class MockProvider implements LLMProvider, VLMProvider {
       finishReason: 'stop',
       inputTokens: 1000,
       outputTokens: 80,
+      estimatedCost: 0,
+      currency: 'CNY',
     };
   }
 }

@@ -19,7 +19,8 @@ import { parseEnv } from 'node:util';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = new Set(process.argv.slice(2));
-const noBrowser = args.has('--no-browser') || process.env.TRACENOTE_NO_BROWSER === '1';
+const noBrowser =
+  args.has('--no-browser') || args.has('--no-open') || process.env.TRACENOTE_NO_BROWSER === '1';
 const silentBg = args.has('--silent-bg') || args.has('--background');
 const stopMode = args.has('--stop');
 const checkOnly = args.has('--check-only');

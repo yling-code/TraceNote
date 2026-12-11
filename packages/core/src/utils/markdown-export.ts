@@ -8,7 +8,7 @@ import type {
   QuestionMasteryEntry,
 } from '../types/schemas.js';
 import { formatChapterBreadcrumb } from './chapter-groups.js';
-import { resolveQuestionAnswerStatus } from './diagram-utils.js';
+import { resolveQuestionAnswerStatus, sanitizeDiagramSvg } from './diagram-utils.js';
 import {
   buildMasteryHashIndex,
   filterQuestionsByMastery,
@@ -43,17 +43,38 @@ function formatCitationsInline(citations: Citation[]): string {
   return labels.map((l) => `\`[${l}]\``).join(' ');
 }
 
+function computeSafeBacktickFence(code: string): string {
+  let maxRun = 2;
+  const matches = code.match(/`+/g);
+  if (matches) {
+    for (const m of matches) {
+      if (m.length > maxRun) maxRun = m.length;
+    }
+  }
+  return '`'.repeat(maxRun + 1);
+}
+
 function renderDiagramMarkdown(diagram?: Diagram): string[] {
   if (!diagram) return [];
   const lines: string[] = [];
-  if (diagram.caption) {
-    lines.push(`*图示：${diagram.caption}*`, '');
-  }
   if (diagram.kind === 'mermaid') {
-    lines.push('```mermaid', diagram.code.trim(), '```', '');
-  } else {
-    lines.push(diagram.code.trim(), '');
+    const code = diagram.code.trim();
+    if (!code) return [];
+    if (diagram.caption?.trim()) {
+      lines.push(`*图示：${diagram.caption.trim()}*`, '');
+    }
+    const fence = computeSafeBacktickFence(code);
+    lines.push(`${fence}mermaid`, code, fence, '');
+    return lines;
   }
+
+  // P2-1: Always re-sanitize raw SVG before emitting into Markdown (Typora/Obsidian render raw HTML/SVG)
+  const safeSvg = sanitizeDiagramSvg(diagram.code);
+  if (!safeSvg) return [];
+  if (diagram.caption?.trim()) {
+    lines.push(`*图示：${diagram.caption.trim()}*`, '');
+  }
+  lines.push(safeSvg, '');
   return lines;
 }
 

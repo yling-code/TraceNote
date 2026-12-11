@@ -3,9 +3,9 @@ import type { AppConfig } from '@course-notes/core/shared';
 import {
   ensureBootstrapped,
   getService,
+  guardMutationRequest,
   isReadOnlyDemoMode,
   jsonError,
-  readonlyDemoForbidden,
 } from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
@@ -24,7 +24,7 @@ export async function GET(): Promise<NextResponse> {
 }
 
 export async function PUT(req: Request): Promise<NextResponse> {
-  const blocked = readonlyDemoForbidden();
+  const blocked = guardMutationRequest(req, { contentType: 'json' });
   if (blocked) return blocked;
   try {
     const svc = getService();

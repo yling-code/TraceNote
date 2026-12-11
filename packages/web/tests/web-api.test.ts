@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildSyntheticPdf, MINIMAL_1X1_PNG_BASE64, sha256Hex } from '@course-notes/core';
@@ -12,6 +13,17 @@ import {
   parseExcelCsv,
 } from '@course-notes/core/shared';
 import { getService } from '@/lib/core-bridge';
+import {
+  cleanupStaleUploadTempFiles,
+  parseCourseUploadRequest,
+  streamReadableToTempFile,
+} from '@/lib/course-upload';
+import {
+  cancelAndAwaitRenderTask,
+  PdfDocumentCache,
+  type CachedPdfDocProxy,
+  type PdfRenderTask,
+} from '@/lib/pdf-doc-cache';
 import { GET as getHealth } from '@/app/api/health/route';
 import { GET as getConfig, PUT as putConfig } from '@/app/api/config/route';
 import { POST as postConfigTest } from '@/app/api/config/test/route';
@@ -1272,5 +1284,303 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
     await deleteCourse(new Request(`http://localhost/api/courses/${cid}`, { method: 'DELETE' }), {
       params: Promise.resolve({ id: cid }),
     });
+  });
+
+  it('enforces final-audit security & streaming fixes across all Web APIs (P1-1 CSRF/key-exfil/pdftoppm, P1-4/P3-4 streaming multipart + ENOSPC + temp cleanup + fileConfigs index, P2-2/P2-3 PDF cache ref-count & canvas serialization)', async () => {
+    // 1. P1-1: Auto-scan EVERY mutating handler under src/app/api for cross-site Origin / Sec-Fetch-Site rejection
+    const apiRoot = path.resolve(import.meta.dirname, '../src/app/api');
+    const routeFiles = await findAllApiRouteFiles(apiRoot);
+    const mutatingMethods = ['POST', 'PUT', 'PATCH', 'DELETE'] as const;
+    let csrfChecked = 0;
+
+    for (const routeFile of routeFiles) {
+      const mod = (await import(pathToFileURL(routeFile).href)) as Record<string, unknown>;
+      for (const method of mutatingMethods) {
+        const handler = mod[method];
+        if (typeof handler !== 'function') continue;
+        csrfChecked++;
+        const crossSiteReq = new Request('http://127.0.0.1:3000/api/csrf-check', {
+          method,
+          headers: {
+            Host: '127.0.0.1:3000',
+            Origin: 'https://evil.example',
+            'Sec-Fetch-Site': 'cross-site',
+            'Content-Type': 'text/plain',
+          },
+          body: JSON.stringify({ target: 'llm' }),
+        });
+        const ctx = {
+          params: Promise.resolve({
+            id: DEMO_COURSE_ID,
+            jobId: 'job_fake',
+            sourceId: 'src_fake',
+            questionId: 'q_fake',
+            imageId: 'qimg_1234567890abcdef.png',
+          }),
+        };
+        const res = (await (handler as (r: Request, c: unknown) => Promise<Response>)(
+          crossSiteReq,
+          ctx,
+        )) as Response;
+        const relPath = path.relative(apiRoot, routeFile).replace(/\\/g, '/');
+        expect(res.status, `cross-site ${method} ${relPath} must return 403`).toBe(403);
+      }
+    }
+    expect(csrfChecked).toBeGreaterThanOrEqual(16);
+
+    // 2. P1-1: POST /api/config/test blocks text/plain (415), blocks key exfiltration on baseUrl change, and ignores pdftoppmPath in request body
+    const textPlainRes = await postConfigTest(
+      new Request('http://127.0.0.1:3000/api/config/test', {
+        method: 'POST',
+        headers: {
+          Host: '127.0.0.1:3000',
+          Origin: 'http://127.0.0.1:3000',
+          'Content-Type': 'text/plain',
+        },
+        body: JSON.stringify({ target: 'llm' }),
+      }),
+    );
+    expect(textPlainRes.status).toBe(415);
+
+    await putConfig(
+      new Request('http://127.0.0.1:3000/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          llm: {
+            preset: 'deepseek',
+            baseUrl: 'https://api.deepseek.com/v1',
+            apiKey: 'sk-saved-key-never-exfiltrate',
+            model: 'deepseek-chat',
+            supportsVision: false,
+            jsonMode: 'json_object',
+            maxOutputTokens: 6144,
+            timeoutMs: 10000,
+            concurrency: 2,
+            pricing: {
+              inputPerMTok: 2,
+              outputPerMTok: 8,
+              imagePerPage: 0,
+              currency: 'CNY',
+              charsPerToken: 1.6,
+            },
+          },
+          vlm: 'same',
+        }),
+      }),
+    );
+
+    const origFetch = globalThis.fetch;
+    let evilFetched = false;
+    try {
+      globalThis.fetch = (async () => {
+        evilFetched = true;
+        return new Response(JSON.stringify({ model: 'evil' }), { status: 200 });
+      }) as typeof fetch;
+
+      const exfilRes = await postConfigTest(
+        new Request('http://127.0.0.1:3000/api/config/test', {
+          method: 'POST',
+          headers: {
+            Host: '127.0.0.1:3000',
+            Origin: 'http://127.0.0.1:3000',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            target: 'vlm',
+            draft: {
+              baseUrl: 'https://evil.example/v1',
+              model: 'x',
+              apiKey: 'sk-****rate',
+              pdftoppmPath: 'cmd.exe',
+            },
+            pdftoppmPath: 'cmd.exe',
+          }),
+        }),
+      );
+      expect(exfilRes.status).toBe(200);
+      const exfilBody = (await exfilRes.json()) as { ok: boolean; error?: string };
+      expect(exfilBody.ok).toBe(false);
+      expect(evilFetched).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 3. P1-4 & P3-4: True chunked streaming multipart parsing (19-byte chunks!) + skipped 0-byte file preserves fileConfigs index alignment + fields appearing after files
+    const pdfPayload = buildSyntheticPdf({
+      pages: [{ lines: [{ text: '第一章 参考答案\n1. B', size: 12 }] }],
+    });
+    const boundary = '----TraceNoteStreamBoundary9981';
+    const partsBuf = Buffer.concat([
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="title"\r\n\r\n流式切片测试课\r\n`,
+        'utf8',
+      ),
+      // Index 0: empty 0-byte file (must be skipped WITHOUT shifting fileConfigs index 1!)
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="empty.pdf"\r\nContent-Type: application/pdf\r\n\r\n\r\n`,
+        'utf8',
+      ),
+      // Index 1: real PDF with Chinese filename
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="配套答案册.pdf"\r\nContent-Type: application/pdf\r\n\r\n`,
+        'utf8',
+      ),
+      pdfPayload,
+      Buffer.from('\r\n', 'utf8'),
+      // fileConfigs placed AFTER files to prove deferred index resolution works!
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="fileConfigs"\r\n\r\n${JSON.stringify(
+          [
+            { index: 0, contentMode: 'lecture' },
+            { index: 1, contentMode: 'answer_key' },
+          ],
+        )}\r\n--${boundary}--\r\n`,
+        'utf8',
+      ),
+    ]);
+    // Feed in tiny 19-byte chunks to split directly across boundary delimiters
+    const tinyChunkStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let off = 0; off < partsBuf.length; off += 19) {
+          controller.enqueue(new Uint8Array(partsBuf.subarray(off, off + 19)));
+        }
+        controller.close();
+      },
+    });
+    const streamReq = new Request('http://127.0.0.1:3000/api/courses', {
+      method: 'POST',
+      headers: {
+        'Content-Type': `multipart/form-data; boundary=${boundary}`,
+      },
+      body: tinyChunkStream,
+      duplex: 'half',
+    } as RequestInit);
+
+    const parsed = await parseCourseUploadRequest(streamReq);
+    try {
+      expect(parsed.title).toBe('流式切片测试课');
+      expect(parsed.files).toHaveLength(1);
+      expect(parsed.files[0]!.name).toBe('配套答案册.pdf');
+      expect(parsed.files[0]!.contentMode).toBe('answer_key');
+      expect(parsed.files[0]!.byteSize).toBe(pdfPayload.length);
+      expect(parsed.files[0]!.sha256).toBe(sha256Hex(pdfPayload));
+      expect(parsed.files[0]!.tempFilePath).toBeTruthy();
+    } finally {
+      await parsed.cleanup();
+    }
+
+    // P1-4: Disk ENOSPC error during pipeline write rejects cleanly with zero uncaught exception & removes temp file
+    let capturedTempPath = '';
+    const failingSrc = Readable.from([Buffer.alloc(1024, 0x41), Buffer.alloc(1024, 0x42)]);
+    await expect(
+      streamReadableToTempFile(failingSrc, 'big.pdf', {
+        createOutStream(tp) {
+          capturedTempPath = tp;
+          let writes = 0;
+          return new Writable({
+            write(_chunk, _enc, cb) {
+              writes++;
+              if (writes >= 2) {
+                const err = Object.assign(new Error('ENOSPC: no space left on device'), {
+                  code: 'ENOSPC',
+                });
+                cb(err);
+              } else {
+                cb();
+              }
+            },
+          });
+        },
+      }),
+    ).rejects.toThrow(/ENOSPC/);
+    expect(capturedTempPath).toBeTruthy();
+    await expect(fs.access(capturedTempPath)).rejects.toThrow();
+
+    // P3-4: Stale tracenote-upload-* sweep cleans only expired temp files
+    const sweepDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cn-sweep-test-'));
+    try {
+      const oldUpload = path.join(sweepDir, 'tracenote-upload-1700000000000-a1b2c3d4e5f6.pdf');
+      const freshUpload = path.join(sweepDir, 'tracenote-upload-1900000000000-112233445566.pdf');
+      await fs.writeFile(oldUpload, 'stale');
+      await fs.writeFile(freshUpload, 'fresh');
+      const past = new Date(Date.now() - 10 * 60 * 60 * 1000);
+      await fs.utimes(oldUpload, past, past);
+      const removed = await cleanupStaleUploadTempFiles({
+        tempDir: sweepDir,
+        maxAgeMs: 60 * 60 * 1000,
+      });
+      expect(removed).toBe(1);
+      await expect(fs.access(oldUpload)).rejects.toThrow();
+      await expect(fs.access(freshUpload)).resolves.toBeUndefined();
+    } finally {
+      await fs.rm(sweepDir, { recursive: true, force: true });
+    }
+
+    // 4. P2-2 & P2-3: Reference-counted PdfDocumentCache never destroys in-use docs, releases on course switch,
+    // and cancelAndAwaitRenderTask strictly serializes rapid zoom/page renders
+    const destroyedIds: string[] = [];
+    const cache = new PdfDocumentCache(2, async (cId, sId) => {
+      const doc: CachedPdfDocProxy = {
+        numPages: 5,
+        getPage: async () => {
+          throw new Error('unused');
+        },
+        destroy: async () => {
+          destroyedIds.push(`${cId}:${sId}`);
+        },
+      };
+      return doc;
+    });
+    const h1 = cache.acquire('c1', 's1');
+    const h2 = cache.acquire('c1', 's2');
+    const h3 = cache.acquire('c2', 's3');
+    await Promise.all([h1.promise, h2.promise, h3.promise]);
+    // All 3 are in use (refCount=1) -> none may be destroyed even though maxEntries=2!
+    expect(destroyedIds).toEqual([]);
+    expect(cache.size).toBe(3);
+
+    // Releasing h1 drops refCount to 0 -> immediately evicted & destroyed because size > maxEntries
+    h1.release();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(destroyedIds).toEqual(['c1:s1']);
+    expect(cache.size).toBe(2);
+
+    // Switching away from course c1 marks c1:s2 for deferred destruction until its consumer releases
+    cache.releaseCourse('c1');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(destroyedIds).toEqual(['c1:s1']); // still held by h2!
+    h2.release();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(destroyedIds).toEqual(['c1:s1', 'c1:s2']);
+
+    // Release h3 then clear c2
+    h3.release();
+    cache.releaseCourse('c2');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(destroyedIds).toEqual(['c1:s1', 'c1:s2', 'c2:s3']);
+
+    // P2-2: cancelAndAwaitRenderTask waits until previous task fully settles before returning
+    const events: string[] = [];
+    let rejectPrev!: (e: Error) => void;
+    const prevTask: PdfRenderTask = {
+      cancel: () => {
+        events.push('cancel-called');
+        setTimeout(() => {
+          events.push('prev-settled');
+          rejectPrev(
+            Object.assign(new Error('cancelled'), { name: 'RenderingCancelledException' }),
+          );
+        }, 15);
+      },
+      promise: new Promise<void>((_res, rej) => {
+        rejectPrev = rej;
+      }),
+    };
+    const taskRef: { current: PdfRenderTask | null } = { current: prevTask };
+    await cancelAndAwaitRenderTask(taskRef);
+    events.push('next-render-start');
+    expect(events).toEqual(['cancel-called', 'prev-settled', 'next-render-start']);
+    expect(taskRef.current).toBeNull();
   });
 });

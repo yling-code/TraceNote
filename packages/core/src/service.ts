@@ -383,8 +383,7 @@ export class CourseNotesService {
 
   async testConnection(input: {
     target: 'llm' | 'vlm';
-    draft?: Partial<ProviderConfig> & { pdftoppmPath?: string };
-    pdftoppmPath?: string;
+    draft?: Partial<ProviderConfig>;
     timeoutMs?: number;
   }): Promise<ModelConnectionTestResult> {
     this.assertWritable();
@@ -395,7 +394,6 @@ export class CourseNotesService {
     return testModelConnection({
       target: input.target,
       draft: input.draft,
-      pdftoppmPath: input.pdftoppmPath,
       timeoutMs: input.timeoutMs,
       savedConfig,
     });
@@ -1470,26 +1468,38 @@ export class CourseNotesService {
     if (!question) throw new NotFoundError(`题目不存在：${questionId}`);
     const chapter = chapters.find((c) => c.id === question.chapterId);
 
-    const pdfCite = question.citations.find((c) => c.kind === 'pdf' && typeof c.page === 'number');
-    const pdfSourceId = pdfCite?.sourceId ?? chapter?.pdfSourceId;
-    const pdfSource = pdfSourceId
-      ? course.sources.find((s) => s.id === pdfSourceId && s.kind === 'pdf')
-      : undefined;
-    const pdfPageInfo =
-      pdfSource && pdfCite?.page
-        ? {
-            pdfPath: this.store.resolveCourseSubpath(courseId, pdfSource.relativePath),
-            sourceId: pdfSource.id,
-            page: pdfCite.page,
-          }
-        : undefined;
+    // P2-4: Collect all unique cited PDF pages (up to 4) for cross-page figure problems
+    const pdfPageInfos: Array<{ pdfPath: string; sourceId: string; page: number }> = [];
+    const seenPdfPage = new Set<string>();
+    const citedSegmentIds: string[] = [];
+    for (const c of question.citations) {
+      if (c.segmentId) citedSegmentIds.push(c.segmentId);
+      if (c.kind !== 'pdf' || typeof c.page !== 'number') continue;
+      const sid = c.sourceId ?? chapter?.pdfSourceId;
+      if (!sid) continue;
+      const src = course.sources.find((s) => s.id === sid && s.kind === 'pdf');
+      if (!src) continue;
+      const key = `${src.id}:${c.page}`;
+      if (seenPdfPage.has(key)) continue;
+      seenPdfPage.add(key);
+      pdfPageInfos.push({
+        pdfPath: this.store.resolveCourseSubpath(courseId, src.relativePath),
+        sourceId: src.id,
+        page: c.page,
+      });
+      if (pdfPageInfos.length >= 4) break;
+    }
+    const pdfPageInfo = pdfPageInfos[0];
 
-    // Hydrate page text context for better text-mode solving
+    // Hydrate page text context across all cited pages for better solving accuracy
     let pageTextContext = '';
     if (chapter) {
       const { segMap } = await this.loadHydratedCourseSegments(course);
-      if (pdfCite?.segmentId && segMap.get(pdfCite.segmentId)?.text.trim()) {
-        pageTextContext = segMap.get(pdfCite.segmentId)!.text;
+      const citedTexts = [...new Set(citedSegmentIds)]
+        .map((id) => segMap.get(id)?.text.trim() ?? '')
+        .filter(Boolean);
+      if (citedTexts.length > 0) {
+        pageTextContext = citedTexts.join('\n\n');
       } else {
         pageTextContext = chapter.pdfSegmentIds
           .map((id) => segMap.get(id)?.text.trim() ?? '')
@@ -1536,6 +1546,7 @@ export class CourseNotesService {
       includeDiagram: options.includeDiagram ?? true,
       pageTextContext,
       pdfPageInfo,
+      pdfPageInfos,
       llm,
       vlm,
       hasPdftoppm,
@@ -1626,26 +1637,54 @@ export class CourseNotesService {
       }
     }
 
-    await this.store.mutateQuestionOverrides(courseId, (ovMap) => {
+    const nextAnswer = patch.answer !== undefined ? patch.answer.trim() : undefined;
+    const nextExplanation = patch.explanation !== undefined ? patch.explanation.trim() : undefined;
+    const answerChanged = nextAnswer !== undefined && nextAnswer !== question.answer.trim();
+    const explanationChanged =
+      nextExplanation !== undefined && nextExplanation !== question.explanation.trim();
+    const didEditAnswerOrExplanation = answerChanged || explanationChanged;
+
+    const orphanedImageIds = await this.store.mutateQuestionOverrides(courseId, (ovMap) => {
       const prev = ovMap[question.id];
+      const prevImageIds = prev?.userImageIds ?? question.userImageIds ?? [];
+      const nextImageIds =
+        patch.userImageIds !== undefined ? [...new Set(patch.userImageIds)] : undefined;
       ovMap[question.id] = {
         ...prev,
         questionId: question.id,
         chapterId: question.chapterId,
         dedupeHash: question.dedupeHash,
-        ...(patch.answer !== undefined ? { answer: patch.answer.trim() } : {}),
-        ...(patch.explanation !== undefined ? { explanation: patch.explanation.trim() } : {}),
+        ...(answerChanged ? { answer: nextAnswer } : {}),
+        ...(explanationChanged ? { explanation: nextExplanation } : {}),
         ...(sanitizedDiagram !== undefined ? { diagram: sanitizedDiagram } : {}),
         ...(patch.userNote !== undefined ? { userNote: patch.userNote.trim() } : {}),
-        ...(patch.userImageIds !== undefined
-          ? { userImageIds: [...new Set(patch.userImageIds)] }
+        ...(nextImageIds !== undefined ? { userImageIds: nextImageIds } : {}),
+        ...(didEditAnswerOrExplanation
+          ? {
+              answerStatus: 'user_edited' as const,
+              answerInferred: false,
+              confidence: 'high' as const,
+            }
           : {}),
-        answerStatus: 'user_edited',
-        answerInferred: false,
-        confidence: 'high',
         updatedAt: new Date().toISOString(),
       };
+
+      if (!nextImageIds) return [] as string[];
+      const stillReferenced = new Set<string>(nextImageIds);
+      for (const [k, entry] of Object.entries(ovMap)) {
+        if (k === question.id) continue;
+        for (const imgId of entry.userImageIds ?? []) stillReferenced.add(imgId);
+      }
+      return prevImageIds.filter((id) => !stillReferenced.has(id));
     });
+
+    if (orphanedImageIds.length > 0) {
+      await Promise.all(
+        orphanedImageIds.map((imgId) =>
+          this.store.deleteQuestionImage(courseId, imgId).catch(() => undefined),
+        ),
+      );
+    }
 
     await this.refreshAnkiCardsAndCourseStats(courseId);
     return (await this.getCourseQuestions(courseId, { chapterId: question.chapterId })).find(
@@ -1664,17 +1703,38 @@ export class CourseNotesService {
     const question = questions.find((q) => q.id === questionId);
     if (!question) throw new NotFoundError(`题目不存在：${questionId}`);
 
-    await this.store.mutateQuestionOverrides(courseId, (ovMap) => {
-      delete ovMap[question.id];
+    const orphanedImageIds = await this.store.mutateQuestionOverrides(courseId, (ovMap) => {
+      const removedIds = new Set<string>();
+      const collectAndDelete = (key: string) => {
+        const entry = ovMap[key];
+        if (!entry) return;
+        for (const imgId of entry.userImageIds ?? []) removedIds.add(imgId);
+        delete ovMap[key];
+      };
+      collectAndDelete(question.id);
       for (const [key, entry] of Object.entries(ovMap)) {
         if (
           entry.questionId === question.id ||
           (question.dedupeHash && entry.dedupeHash === question.dedupeHash)
         ) {
-          delete ovMap[key];
+          collectAndDelete(key);
         }
       }
+      if (!removedIds.size) return [] as string[];
+      const stillReferenced = new Set<string>();
+      for (const entry of Object.values(ovMap)) {
+        for (const imgId of entry.userImageIds ?? []) stillReferenced.add(imgId);
+      }
+      return [...removedIds].filter((id) => !stillReferenced.has(id));
     });
+
+    if (orphanedImageIds.length > 0) {
+      await Promise.all(
+        orphanedImageIds.map((imgId) =>
+          this.store.deleteQuestionImage(courseId, imgId).catch(() => undefined),
+        ),
+      );
+    }
 
     await this.refreshAnkiCardsAndCourseStats(courseId);
     return (await this.getCourseQuestions(courseId, { chapterId: question.chapterId })).find(

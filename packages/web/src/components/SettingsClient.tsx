@@ -103,7 +103,6 @@ export function SettingsClient({
         body: JSON.stringify({
           target,
           draft: draftCfg,
-          pdftoppmPath: pdftoppmPath.trim() || undefined,
         }),
       });
       const data = (await res.json()) as ConnectionTestViewResult & { error?: string };

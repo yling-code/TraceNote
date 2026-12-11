@@ -1,75 +1,19 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import {
+  acquirePdfDocument,
+  cancelAndAwaitRenderTask,
+  getCachedPdfDocument,
+  releaseCoursePdfDocuments,
+  type CachedPdfDocProxy,
+  type PdfPageProxy,
+  type PdfRenderTask,
+} from '@/lib/pdf-doc-cache';
 import { IconPage, IconZoom } from './BrandIcons';
 
-type PdfViewport = { width: number; height: number };
-type PdfPageProxy = {
-  getViewport: (p: { scale: number }) => PdfViewport;
-  render: (p: { canvasContext: CanvasRenderingContext2D; viewport: PdfViewport }) => {
-    cancel: () => void;
-    promise: Promise<void>;
-  };
-};
-export type CachedPdfDocProxy = {
-  numPages: number;
-  getPage: (n: number) => Promise<PdfPageProxy>;
-  destroy: () => Promise<void>;
-};
-
-const MAX_CACHED_PDF_DOCS = 8;
-
-/**
- * Module-level cache of PDFDocumentProxy promises keyed by `${courseId}:${sourceId}`
- * (with HTTP 206 byte-range chunking enabled so 200 MB+ textbooks render single pages on demand).
- */
-const pdfDocumentCache = new Map<string, Promise<CachedPdfDocProxy>>();
-
-export function getCachedPdfDocument(
-  courseId: string,
-  sourceId: string,
-): Promise<CachedPdfDocProxy> {
-  const key = `${courseId}:${sourceId}`;
-  const hit = pdfDocumentCache.get(key);
-  if (hit) {
-    // Refresh insertion order for simple LRU eviction
-    pdfDocumentCache.delete(key);
-    pdfDocumentCache.set(key, hit);
-    return hit;
-  }
-
-  const loadingPromise = (async () => {
-    const pdfjs = await import('pdfjs-dist');
-    pdfjs.GlobalWorkerOptions.workerSrc = '/pdfjs/pdf.worker.min.mjs';
-    const doc = (await pdfjs.getDocument({
-      url: `/api/courses/${encodeURIComponent(courseId)}/files/${encodeURIComponent(sourceId)}`,
-      cMapUrl: '/pdfjs/cmaps/',
-      cMapPacked: true,
-      disableAutoFetch: true,
-      disableStream: false,
-      rangeChunkSize: 262144,
-    }).promise) as unknown as CachedPdfDocProxy;
-    return doc;
-  })();
-
-  loadingPromise.catch(() => {
-    if (pdfDocumentCache.get(key) === loadingPromise) {
-      pdfDocumentCache.delete(key);
-    }
-  });
-
-  if (pdfDocumentCache.size >= MAX_CACHED_PDF_DOCS) {
-    const oldestKey = pdfDocumentCache.keys().next().value;
-    if (oldestKey) {
-      const evicted = pdfDocumentCache.get(oldestKey);
-      pdfDocumentCache.delete(oldestKey);
-      void evicted?.then((d) => d.destroy()).catch(() => undefined);
-    }
-  }
-
-  pdfDocumentCache.set(key, loadingPromise);
-  return loadingPromise;
-}
+export { acquirePdfDocument, getCachedPdfDocument, releaseCoursePdfDocuments };
+export type { CachedPdfDocProxy };
 
 export function MediaLightbox({
   title,
@@ -154,11 +98,14 @@ export function PdfPageInlinePreview({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inlineCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lightboxCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const inlineTaskRef = useRef<PdfRenderTask | null>(null);
+  const lightboxTaskRef = useRef<PdfRenderTask | null>(null);
 
   const [inView, setInView] = useState(false);
   const [numPages, setNumPages] = useState(0);
   const [rendering, setRendering] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [lightboxError, setLightboxError] = useState<string | null>(null);
 
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxPage, setLightboxPage] = useState(page);
@@ -189,22 +136,29 @@ export function PdfPageInlinePreview({
     return () => obs.disconnect();
   }, [inView]);
 
-  // Render inline preview canvas
+  // Render inline preview canvas (ref-counted document + serialized canvas render task)
   useEffect(() => {
     if (!inView) return;
     let dead = false;
-    let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
+    const docHandle = acquirePdfDocument(courseId, sourceId);
     setRendering(true);
     setError(null);
 
     (async () => {
+      let pg: PdfPageProxy | null = null;
+      let currentTask: PdfRenderTask | null = null;
       try {
-        const doc = await getCachedPdfDocument(courseId, sourceId);
+        const doc = await docHandle.promise;
         if (dead) return;
         setNumPages(doc.numPages);
         const safePage = Math.min(Math.max(1, page), doc.numPages);
-        const pg = await doc.getPage(safePage);
+        pg = await doc.getPage(safePage);
         if (dead) return;
+
+        // P2-2: Always await prior render task cancellation before reusing the same canvas
+        await cancelAndAwaitRenderTask(inlineTaskRef);
+        if (dead) return;
+
         const canvas = inlineCanvasRef.current;
         if (!canvas) return;
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -214,20 +168,31 @@ export function PdfPageInlinePreview({
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        renderTask = pg.render({ canvasContext: ctx, viewport: vp });
-        await renderTask.promise;
+        currentTask = pg.render({ canvasContext: ctx, viewport: vp });
+        inlineTaskRef.current = currentTask;
+        await currentTask.promise;
         if (!dead) setRendering(false);
       } catch (err) {
         if ((err as { name?: string })?.name !== 'RenderingCancelledException' && !dead) {
           setError(`原页预览加载失败：${err instanceof Error ? err.message : String(err)}`);
           setRendering(false);
         }
+      } finally {
+        if (currentTask && inlineTaskRef.current === currentTask) {
+          inlineTaskRef.current = null;
+        }
+        try {
+          pg?.cleanup?.();
+        } catch {
+          /* ignore page cleanup errors */
+        }
       }
     })();
 
     return () => {
       dead = true;
-      renderTask?.cancel();
+      inlineTaskRef.current?.cancel();
+      docHandle.release();
     };
   }, [inView, courseId, sourceId, page]);
 
@@ -235,16 +200,24 @@ export function PdfPageInlinePreview({
   useEffect(() => {
     if (!lightboxOpen) return;
     let dead = false;
-    let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
+    const docHandle = acquirePdfDocument(courseId, sourceId);
+    setLightboxError(null);
 
     (async () => {
+      let pg: PdfPageProxy | null = null;
+      let currentTask: PdfRenderTask | null = null;
       try {
-        const doc = await getCachedPdfDocument(courseId, sourceId);
+        const doc = await docHandle.promise;
         if (dead) return;
         setNumPages(doc.numPages);
         const safePage = Math.min(Math.max(1, lightboxPage), doc.numPages);
-        const pg = await doc.getPage(safePage);
+        pg = await doc.getPage(safePage);
         if (dead) return;
+
+        // P2-2: Wait for previous lightbox render to fully settle on rapid zoom / page clicks
+        await cancelAndAwaitRenderTask(lightboxTaskRef);
+        if (dead) return;
+
         const canvas = lightboxCanvasRef.current;
         if (!canvas) return;
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -256,16 +229,29 @@ export function PdfPageInlinePreview({
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        renderTask = pg.render({ canvasContext: ctx, viewport: vp });
-        await renderTask.promise;
-      } catch {
-        /* ignore cancellation */
+        currentTask = pg.render({ canvasContext: ctx, viewport: vp });
+        lightboxTaskRef.current = currentTask;
+        await currentTask.promise;
+      } catch (err) {
+        if ((err as { name?: string })?.name !== 'RenderingCancelledException' && !dead) {
+          setLightboxError(`高清原页渲染失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      } finally {
+        if (currentTask && lightboxTaskRef.current === currentTask) {
+          lightboxTaskRef.current = null;
+        }
+        try {
+          pg?.cleanup?.();
+        } catch {
+          /* ignore page cleanup errors */
+        }
       }
     })();
 
     return () => {
       dead = true;
-      renderTask?.cancel();
+      lightboxTaskRef.current?.cancel();
+      docHandle.release();
     };
   }, [lightboxOpen, courseId, sourceId, lightboxPage, zoom]);
 
@@ -431,7 +417,13 @@ export function PdfPageInlinePreview({
             </>
           }
         >
-          <canvas ref={lightboxCanvasRef} className="lightbox-pdf-canvas" />
+          {lightboxError ? (
+            <div className="muted" style={{ padding: '20px 16px', color: 'var(--danger)' }}>
+              {lightboxError}
+            </div>
+          ) : (
+            <canvas ref={lightboxCanvasRef} className="lightbox-pdf-canvas" />
+          )}
         </MediaLightbox>
       )}
     </div>

@@ -9,8 +9,7 @@ export const MINIMAL_1X1_PNG_BASE64 =
 
 export interface ModelConnectionTestInput {
   target: 'llm' | 'vlm';
-  draft?: Partial<ProviderConfig> & { pdftoppmPath?: string };
-  pdftoppmPath?: string;
+  draft?: Partial<ProviderConfig>;
   savedConfig: AppConfig;
   timeoutMs?: number;
 }
@@ -54,45 +53,79 @@ function classifyNetworkErrorHint(err: unknown): string {
   return '无法连接到接口服务器，请检查网络连接、代理配置以及 Base URL 拼写（如 https://api.deepseek.com/v1）。';
 }
 
-function resolveApiKeyWithFallback(draftKey: string | undefined, savedKey: string): string {
-  const trimmed = draftKey?.trim() ?? '';
-  if (!trimmed || trimmed.includes('****')) return savedKey.trim();
-  return trimmed;
+function normalizeBaseUrlForCompare(raw?: string): string {
+  const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const u = new URL(trimmed);
+    const pathname = u.pathname.replace(/\/+$/, '');
+    return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${pathname}`;
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+function isValidHttpBaseUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 /**
- * Ping an LLM or VLM provider endpoint with minimal payload (falling back to stored unmasked key
- * when the draft key is blank or masked with `****`), returning latency and actionable Chinese hints.
+ * Ping an LLM or VLM provider endpoint with minimal payload.
+ * Security invariants:
+ * - Never executes caller-supplied binary paths (reads pdftoppmPath strictly from savedConfig).
+ * - Never sends a saved API key to a different baseUrl than the saved one (prevents key exfiltration).
  */
 export async function testModelConnection(
   input: ModelConnectionTestInput,
 ): Promise<ModelConnectionTestResult> {
   const { target, draft, savedConfig } = input;
-  const pdftoppmBinary =
-    input.pdftoppmPath?.trim() ||
-    draft?.pdftoppmPath?.trim() ||
-    savedConfig.pdftoppmPath?.trim() ||
-    'pdftoppm';
+  const pdftoppmBinary = savedConfig.pdftoppmPath?.trim() || 'pdftoppm';
 
   const pdftoppmAvailable =
     target === 'vlm' ? await checkPdftoppmAvailable(pdftoppmBinary) : undefined;
 
   let baseCfg: ProviderConfig | null = null;
-  let savedKey = '';
+  let savedOwner: ProviderConfig | null = null;
   if (target === 'llm') {
     baseCfg = savedConfig.llm;
-    savedKey = savedConfig.llm?.apiKey ?? '';
+    savedOwner = savedConfig.llm;
   } else {
     baseCfg = resolveEffectiveVlm(savedConfig);
-    savedKey =
-      savedConfig.vlm && savedConfig.vlm !== 'same'
-        ? savedConfig.vlm.apiKey
-        : (savedConfig.llm?.apiKey ?? '');
+    savedOwner = savedConfig.vlm && savedConfig.vlm !== 'same' ? savedConfig.vlm : savedConfig.llm;
   }
 
-  const baseUrl = (draft?.baseUrl ?? baseCfg?.baseUrl ?? '').trim().replace(/\/+$/, '');
+  const savedKey = savedOwner?.apiKey?.trim() ?? '';
+  const savedBaseUrl = (savedOwner?.baseUrl ?? '').trim().replace(/\/+$/, '');
+  const draftBaseUrlRaw = draft?.baseUrl?.trim() ?? '';
+  const baseUrl = (draftBaseUrlRaw || (baseCfg?.baseUrl ?? savedBaseUrl))
+    .trim()
+    .replace(/\/+$/, '');
   const model = (draft?.model ?? baseCfg?.model ?? '').trim();
-  const apiKey = resolveApiKeyWithFallback(draft?.apiKey, savedKey);
+
+  const draftKeyTrimmed = draft?.apiKey?.trim() ?? '';
+  const wantsSavedKeyFallback = !draftKeyTrimmed || draftKeyTrimmed.includes('****');
+  const savedBaseNorm = normalizeBaseUrlForCompare(savedBaseUrl);
+  const requestedBaseNorm = normalizeBaseUrlForCompare(baseUrl);
+  const baseUrlChanged =
+    Boolean(draftBaseUrlRaw) && (!savedBaseNorm || requestedBaseNorm !== savedBaseNorm);
+
+  if (wantsSavedKeyFallback && baseUrlChanged) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      model,
+      pdftoppmAvailable,
+      error: '接口地址已变更，请重新填写 API Key 后再测试',
+      hint: '出于安全原因，修改 Base URL 后不会自动复用已保存的 API Key，请手动输入新接口对应的 API Key 后重试。',
+    };
+  }
+
+  const apiKey = wantsSavedKeyFallback ? savedKey : draftKeyTrimmed;
 
   if (!baseUrl || !model || !apiKey) {
     const missing: string[] = [];
@@ -106,6 +139,17 @@ export async function testModelConnection(
       pdftoppmAvailable,
       error: `配置不完整（缺少 ${missing.join('、')}）`,
       hint: `请先填写完整的 ${missing.join('、')} 后再测试连接。`,
+    };
+  }
+
+  if (!isValidHttpBaseUrl(baseUrl)) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      model,
+      pdftoppmAvailable,
+      error: `无效 Base URL：${baseUrl}`,
+      hint: 'Base URL 必须以 http:// 或 https:// 开头（例如 https://api.deepseek.com/v1）。',
     };
   }
 

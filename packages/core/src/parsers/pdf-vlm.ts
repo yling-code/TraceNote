@@ -8,6 +8,19 @@ import { PDFTOPPM_MISSING_HINT } from '../types/constants.js';
 
 const execFileAsync = promisify(execFile);
 const NON_ASCII_RE = /[^\x20-\x7e]/;
+const ALLOWED_PDFTOPPM_BASENAME_RE = /^pdftoppm(?:\.exe)?$/i;
+
+/**
+ * Restricts executable paths to Poppler's `pdftoppm` / `pdftoppm.exe` binary name
+ * so arbitrary executables can never be spawned via config or API requests.
+ */
+export function isAllowedPdftoppmBinary(binaryPath: string): boolean {
+  const trimmed = binaryPath.trim();
+  if (!trimmed) return false;
+  const normalized = trimmed.replace(/\\/g, '/').replace(/\/+$/, '');
+  const base = path.posix.basename(normalized);
+  return ALLOWED_PDFTOPPM_BASENAME_RE.test(base);
+}
 
 export class PdftoppmMissingError extends Error {
   readonly hint = PDFTOPPM_MISSING_HINT;
@@ -18,6 +31,7 @@ export class PdftoppmMissingError extends Error {
 }
 
 export async function checkPdftoppmAvailable(binaryPath = 'pdftoppm'): Promise<boolean> {
+  if (!isAllowedPdftoppmBinary(binaryPath)) return false;
   try {
     await execFileAsync(binaryPath, ['-v'], { timeout: 5_000, windowsHide: true });
     return true;
@@ -57,6 +71,9 @@ export async function renderPdfPageToPng(
   options?: { binaryPath?: string; dpi?: number; signal?: AbortSignal; asciiTempRoot?: string },
 ): Promise<Buffer> {
   const binary = options?.binaryPath || 'pdftoppm';
+  if (!isAllowedPdftoppmBinary(binary)) {
+    throw new PdftoppmMissingError(binary);
+  }
   const dpi = options?.dpi ?? 150;
   const needsAsciiBridge =
     process.platform === 'win32' && (NON_ASCII_RE.test(pdfPath) || NON_ASCII_RE.test(os.tmpdir()));

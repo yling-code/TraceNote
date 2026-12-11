@@ -287,6 +287,101 @@ const assertSafeId = (id: string, label: string) => {
   if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) throw new ValidationError(`Invalid ${label}: ${id}`);
 };
 
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
+/**
+ * Sanitize an uploaded filename safely across Windows/macOS/Linux (P3-5):
+ * - Strips any directory path components and illegal characters
+ * - Neutralizes leading/trailing dots & spaces
+ * - Prefixes Windows reserved device names (`CON`, `NUL`, `PRN`, `AUX`, `COM1`-`COM9`, `LPT1`-`LPT9`)
+ */
+export function sanitizeRawFilename(filename: string): string {
+  const base = (filename.replace(/\\/g, '/').split('/').pop() ?? '').trim().replace(/[. ]+$/, '');
+  let cleaned = base
+    .replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_')
+    .replace(/^\.+/, '_')
+    .replace(/[. ]+$/, '');
+  if (!cleaned) cleaned = 'file';
+
+  const dotIdx = cleaned.indexOf('.');
+  const firstSegment = dotIdx >= 0 ? cleaned.slice(0, dotIdx) : cleaned;
+  if (WINDOWS_RESERVED_NAME_RE.test(firstSegment)) {
+    cleaned = `_${cleaned}`;
+  }
+
+  if (cleaned.length > 160) {
+    const ext = path.posix.extname(cleaned).slice(0, 16);
+    const stem = cleaned.slice(0, Math.max(1, 160 - ext.length));
+    cleaned = `${stem}${ext}`;
+  }
+  return cleaned;
+}
+
+interface ShortFileLockInfo {
+  token: string;
+  pid: number;
+  acquiredAt: string;
+}
+
+async function withFileLock<T>(
+  lockPath: string,
+  fn: () => Promise<T>,
+  opts?: { staleMs?: number; timeoutMs?: number },
+): Promise<T> {
+  const staleMs = opts?.staleMs ?? 15_000;
+  const timeoutMs = opts?.timeoutMs ?? 10_000;
+  const token = crypto.randomUUID();
+  const deadline = Date.now() + timeoutMs;
+  await fs.mkdir(path.dirname(lockPath), { recursive: true });
+
+  let acquired = false;
+  let attempt = 0;
+  while (!acquired) {
+    try {
+      const h = await fs.open(lockPath, 'wx');
+      try {
+        const info: ShortFileLockInfo = {
+          token,
+          pid: process.pid,
+          acquiredAt: new Date().toISOString(),
+        };
+        await h.writeFile(JSON.stringify(info), 'utf8');
+      } finally {
+        await h.close();
+      }
+      acquired = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      const existing = await readJsonIfExists<ShortFileLockInfo>(lockPath).catch(() => null);
+      const acquiredMs = existing ? Date.parse(existing.acquiredAt) : Number.NaN;
+      const isStale =
+        !existing ||
+        !isPidAlive(existing.pid) ||
+        Number.isNaN(acquiredMs) ||
+        Date.now() - acquiredMs > staleMs;
+      if (isStale) {
+        await fs.rm(lockPath, { force: true }).catch(() => undefined);
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`等待文件锁超时：${path.basename(lockPath)}`);
+      }
+      attempt++;
+      const backoff = Math.min(80, 15 * attempt) + Math.floor(Math.random() * 15);
+      await new Promise((r) => setTimeout(r, backoff));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    const current = await readJsonIfExists<ShortFileLockInfo>(lockPath).catch(() => null);
+    if (!current || current.token === token) {
+      await fs.rm(lockPath, { force: true }).catch(() => undefined);
+    }
+  }
+}
+
 export class FSStore {
   readonly dataDir: string;
   private readonly writeQueues = new Map<string, Promise<void>>();
@@ -318,14 +413,22 @@ export class FSStore {
   private enqueueWrite<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.writeQueues.get(key) ?? Promise.resolve();
     const run = prev.catch(() => undefined).then(fn);
-    this.writeQueues.set(
-      key,
-      run.then(
-        () => undefined,
-        () => undefined,
-      ),
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
     );
+    this.writeQueues.set(key, settled);
+    void settled.finally(() => {
+      if (this.writeQueues.get(key) === settled) {
+        this.writeQueues.delete(key);
+      }
+    });
     return run;
+  }
+
+  /** Exposed for tests verifying writeQueues cleans up idle keys without unbounded growth (P3-2). */
+  getActiveWriteQueueSize(): number {
+    return this.writeQueues.size;
   }
 
   private artifactPath(courseId: string, ...parts: string[]): string {
@@ -390,63 +493,110 @@ export class FSStore {
     });
   }
 
+  private async allocateRawRelativePath(
+    courseId: string,
+    filename: string,
+    allowOverwrite = false,
+  ): Promise<{ rel: string; destPath: string }> {
+    const safeName = sanitizeRawFilename(filename);
+    const baseRel = path.posix.join('raw', safeName);
+    const baseDest = this.resolveCourseSubpath(courseId, baseRel);
+    if (allowOverwrite) {
+      return { rel: baseRel, destPath: baseDest };
+    }
+    const exists = async (p: string) =>
+      fs.access(p).then(
+        () => true,
+        () => false,
+      );
+    if (!(await exists(baseDest))) {
+      return { rel: baseRel, destPath: baseDest };
+    }
+    const ext = path.posix.extname(safeName);
+    const stem = ext ? safeName.slice(0, -ext.length) : safeName;
+    for (let seq = 2; seq <= 1000; seq++) {
+      const candidateName = `${stem}_${seq}${ext}`;
+      const rel = path.posix.join('raw', candidateName);
+      const destPath = this.resolveCourseSubpath(courseId, rel);
+      if (!(await exists(destPath))) {
+        return { rel, destPath };
+      }
+    }
+    const fallbackName = `${stem}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const rel = path.posix.join('raw', fallbackName);
+    return { rel, destPath: this.resolveCourseSubpath(courseId, rel) };
+  }
+
   async writeRawFile(
     courseId: string,
     filename: string,
     content: Buffer | string,
+    opts?: { allowOverwrite?: boolean },
   ): Promise<string> {
-    const rel = path.posix.join('raw', filename.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_'));
-    await writeFileAtomic(this.resolveCourseSubpath(courseId, rel), content);
-    return rel;
+    return this.enqueueWrite(`raw:${courseId}`, async () => {
+      const { rel, destPath } = await this.allocateRawRelativePath(
+        courseId,
+        filename,
+        opts?.allowOverwrite ?? false,
+      );
+      await writeFileAtomic(destPath, content);
+      return rel;
+    });
   }
 
   /**
    * Stream-import a file on disk into `raw/` without buffering it in memory.
    * When `opts.move` is true, moves via O(1) rename on the same drive and transparently
    * falls back to streaming copy + unlink on cross-device (EXDEV) volumes.
+   * Prevents collisions across distinct filenames that sanitize identically and avoids Windows reserved names (P3-5).
    */
   async importRawFileFromPath(
     courseId: string,
     filename: string,
     srcPath: string,
-    opts?: { move?: boolean; byteSize?: number; sha256?: string },
+    opts?: { move?: boolean; byteSize?: number; sha256?: string; allowOverwrite?: boolean },
   ): Promise<{ relativePath: string; byteSize: number; sha256: string }> {
-    const rel = path.posix.join('raw', filename.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_'));
-    const destPath = this.resolveCourseSubpath(courseId, rel);
-    await fs.mkdir(path.dirname(destPath), { recursive: true });
+    return this.enqueueWrite(`raw:${courseId}`, async () => {
+      const { rel, destPath } = await this.allocateRawRelativePath(
+        courseId,
+        filename,
+        opts?.allowOverwrite ?? false,
+      );
+      await fs.mkdir(path.dirname(destPath), { recursive: true });
 
-    let byteSize = opts?.byteSize;
-    let sha256 = opts?.sha256;
-    if (byteSize === undefined || !sha256) {
-      const stats = await sha256File(srcPath);
-      byteSize = stats.byteSize;
-      sha256 = stats.sha256;
-    }
+      let byteSize = opts?.byteSize;
+      let sha256 = opts?.sha256;
+      if (byteSize === undefined || !sha256) {
+        const stats = await sha256File(srcPath);
+        byteSize = stats.byteSize;
+        sha256 = stats.sha256;
+      }
 
-    if (opts?.move) {
-      try {
-        await fs.rename(srcPath, destPath);
-        return { relativePath: rel, byteSize, sha256 };
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'EACCES') {
-          throw err;
+      if (opts?.move) {
+        try {
+          await fs.rename(srcPath, destPath);
+          return { relativePath: rel, byteSize, sha256 };
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'EACCES') {
+            throw err;
+          }
         }
       }
-    }
 
-    const tmpDest = `${destPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    try {
-      await pipeline(createReadStream(srcPath), createWriteStream(tmpDest));
-      await fs.rename(tmpDest, destPath);
-    } catch (err) {
-      await fs.rm(tmpDest, { force: true }).catch(() => undefined);
-      throw err;
-    }
-    if (opts?.move) {
-      await fs.rm(srcPath, { force: true }).catch(() => undefined);
-    }
-    return { relativePath: rel, byteSize, sha256 };
+      const tmpDest = `${destPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      try {
+        await pipeline(createReadStream(srcPath), createWriteStream(tmpDest));
+        await fs.rename(tmpDest, destPath);
+      } catch (err) {
+        await fs.rm(tmpDest, { force: true }).catch(() => undefined);
+        throw err;
+      }
+      if (opts?.move) {
+        await fs.rm(srcPath, { force: true }).catch(() => undefined);
+      }
+      return { relativePath: rel, byteSize, sha256 };
+    });
   }
 
   saveParsedSegments = (cid: string, sid: string, segs: Segment[]) => {
@@ -646,19 +796,23 @@ export class FSStore {
     cid: string,
     fn: (overrides: Record<string, QuestionOverrideEntry>) => Promise<T> | T,
   ): Promise<T> {
-    return this.enqueueWrite(`question-overrides:${cid}`, async () => {
-      const existing = await this.loadQuestionOverrides(cid);
-      const copy: Record<string, QuestionOverrideEntry> = { ...existing };
-      const result = await fn(copy);
-      const art = QuestionOverridesArtifactSchema.parse({
-        schemaVersion: SCHEMA_VERSION,
-        courseId: cid,
-        updatedAt: new Date().toISOString(),
-        overrides: copy,
-      });
-      await writeJsonAtomic(this.questionOverridesPath(cid), art);
-      return result;
-    });
+    const targetPath = this.questionOverridesPath(cid);
+    const lockPath = `${targetPath}.lock`;
+    return this.enqueueWrite(`question-overrides:${cid}`, () =>
+      withFileLock(lockPath, async () => {
+        const existing = await this.loadQuestionOverrides(cid);
+        const copy: Record<string, QuestionOverrideEntry> = { ...existing };
+        const result = await fn(copy);
+        const art = QuestionOverridesArtifactSchema.parse({
+          schemaVersion: SCHEMA_VERSION,
+          courseId: cid,
+          updatedAt: new Date().toISOString(),
+          overrides: copy,
+        });
+        await writeJsonAtomic(targetPath, art);
+        return result;
+      }),
+    );
   }
 
   resolveQuestionImagePath(cid: string, imageId: string): string {
@@ -670,6 +824,11 @@ export class FSStore {
     const fullPath = this.resolveQuestionImagePath(cid, imageId);
     await writeFileAtomic(fullPath, bytes);
     return fullPath;
+  }
+
+  async deleteQuestionImage(cid: string, imageId: string): Promise<void> {
+    const fullPath = this.resolveQuestionImagePath(cid, imageId);
+    await fs.rm(fullPath, { force: true });
   }
 
   async saveExportFile(

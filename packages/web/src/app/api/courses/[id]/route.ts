@@ -10,9 +10,9 @@ import {
 import {
   ensureBootstrapped,
   getService,
+  guardMutationRequest,
   isReadOnlyDemoMode,
   jsonError,
-  readonlyDemoForbidden,
 } from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
@@ -70,7 +70,7 @@ export async function GET(req: Request, ctx: Ctx): Promise<NextResponse> {
 }
 
 export async function PATCH(req: Request, ctx: Ctx): Promise<NextResponse> {
-  const blocked = readonlyDemoForbidden();
+  const blocked = guardMutationRequest(req, { contentType: 'json' });
   if (blocked) return blocked;
   try {
     const { id } = await ctx.params;
@@ -85,8 +85,8 @@ export async function PATCH(req: Request, ctx: Ctx): Promise<NextResponse> {
   }
 }
 
-export async function DELETE(_req: Request, ctx: Ctx): Promise<NextResponse> {
-  const blocked = readonlyDemoForbidden();
+export async function DELETE(req: Request, ctx: Ctx): Promise<NextResponse> {
+  const blocked = guardMutationRequest(req, { contentType: 'optional-json' });
   if (blocked) return blocked;
   try {
     const { id } = await ctx.params;
@@ -99,7 +99,7 @@ export async function DELETE(_req: Request, ctx: Ctx): Promise<NextResponse> {
 }
 
 export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
-  const blocked = readonlyDemoForbidden();
+  const blocked = guardMutationRequest(req, { contentType: 'json' });
   if (blocked) return blocked;
   try {
     const { id } = await ctx.params;

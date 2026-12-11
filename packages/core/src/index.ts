@@ -38,6 +38,7 @@ export {
   applyQuestionOverride,
   applyQuestionOverrides,
   buildQuestionOverrideHashIndex,
+  sanitizeRawFilename,
   sha256File,
   sha256Hex,
   newId,
@@ -47,6 +48,7 @@ export { ConfigStore, resolveEffectiveLlm, resolveEffectiveVlm } from './storage
 export { parsePdfFile, resolvePdfjsAssetUrls, type ParsedPdfResult } from './parsers/pdf-parser.js';
 export {
   checkPdftoppmAvailable,
+  isAllowedPdftoppmBinary,
   renderPdfPageToPng,
   PdftoppmMissingError,
 } from './parsers/pdf-vlm.js';
@@ -90,7 +92,9 @@ export {
   type ParsedProblemNumber,
 } from './pipeline/answer-key-extractor.js';
 export {
+  extractExplicitPlainTextAnswer,
   solveSingleQuestion,
+  type PdfPageRenderTarget,
   type QuestionSolveMode,
   type SolveSingleQuestionParams,
   type SolveSingleQuestionResult,

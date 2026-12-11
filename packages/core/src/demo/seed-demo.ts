@@ -45,8 +45,12 @@ export async function seedDemoCourseIfNeeded(store: FSStore): Promise<Course> {
   const now = new Date().toISOString();
   const pdfBuf = buildSyntheticPdf(DEMO_PDF_SPEC);
   const srtBuf = Buffer.from(DEMO_TRANSCRIPT_SRT, 'utf8');
-  const pdfRel = await store.writeRawFile(DEMO_COURSE_ID, 'calculus-handout.pdf', pdfBuf);
-  const srtRel = await store.writeRawFile(DEMO_COURSE_ID, 'calculus-lecture.srt', srtBuf);
+  const pdfRel = await store.writeRawFile(DEMO_COURSE_ID, 'calculus-handout.pdf', pdfBuf, {
+    allowOverwrite: true,
+  });
+  const srtRel = await store.writeRawFile(DEMO_COURSE_ID, 'calculus-lecture.srt', srtBuf, {
+    allowOverwrite: true,
+  });
 
   const pdfSid = 'src_demo_pdf',
     srtSid = 'src_demo_srt';

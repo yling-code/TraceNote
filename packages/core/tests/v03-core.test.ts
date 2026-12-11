@@ -4,12 +4,14 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CourseNotesService,
+  FSStore,
   MINIMAL_1X1_PNG_BASE64,
   QuestionSchema,
   applyQuestionOverride,
   buildAnkiCards,
   buildSyntheticPdf,
   chapterizeCourse,
+  checkPdftoppmAvailable,
   computeExerciseBatchInputHash,
   computeQuestionDedupeHash,
   detectFigureQuestion,
@@ -17,11 +19,14 @@ import {
   exportMistakeBookToMarkdown,
   extractAnswerKeyEntriesFromPages,
   extractExerciseBatch,
+  extractExplicitPlainTextAnswer,
+  isAllowedPdftoppmBinary,
   matchAndBackfillQuestions,
   parseProblemNumber,
   resolveEffectiveExerciseSolveMode,
   resolveQuestionAnswerStatus,
   sanitizeDiagramSvg,
+  sanitizeRawFilename,
   sha256Hex,
   solveSingleQuestion,
   splitExercisePagesIntoBatches,
@@ -1241,5 +1246,447 @@ describe('v0.3.0 Core Engine: Diagrams, Solve Modes, Answer Key Backfill, Overri
       const vlmCalls2 = callsRun2.filter((l) => l.includes('"kind":"vlm"')).length;
       expect(vlmCalls2).toBe(0);
     }
+  });
+
+  it('guards final-audit regressions P1-1, P1-2, P1-3, P2-1, P2-4, P2-5, P3-2, P3-3, and P3-5 in core', async () => {
+    const dir = await mkTmp();
+    const dataDir = path.join(dir, 'data');
+    const svc = new CourseNotesService({ dataDir });
+
+    // P1-1: Never exfiltrate saved API key to a changed draft.baseUrl & restrict pdftoppm binary name
+    await svc.saveConfig({
+      llm: {
+        preset: 'deepseek',
+        baseUrl: 'https://api.deepseek.com/v1',
+        apiKey: 'sk-super-secret-saved-9999',
+        model: 'deepseek-chat',
+        supportsVision: false,
+        jsonMode: 'json_object',
+        maxOutputTokens: 6144,
+        timeoutMs: 10_000,
+        concurrency: 2,
+        pricing: {
+          inputPerMTok: 2,
+          outputPerMTok: 8,
+          imagePerPage: 0,
+          currency: 'CNY',
+          charsPerToken: 1.6,
+        },
+      },
+      vlm: 'same',
+    });
+    const savedCfg = await svc.getConfig();
+    const origFetch = globalThis.fetch;
+    let fetchCalled = false;
+    try {
+      globalThis.fetch = (async () => {
+        fetchCalled = true;
+        return new Response(JSON.stringify({ model: 'x' }), { status: 200 });
+      }) as typeof fetch;
+
+      const exfilAttempt = await testModelConnection({
+        target: 'llm',
+        draft: {
+          baseUrl: 'https://evil.example/v1',
+          model: 'x',
+          apiKey: 'sk-****9999',
+        },
+        savedConfig: savedCfg,
+      });
+      expect(exfilAttempt.ok).toBe(false);
+      expect(fetchCalled).toBe(false);
+      expect(exfilAttempt.error).toContain('重新填写');
+
+      const exfilBlankKey = await testModelConnection({
+        target: 'llm',
+        draft: {
+          baseUrl: 'https://evil.example/v1',
+          model: 'x',
+          apiKey: '',
+        },
+        savedConfig: savedCfg,
+      });
+      expect(exfilBlankKey.ok).toBe(false);
+      expect(fetchCalled).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    expect(isAllowedPdftoppmBinary('pdftoppm')).toBe(true);
+    expect(isAllowedPdftoppmBinary('C:\\poppler\\bin\\pdftoppm.exe')).toBe(true);
+    expect(isAllowedPdftoppmBinary('/usr/bin/pdftoppm')).toBe(true);
+    expect(isAllowedPdftoppmBinary('cmd.exe')).toBe(false);
+    expect(isAllowedPdftoppmBinary('C:\\Windows\\System32\\calc.exe')).toBe(false);
+    expect(isAllowedPdftoppmBinary('/bin/sh')).toBe(false);
+    expect(isAllowedPdftoppmBinary('pdftoppm.bat')).toBe(false);
+    expect(await checkPdftoppmAvailable('cmd.exe')).toBe(false);
+
+    // P1-2 & P3-3: Updating ONLY userNote/diagram must NOT mark pending/inferred as user_edited,
+    // and deleteQuestionOverride / image removal must delete orphaned question-images files
+    const exPdf = buildSyntheticPdf({
+      bookmarks: [{ title: '第一章 习题', page: 1, level: 0 }],
+      pages: [
+        {
+          lines: [
+            { text: '第一章 习题', size: 15, bold: true },
+            { text: '习题1-1 求 $x^2$ 导数。', size: 11 },
+          ],
+        },
+      ],
+    });
+    const akPdf = buildSyntheticPdf({
+      pages: [
+        {
+          lines: [
+            { text: '第一章 参考答案', size: 15, bold: true },
+            { text: '习题1-1 答案：$2x$。解析：幂函数求导。', size: 11 },
+          ],
+        },
+      ],
+    });
+    const c1 = await svc.createCourse({
+      title: 'P1-2 状态保持与图片清理测试',
+      files: [{ name: 'ex.pdf', buffer: exPdf, contentMode: 'exercise' }],
+    });
+    await svc.ingestCourse(c1.id);
+    await svc.startBuildJob(c1.id, {
+      exerciseSolveMode: 'extract_only',
+      useMock: true,
+      awaitCompletion: true,
+    });
+    const qPending = (await svc.getCourseQuestions(c1.id))[0]!;
+    expect(qPending.answerStatus).toBe('pending');
+
+    // Editing ONLY userNote (even with unchanged answer='' / explanation='') must keep status pending!
+    const noteOnlyQ = await svc.updateQuestionOverride(c1.id, qPending.id, {
+      answer: '',
+      explanation: '',
+      userNote: '先记个笔记，稍后等答案册回填',
+    });
+    expect(noteOnlyQ.answerStatus).toBe('pending');
+    expect(noteOnlyQ.userNote).toBe('先记个笔记，稍后等答案册回填');
+
+    // Upload two images, remove one via PATCH -> removed image file deleted from disk
+    const img1 = await svc.saveQuestionImage(c1.id, qPending.id, {
+      bytes: Buffer.from(MINIMAL_1X1_PNG_BASE64, 'base64'),
+      mimeType: 'image/png',
+    });
+    const img2 = await svc.saveQuestionImage(c1.id, qPending.id, {
+      bytes: Buffer.from(MINIMAL_1X1_PNG_BASE64, 'base64'),
+      mimeType: 'image/png',
+    });
+    const img1Path = svc.store.resolveQuestionImagePath(c1.id, img1.imageId);
+    const img2Path = svc.store.resolveQuestionImagePath(c1.id, img2.imageId);
+    await expect(fs.access(img1Path)).resolves.toBeUndefined();
+    await expect(fs.access(img2Path)).resolves.toBeUndefined();
+
+    const afterRemoveOne = await svc.updateQuestionOverride(c1.id, qPending.id, {
+      userImageIds: [img2.imageId],
+    });
+    expect(afterRemoveOne.answerStatus).toBe('pending');
+    await expect(fs.access(img1Path)).rejects.toThrow();
+    await expect(fs.access(img2Path)).resolves.toBeUndefined();
+
+    // Backfill STILL upgrades the pending question (because userNote didn't falsely lock user_edited!)
+    await svc.appendSourcesToCourse(c1.id, {
+      files: [{ name: 'ak.pdf', buffer: akPdf, contentMode: 'answer_key' }],
+    });
+    await svc.startBackfillAnswersJob(c1.id, { useMock: true, awaitCompletion: true });
+    const afterBackfill = (await svc.getCourseQuestions(c1.id))[0]!;
+    expect(afterBackfill.answerStatus).toBe('official');
+    expect(afterBackfill.answer).toContain('2x');
+    expect(afterBackfill.userNote).toBe('先记个笔记，稍后等答案册回填');
+
+    // deleteQuestionOverride cleans up remaining uploaded image file (P3-3)
+    await svc.deleteQuestionOverride(c1.id, qPending.id);
+    await expect(fs.access(img2Path)).rejects.toThrow();
+
+    // P1-3: Ambiguous chapterless question MUST abandon when answer key has multiple chapters' item 12,
+    // and score ties MUST also abandon!
+    const ambiguousEntries = await extractAnswerKeyEntriesFromPages({
+      pages: [
+        {
+          sourceId: 'src_ak',
+          sourceName: '答案册.pdf',
+          page: 1,
+          segmentId: 'seg_1',
+          text: ['第一章 极限', '12. 答案：1', '第二章 导数', '12. 答案：2'].join('\n'),
+        },
+      ],
+    });
+    const chapterlessCh: Chapter = {
+      id: 'ch_misc',
+      courseId: 'crs_amb',
+      index: 1, // Deliberately equals Chapter 1 to prove chapter.index is NOT abused!
+      title: '综合练习专题',
+      level: 0,
+      kind: 'exercise',
+      origin: 'pdf_outline',
+      pdfSegmentIds: [],
+      transcriptSegmentIds: [],
+      alignment: null,
+      charCount: 100,
+      warnings: [],
+    };
+    const qAmb: Question = {
+      id: 'q_amb_12',
+      courseId: 'crs_amb',
+      chapterId: chapterlessCh.id,
+      sourceNumber: '12.',
+      type: 'calculation',
+      difficulty: 'medium',
+      stem: '12. 求极限值。',
+      answer: '',
+      explanation: '',
+      answerStatus: 'pending',
+      citations: [],
+      inferred: false,
+      confidence: 'high',
+      dedupeHash: computeQuestionDedupeHash('12. 求极限值。'),
+    };
+    const ambRes = matchAndBackfillQuestions({
+      targets: [{ question: qAmb, chapter: chapterlessCh, effectiveStatus: 'pending' }],
+      entries: ambiguousEntries,
+    });
+    expect(ambRes.matchedCount).toBe(0);
+    expect(ambRes.remainingPendingCount).toBe(1);
+    expect(ambRes.updatedQuestionsById.size).toBe(0);
+
+    // Same-chapter tie (two calculation "12." entries in Chapter 1) MUST also abandon
+    const tiedEntries = await extractAnswerKeyEntriesFromPages({
+      pages: [
+        {
+          sourceId: 'src_ak2',
+          sourceName: '答案册.pdf',
+          page: 1,
+          segmentId: 'seg_t1',
+          text: ['第一章 习题', '12. 答案：100', '12. 答案：200'].join('\n'),
+        },
+      ],
+    });
+    const ch1Titled: Chapter = { ...chapterlessCh, title: '第一章 习题' };
+    const tieRes = matchAndBackfillQuestions({
+      targets: [{ question: qAmb, chapter: ch1Titled, effectiveStatus: 'pending' }],
+      entries: tiedEntries,
+    });
+    expect(tieRes.matchedCount).toBe(0);
+    expect(tieRes.remainingPendingCount).toBe(1);
+
+    // P2-1: Markdown export re-sanitizes raw SVG and uses dynamic fence for Mermaid containing ```
+    const unsafeMdQ: Question = {
+      ...qAmb,
+      id: 'q_md_xss',
+      answer: 'OK',
+      answerStatus: 'official',
+      diagram: {
+        kind: 'svg',
+        code: '<svg viewBox="0 0 100 100" onload="alert(1)"><script>alert(1)</script><rect x="0" y="0" width="50" height="50"/></svg>',
+        caption: '带XSS混入的SVG',
+      },
+    };
+    const pureEvilSvgQ: Question = {
+      ...qAmb,
+      id: 'q_md_evil',
+      answer: 'OK',
+      answerStatus: 'official',
+      diagram: {
+        kind: 'svg',
+        code: '<svg><script>alert(1)</script></svg>',
+        caption: '纯恶意SVG标题不应输出',
+      },
+    };
+    const fenceBreakQ: Question = {
+      ...qAmb,
+      id: 'q_md_fence',
+      answer: 'OK',
+      answerStatus: 'official',
+      diagram: {
+        kind: 'mermaid',
+        code: 'flowchart LR\n  A["包含 ``` 代码块"] --> B[完成]',
+        caption: '反引号测试',
+      },
+    };
+    const exportedMd = exportCourseNotesToMarkdown({
+      course: { title: '安全导出测试' },
+      chapters: [ch1Titled],
+      notesByChapterId: {},
+      questionsByChapterId: { [ch1Titled.id]: [unsafeMdQ, pureEvilSvgQ, fenceBreakQ] },
+    });
+    expect(exportedMd).not.toMatch(/<script|onload=/i);
+    expect(exportedMd).toContain('<rect');
+    expect(exportedMd).not.toContain('纯恶意SVG标题不应输出');
+    expect(exportedMd).toContain('````mermaid');
+    expect(exportedMd).toContain('\n````\n');
+
+    // P2-4 & P2-5: Cross-page multi-image vision solve + strict problem-number focus + strict plain-text fallback & real cost
+    const crossPageQ: Question = {
+      ...qAmb,
+      id: 'q_cross',
+      sourceNumber: '习题4-9',
+      stem: '如图所示，跨页给出电路结构与波形图，求稳态响应。',
+      citations: [
+        { kind: 'pdf', label: 'pdf:p5', sourceId: 'src_1', page: 5, confidence: 'high' },
+        { kind: 'pdf', label: 'pdf:p6', sourceId: 'src_1', page: 6, confidence: 'high' },
+      ],
+    };
+    const renderedPages: number[] = [];
+    let capturedVisionPrompt = '';
+    let capturedExtraBufsCount = 0;
+    let capturedPages: number[] = [];
+    const crossVlm: VLMProvider = {
+      modelName: 'vlm-multi',
+      async ocrPage(req) {
+        capturedVisionPrompt = req.prompt ?? '';
+        capturedExtraBufsCount = req.extraPngBuffers?.length ?? 0;
+        capturedPages = req.pages ?? [];
+        return {
+          text: JSON.stringify({
+            answer: '$y(t)=1-e^{-t}$',
+            explanation: '结合第5、6页图形求得。',
+          }),
+          model: 'vlm-multi',
+          finishReason: 'stop',
+          inputTokens: 2400,
+          outputTokens: 180,
+          estimatedCost: 0.0123,
+          currency: 'USD',
+        };
+      },
+    };
+    const crossRes = await solveSingleQuestion({
+      courseId: 'crs_1',
+      question: crossPageQ,
+      mode: 'vision',
+      pdfPageInfos: [
+        { pdfPath: 'book.pdf', sourceId: 'src_1', page: 5 },
+        { pdfPath: 'book.pdf', sourceId: 'src_1', page: 6 },
+      ],
+      llm: null,
+      vlm: crossVlm,
+      hasPdftoppm: true,
+      renderPdfPage: async (_p, page) => {
+        renderedPages.push(page);
+        return Buffer.from(MINIMAL_1X1_PNG_BASE64, 'base64');
+      },
+    });
+    expect(renderedPages).toEqual([5, 6]);
+    expect(capturedExtraBufsCount).toBe(1);
+    expect(capturedPages).toEqual([5, 6]);
+    expect(capturedVisionPrompt).toContain('习题4-9');
+    expect(capturedVisionPrompt).toContain('忽略同页上的其他题目');
+    expect(crossRes.usage.estimatedCost).toBe(0.0123);
+    expect(crossRes.usage.currency).toBe('USD');
+    expect(crossRes.usage.attempts).toBe(1);
+
+    // P2-5: Garbage plain text without explicit answer label MUST reject (not save garbage!)
+    expect(extractExplicitPlainTextAnswer('抱歉，图片模糊看不清楚，请上传高清原图。')).toBeNull();
+    expect(extractExplicitPlainTextAnswer('{"answer": "truncated...')).toBeNull();
+    expect(extractExplicitPlainTextAnswer('答案：B\n解析：由基尔霍夫定律可知。')).toEqual({
+      answer: 'B',
+      explanation: '由基尔霍夫定律可知。',
+    });
+
+    const garbageVlm: VLMProvider = {
+      modelName: 'vlm-garbage',
+      async ocrPage() {
+        return {
+          text: 'Sorry, the image is blurry and I cannot read this problem.',
+          model: 'vlm-garbage',
+          finishReason: 'stop',
+          inputTokens: 500,
+          outputTokens: 30,
+          estimatedCost: 0.002,
+          currency: 'CNY',
+        };
+      },
+    };
+    await expect(
+      solveSingleQuestion({
+        courseId: 'crs_1',
+        question: crossPageQ,
+        mode: 'vision',
+        pdfPageInfo: { pdfPath: 'book.pdf', sourceId: 'src_1', page: 5 },
+        llm: null,
+        vlm: garbageVlm,
+        hasPdftoppm: true,
+        renderPdfPage: async () => Buffer.from(MINIMAL_1X1_PNG_BASE64, 'base64'),
+      }),
+    ).rejects.toThrow(/单题视觉求解失败/);
+
+    const explicitPlainVlm: VLMProvider = {
+      modelName: 'vlm-plain-marked',
+      async ocrPage() {
+        return {
+          text: '最终答案：C\n解析：由伯德图高频斜率 -40 dB/dec 直接判定。',
+          model: 'vlm-plain-marked',
+          finishReason: 'stop',
+          inputTokens: 800,
+          outputTokens: 60,
+          estimatedCost: 0.0045,
+          currency: 'CNY',
+        };
+      },
+    };
+    const plainRes = await solveSingleQuestion({
+      courseId: 'crs_1',
+      question: crossPageQ,
+      mode: 'vision',
+      pdfPageInfo: { pdfPath: 'book.pdf', sourceId: 'src_1', page: 5 },
+      llm: null,
+      vlm: explicitPlainVlm,
+      hasPdftoppm: true,
+      renderPdfPage: async () => Buffer.from(MINIMAL_1X1_PNG_BASE64, 'base64'),
+    });
+    expect(plainRes.answer).toBe('C');
+    expect(plainRes.usage.attempts).toBe(2);
+    expect(plainRes.usage.estimatedCost).toBe(0.009);
+
+    // P3-2: Cross-process lockfile prevents lost updates across separate FSStore instances,
+    // and writeQueues auto-cleans settled keys
+    const storeA = new FSStore(dataDir);
+    const storeB = new FSStore(dataDir);
+    const lockCid = 'crs_lock_test';
+    await Promise.all([
+      storeA.mutateQuestionOverrides(lockCid, async (m) => {
+        await new Promise((r) => setTimeout(r, 30));
+        m['q_a'] = { questionId: 'q_a', userNote: 'from A', updatedAt: new Date().toISOString() };
+      }),
+      storeB.mutateQuestionOverrides(lockCid, async (m) => {
+        await new Promise((r) => setTimeout(r, 10));
+        m['q_b'] = { questionId: 'q_b', userNote: 'from B', updatedAt: new Date().toISOString() };
+      }),
+    ]);
+    const mergedOv = await storeA.loadQuestionOverrides(lockCid);
+    expect(mergedOv['q_a']?.userNote).toBe('from A');
+    expect(mergedOv['q_b']?.userNote).toBe('from B');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(storeA.getActiveWriteQueueSize()).toBe(0);
+    expect(storeB.getActiveWriteQueueSize()).toBe(0);
+
+    // P3-5: Windows reserved filenames & colliding sanitized names never overwrite each other
+    expect(sanitizeRawFilename('CON.pdf')).toBe('_CON.pdf');
+    expect(sanitizeRawFilename('nul')).toBe('_nul');
+    expect(sanitizeRawFilename('LPT1.txt')).toBe('_LPT1.txt');
+    expect(sanitizeRawFilename('../../evil.pdf')).toBe('evil.pdf');
+    expect(sanitizeRawFilename('report... ')).toBe('report');
+
+    const rawCid = 'crs_raw_collision';
+    const tmpFile1 = path.join(dir, 'src1.pdf');
+    const tmpFile2 = path.join(dir, 'src2.pdf');
+    await fs.writeFile(tmpFile1, Buffer.from('FILE_ONE_CONTENT'));
+    await fs.writeFile(tmpFile2, Buffer.from('FILE_TWO_CONTENT'));
+    const imp1 = await storeA.importRawFileFromPath(rawCid, 'a:b.pdf', tmpFile1, { move: false });
+    const imp2 = await storeA.importRawFileFromPath(rawCid, 'a?b.pdf', tmpFile2, { move: false });
+    expect(imp1.relativePath).toBe('raw/a_b.pdf');
+    expect(imp2.relativePath).toBe('raw/a_b_2.pdf');
+    expect(await fs.readFile(storeA.resolveCourseSubpath(rawCid, imp1.relativePath), 'utf8')).toBe(
+      'FILE_ONE_CONTENT',
+    );
+    expect(await fs.readFile(storeA.resolveCourseSubpath(rawCid, imp2.relativePath), 'utf8')).toBe(
+      'FILE_TWO_CONTENT',
+    );
+
+    const impCon = await storeA.importRawFileFromPath(rawCid, 'CON.pdf', tmpFile1, { move: false });
+    expect(impCon.relativePath).toBe('raw/_CON.pdf');
   });
 });

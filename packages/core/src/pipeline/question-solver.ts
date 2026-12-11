@@ -13,9 +13,14 @@ import {
 } from '../types/schemas.js';
 import { detectFigureQuestion } from '../utils/diagram-utils.js';
 import { repairAndParseJson } from '../utils/json-repair.js';
-import { splitAnswerAndExplanation } from './answer-key-extractor.js';
 
 export type QuestionSolveMode = 'auto' | 'text' | 'vision';
+
+export interface PdfPageRenderTarget {
+  pdfPath: string;
+  sourceId: string;
+  page: number;
+}
 
 export interface SolveSingleQuestionParams {
   courseId: string;
@@ -24,7 +29,10 @@ export interface SolveSingleQuestionParams {
   mode?: QuestionSolveMode;
   includeDiagram?: boolean;
   pageTextContext?: string;
-  pdfPageInfo?: { pdfPath: string; sourceId: string; page: number };
+  /** Primary PDF page citation (kept for backward compatibility). */
+  pdfPageInfo?: PdfPageRenderTarget;
+  /** All cited PDF pages in order for cross-page figure problems (P2-4). */
+  pdfPageInfos?: PdfPageRenderTarget[];
   llm: LLMProvider | null;
   vlm: VLMProvider | null;
   hasPdftoppm: boolean;
@@ -54,19 +62,114 @@ const TEXT_SOLVE_SYSTEM_PROMPT = [
   `5. ${DIAGRAM_PROMPT_GUIDANCE}`,
 ].join('\n');
 
+const EXPLICIT_ANSWER_INLINE_RE =
+  /^(?:[-*•>\s]*)(?:\*{1,2})?(?:【\s*(?:最终答案|参考答案|正确答案|标准答案|答案|答)\s*】|(?:最终答案|参考答案|正确答案|标准答案|答案|答)|(?:Final\s+)?Answer)(?:\*{1,2})?\s*[:：]\s*(.+)$/i;
+
+const EXPLICIT_ANSWER_HEADER_RE =
+  /^(?:[-*•>#\s]*)(?:\*{1,2})?(?:【\s*(?:最终答案|参考答案|正确答案|标准答案|答案|答)\s*】|(?:最终答案|参考答案|正确答案|标准答案|答案|答)|(?:Final\s+)?Answer)(?:\*{1,2})?\s*[:：]?\s*$/i;
+
+const EXPLICIT_EXPLANATION_RE =
+  /^(?:[-*•>#\s]*)(?:\*{1,2})?(?:【\s*(?:详细解析|解析|解答|解题步骤|推导过程|证明|解)\s*】|(?:详细解析|解析|解答|解题步骤|推导过程|证明|解)|(?:Solution|Explanation|Derivation))(?:\*{1,2})?\s*[:：]?\s*(.*)$/i;
+
+/**
+ * Strict plain-text fallback parser (P2-5):
+ * ONLY adopts non-JSON VLM text if it contains an explicit answer label (e.g. `答案：...` / `Answer: ...`).
+ * Rejects arbitrary prose, refusals, or truncated JSON fragments so garbage is never saved as an answer.
+ */
+export function extractExplicitPlainTextAnswer(
+  rawText: string,
+): { answer: string; explanation: string } | null {
+  const cleaned = rawText
+    .replace(/^```(?:json|markdown|text)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned || cleaned.startsWith('{') || /^"answer"\s*:/i.test(cleaned)) {
+    return null;
+  }
+
+  const lines = cleaned.split(/\r?\n/);
+  let answer = '';
+  let answerStartIdx = -1;
+  let answerEndIdx = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim();
+    if (!line) continue;
+    const inlineMatch = EXPLICIT_ANSWER_INLINE_RE.exec(line);
+    if (inlineMatch?.[1]?.trim()) {
+      answer = inlineMatch[1]!.trim();
+      answerStartIdx = i;
+      answerEndIdx = i;
+      break;
+    }
+    if (EXPLICIT_ANSWER_HEADER_RE.test(line)) {
+      const nextLines: string[] = [];
+      let j = i + 1;
+      for (; j < lines.length; j++) {
+        const nextLine = lines[j]!.trim();
+        if (!nextLine) {
+          if (nextLines.length > 0) break;
+          continue;
+        }
+        if (EXPLICIT_EXPLANATION_RE.test(nextLine)) break;
+        nextLines.push(nextLine);
+        if (nextLines.length >= 3) break;
+      }
+      if (nextLines.length > 0) {
+        answer = nextLines.join('\n').trim();
+        answerStartIdx = i;
+        answerEndIdx = j - 1;
+        break;
+      }
+    }
+  }
+
+  if (!answer || answer.startsWith('{') || /^["']?answer["']?\s*:/i.test(answer)) {
+    return null;
+  }
+
+  // Gather explanation from explicit section or remaining lines outside the answer marker
+  const expLines: string[] = [];
+  let inExpSection = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (i >= answerStartIdx && i <= answerEndIdx) continue;
+    const line = lines[i]!.trim();
+    if (!line) continue;
+    const expMatch = EXPLICIT_EXPLANATION_RE.exec(line);
+    if (expMatch) {
+      inExpSection = true;
+      if (expMatch[1]?.trim()) expLines.push(expMatch[1]!.trim());
+      continue;
+    }
+    if (inExpSection || i > answerEndIdx) {
+      expLines.push(line);
+    }
+  }
+
+  const explanation = expLines.join('\n').trim() || cleaned;
+  return { answer, explanation };
+}
+
 function buildQuestionPromptBody(params: {
   question: Question;
   chapterTitle?: string;
   pageTextContext?: string;
   includeDiagram: boolean;
-  visionPage?: number;
+  visionPages?: number[];
 }): string {
-  const { question, chapterTitle, pageTextContext, includeDiagram, visionPage } = params;
+  const { question, chapterTitle, pageTextContext, includeDiagram, visionPages } = params;
   const lines: string[] = [];
-  if (visionPage !== undefined) {
+  if (visionPages && visionPages.length > 0) {
+    const pageDesc =
+      visionPages.length === 1
+        ? `原书第 ${visionPages[0]} 页`
+        : `原书跨页：第 ${visionPages.join('、')} 页（共 ${visionPages.length} 张页面截图，按页码先后顺序附后）`;
     lines.push(
-      `# 单题看图求解（原书第 ${visionPage} 页）`,
+      `# 单题看图求解（${pageDesc}）`,
       '请结合所附原书页面截图中的插图、坐标、标注与公式，精准求解下方指定题目，并仅输出合法 JSON：{"answer":"最终答案","explanation":"完整推导步骤","diagram":可选}。',
+      question.sourceNumber
+        ? `【严格聚焦】整页截图可能包含多道相邻题目或无关插图。你必须**只求解题号「${question.sourceNumber}」且与下方题干完全匹配的这一道题**，忽略同页上的其他题目与图形。`
+        : '【严格聚焦】整页截图可能包含多道相邻题目或无关插图。你必须**只求解与下方题干完全匹配的这一道题**，忽略同页上的其他题目与图形。',
       '正文公式使用标准 LaTeX（$...$ / $$...$$），JSON 字符串反斜杠双写；严禁输出 ASCII 字符画。',
       includeDiagram ? DIAGRAM_PROMPT_GUIDANCE : '本次不要输出 diagram 字段（忽略 diagram）。',
     );
@@ -97,9 +200,16 @@ export async function solveSingleQuestion(
   const includeDiagram = params.includeDiagram !== false;
   const figInfo = detectFigureQuestion(params.question);
 
+  const resolvedPdfPages: PdfPageRenderTarget[] =
+    params.pdfPageInfos && params.pdfPageInfos.length > 0
+      ? params.pdfPageInfos
+      : params.pdfPageInfo
+        ? [params.pdfPageInfo]
+        : [];
+
   let solvedBy: QuestionSolvedBy;
   if (requestedMode === 'vision') {
-    if (!params.pdfPageInfo) {
+    if (resolvedPdfPages.length === 0) {
       throw new ValidationError('本题缺少原书 PDF 页码出处，无法使用看图重解。');
     }
     if (!params.vlm) {
@@ -112,7 +222,7 @@ export async function solveSingleQuestion(
   } else if (requestedMode === 'auto') {
     const canVision =
       figInfo.hasFigure &&
-      Boolean(params.pdfPageInfo) &&
+      resolvedPdfPages.length > 0 &&
       Boolean(params.vlm) &&
       (params.hasPdftoppm || Boolean(params.renderPdfPage));
     solvedBy = canVision ? 'vision' : 'text';
@@ -121,45 +231,65 @@ export async function solveSingleQuestion(
   }
 
   if (solvedBy === 'vision') {
-    const { pdfPath, sourceId, page } = params.pdfPageInfo!;
-    const pngBuffer = params.renderPdfPage
-      ? await params.renderPdfPage(pdfPath, page)
-      : await renderPdfPageToPng(pdfPath, page, {
-          binaryPath: params.pdftoppmPath,
-          signal: params.signal,
-        });
+    const renderOne = async (target: PdfPageRenderTarget): Promise<Buffer> =>
+      params.renderPdfPage
+        ? params.renderPdfPage(target.pdfPath, target.page)
+        : renderPdfPageToPng(target.pdfPath, target.page, {
+            binaryPath: params.pdftoppmPath,
+            signal: params.signal,
+          });
+
+    const pngBuffers: Buffer[] = [];
+    for (const target of resolvedPdfPages) {
+      pngBuffers.push(await renderOne(target));
+    }
+
+    const primaryPage = resolvedPdfPages[0]!;
+    const allPageNums = resolvedPdfPages.map((p) => p.page);
     const basePrompt = buildQuestionPromptBody({
       question: params.question,
       chapterTitle: params.chapter?.title,
       pageTextContext: params.pageTextContext,
       includeDiagram,
-      visionPage: page,
+      visionPages: allPageNums,
     });
 
     let totalIn = 0;
     let totalOut = 0;
+    let totalCost = 0;
+    let currency: Currency = 'CNY';
+    let attempts = 0;
     let lastError: unknown;
     let lastRawText = '';
+    let lastFinishReason = 'stop';
     let lastModel = params.vlm!.modelName;
 
     for (let attempt = 1; attempt <= 2; attempt++) {
+      attempts = attempt;
       const prompt =
         attempt === 1
           ? basePrompt
           : `${basePrompt}\n\n[重试提示] 上次输出解析失败（${String(lastError)}），请严格只输出一个完整闭合 JSON 对象 {"answer":"...","explanation":"..."}。`;
       const ocr = await params.vlm!.ocrPage({
-        pngBuffer,
-        page,
-        sourceId,
+        pngBuffer: pngBuffers[0]!,
+        ...(pngBuffers.length > 1 ? { extraPngBuffers: pngBuffers.slice(1) } : {}),
+        page: primaryPage.page,
+        pages: allPageNums,
+        sourceId: primaryPage.sourceId,
         prompt,
         signal: params.signal,
       });
       totalIn += ocr.inputTokens;
       totalOut += ocr.outputTokens;
+      if (typeof ocr.estimatedCost === 'number' && Number.isFinite(ocr.estimatedCost)) {
+        totalCost = Math.round((totalCost + ocr.estimatedCost) * 10000) / 10000;
+      }
+      if (ocr.currency) currency = ocr.currency;
       lastModel = ocr.model;
       lastRawText = ocr.text;
+      lastFinishReason = ocr.finishReason ?? 'stop';
 
-      if (ocr.finishReason === 'length') {
+      if (lastFinishReason === 'length') {
         lastError = new Error('视觉模型单题求解输出触发长度截断 (finish_reason=length)');
         continue;
       }
@@ -175,9 +305,9 @@ export async function solveSingleQuestion(
           usage: {
             inputTokens: totalIn,
             outputTokens: totalOut,
-            estimatedCost: 0,
-            currency: 'CNY',
-            attempts: attempt,
+            estimatedCost: totalCost,
+            currency,
+            attempts,
           },
         };
       } catch (err) {
@@ -185,25 +315,25 @@ export async function solveSingleQuestion(
       }
     }
 
-    // Graceful fallback if VLM returned non-JSON plain text answer without length truncation
+    // Strict plain-text fallback (P2-5): require explicit answer label and zero length truncation
     if (
-      lastRawText.trim().length >= 8 &&
+      lastFinishReason !== 'length' &&
       !(lastError instanceof Error && lastError.message.includes('finish_reason=length'))
     ) {
-      const split = splitAnswerAndExplanation(lastRawText);
-      if (split.answer.trim()) {
+      const explicit = extractExplicitPlainTextAnswer(lastRawText);
+      if (explicit) {
         return {
-          answer: split.answer.trim(),
-          explanation: split.explanation.trim() || lastRawText.trim(),
+          answer: explicit.answer,
+          explanation: explicit.explanation,
           diagram: undefined,
           solvedBy: 'vision',
           model: lastModel,
           usage: {
             inputTokens: totalIn,
             outputTokens: totalOut,
-            estimatedCost: 0,
-            currency: 'CNY',
-            attempts: 2,
+            estimatedCost: totalCost,
+            currency,
+            attempts,
           },
         };
       }

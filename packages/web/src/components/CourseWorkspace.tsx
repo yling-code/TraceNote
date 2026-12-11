@@ -14,6 +14,7 @@ import {
   type PageRange,
   type SourceContentMode,
 } from '@course-notes/core/shared';
+import { releaseCoursePdfDocuments } from '@/lib/pdf-doc-cache';
 import { extractFormulaIndexFromAnkiCards, filterTocGroups } from '@/lib/toc-search';
 import type { WebChapterDetail, WebCourseOverview, WebIngestResponse } from '@/lib/view-types';
 import { AnkiPanel } from './AnkiPanel';
@@ -120,6 +121,14 @@ export function CourseWorkspace({
   useEffect(() => {
     setOverview(initialOverview);
   }, [initialOverview]);
+
+  // P2-3: Release cached PDF documents when switching courses or leaving the workspace
+  useEffect(() => {
+    const activeCourseId = course.id;
+    return () => {
+      releaseCoursePdfDocuments(activeCourseId);
+    };
+  }, [course.id]);
 
   // Keep formula search index updated as chapter details load
   useEffect(() => {

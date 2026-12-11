@@ -1,14 +1,25 @@
 import { NextResponse } from 'next/server';
-import { getService, jsonError, readonlyDemoForbidden } from '@/lib/core-bridge';
+import { getService, guardMutationRequest, jsonError } from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 type Ctx = { params: Promise<{ id: string; questionId: string }> };
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_IMAGE_REQUEST_BYTES = 15 * 1024 * 1024;
 
 export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
-  const blocked = readonlyDemoForbidden();
+  const blocked = guardMutationRequest(req, { contentType: 'json-or-multipart' });
   if (blocked) return blocked;
+  const contentLengthHeader = req.headers.get('content-length')?.trim();
+  if (contentLengthHeader) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_REQUEST_BYTES) {
+      return NextResponse.json(
+        { error: '图片上传请求超过大小上限', code: 'FILE_TOO_LARGE' },
+        { status: 413 },
+      );
+    }
+  }
   try {
     const { id, questionId } = await ctx.params;
     let bytes: Buffer | null = null;

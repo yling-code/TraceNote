@@ -1,12 +1,12 @@
 import { NextResponse } from 'next/server';
 import type { Diagram } from '@course-notes/core/shared';
-import { getService, jsonError, readonlyDemoForbidden } from '@/lib/core-bridge';
+import { getService, guardMutationRequest, jsonError } from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 type Ctx = { params: Promise<{ id: string; questionId: string }> };
 
 export async function PATCH(req: Request, ctx: Ctx): Promise<NextResponse> {
-  const blocked = readonlyDemoForbidden();
+  const blocked = guardMutationRequest(req, { contentType: 'json' });
   if (blocked) return blocked;
   try {
     const { id, questionId } = await ctx.params;
@@ -30,8 +30,8 @@ export async function PATCH(req: Request, ctx: Ctx): Promise<NextResponse> {
   }
 }
 
-export async function DELETE(_req: Request, ctx: Ctx): Promise<NextResponse> {
-  const blocked = readonlyDemoForbidden();
+export async function DELETE(req: Request, ctx: Ctx): Promise<NextResponse> {
+  const blocked = guardMutationRequest(req, { contentType: 'optional-json' });
   if (blocked) return blocked;
   try {
     const { id, questionId } = await ctx.params;

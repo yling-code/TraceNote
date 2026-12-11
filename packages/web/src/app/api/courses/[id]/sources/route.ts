@@ -1,12 +1,12 @@
 import { NextResponse } from 'next/server';
-import { getService, jsonError, readonlyDemoForbidden } from '@/lib/core-bridge';
+import { getService, guardMutationRequest, jsonError } from '@/lib/core-bridge';
 import { parseCourseUploadRequest } from '@/lib/course-upload';
 
 export const dynamic = 'force-dynamic';
 type Ctx = { params: Promise<{ id: string }> };
 
 export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
-  const blocked = readonlyDemoForbidden();
+  const blocked = guardMutationRequest(req, { contentType: 'json-or-multipart' });
   if (blocked) return blocked;
   let cleanup: (() => Promise<void>) | undefined;
   try {

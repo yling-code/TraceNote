@@ -2,16 +2,13 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { resolvePdfPageWarning, type Source } from '@course-notes/core/shared';
+import {
+  cancelAndAwaitRenderTask,
+  type PdfPageProxy,
+  type PdfRenderTask,
+} from '@/lib/pdf-doc-cache';
 import { IconSidebar } from './BrandIcons';
 
-type PdfViewport = { width: number; height: number };
-type PdfPageProxy = {
-  getViewport: (p: { scale: number }) => PdfViewport;
-  render: (p: { canvasContext: CanvasRenderingContext2D; viewport: PdfViewport }) => {
-    cancel: () => void;
-    promise: Promise<void>;
-  };
-};
 type PdfDocProxy = {
   numPages: number;
   getPage: (n: number) => Promise<PdfPageProxy>;
@@ -49,7 +46,7 @@ export function PdfPane({
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const docRef = useRef<PdfDocProxy | null>(null);
-  const taskRef = useRef<{ cancel: () => void; promise: Promise<void> } | null>(null);
+  const taskRef = useRef<PdfRenderTask | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [scale, setScale] = useState(1);
   const [loading, setLoading] = useState(true);
@@ -105,9 +102,12 @@ export function PdfPane({
     const p = Math.min(Math.max(1, page), numPages);
     let dead = false;
     (async () => {
+      let pg: PdfPageProxy | null = null;
+      let task: PdfRenderTask | null = null;
       try {
-        taskRef.current?.cancel();
-        const pg = await doc.getPage(p);
+        await cancelAndAwaitRenderTask(taskRef);
+        if (dead) return;
+        pg = await doc.getPage(p);
         if (dead) return;
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const vp = pg.getViewport({ scale: scale * 1.4 });
@@ -119,12 +119,21 @@ export function PdfPane({
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        const task = pg.render({ canvasContext: ctx, viewport: vp });
+        task = pg.render({ canvasContext: ctx, viewport: vp });
         taskRef.current = task;
         await task.promise;
       } catch (e) {
         if ((e as { name?: string })?.name !== 'RenderingCancelledException' && !dead) {
           setError(`第 ${p} 页渲染失败：${String(e)}`);
+        }
+      } finally {
+        if (task && taskRef.current === task) {
+          taskRef.current = null;
+        }
+        try {
+          pg?.cleanup?.();
+        } catch {
+          /* ignore page cleanup errors */
         }
       }
     })();

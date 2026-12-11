@@ -2,9 +2,9 @@ import { NextResponse } from 'next/server';
 import {
   ensureBootstrapped,
   getService,
+  guardMutationRequest,
   isReadOnlyDemoMode,
   jsonError,
-  readonlyDemoForbidden,
 } from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
@@ -33,7 +33,7 @@ export async function GET(req: Request, ctx: Ctx): Promise<NextResponse> {
 }
 
 export async function PUT(req: Request, ctx: Ctx): Promise<NextResponse> {
-  const blocked = readonlyDemoForbidden();
+  const blocked = guardMutationRequest(req, { contentType: 'json' });
   if (blocked) return blocked;
   try {
     const { id } = await ctx.params;

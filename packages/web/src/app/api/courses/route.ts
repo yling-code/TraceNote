@@ -2,9 +2,9 @@ import { NextResponse } from 'next/server';
 import {
   ensureBootstrapped,
   getService,
+  guardMutationRequest,
   isReadOnlyDemoMode,
   jsonError,
-  readonlyDemoForbidden,
 } from '@/lib/core-bridge';
 import { parseCourseUploadRequest } from '@/lib/course-upload';
 
@@ -21,7 +21,7 @@ export async function GET(): Promise<NextResponse> {
 }
 
 export async function POST(req: Request): Promise<NextResponse> {
-  const blocked = readonlyDemoForbidden();
+  const blocked = guardMutationRequest(req, { contentType: 'json-or-multipart' });
   if (blocked) return blocked;
   let cleanup: (() => Promise<void>) | undefined;
   try {
