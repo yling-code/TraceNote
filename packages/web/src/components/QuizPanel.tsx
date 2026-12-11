@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   buildMasteryHashIndex,
+  detectFigureQuestion,
   filterQuestionsByMastery,
   getChapterGroupTitle,
   getChapterParentLabels,
@@ -45,18 +46,7 @@ const MASTERY_BADGE: Record<MasteryStatus, { label: string; cls: string }> = {
   wrong: { label: '错题', cls: 'tag tag-danger' },
 };
 
-const FIGURE_STEM_RE =
-  /(?:如图|下图|上图|图中|图示|所示|见图|附图|信号流图|方框图|结构图|电路图|根轨迹|伯德图|奈奎斯特图|对数频率特性|波形图|曲线图|示意图|坐标图|相平面|\[插图|Figure\s*\d|Fig\.\s*\d)/i;
-
-export function detectFigureQuestion(q: Pick<Question, 'stem' | 'citations'>): {
-  hasFigure: boolean;
-  pdfCitation: Citation | null;
-} {
-  const hasFigure = FIGURE_STEM_RE.test(q.stem);
-  const pdfCitation =
-    q.citations.find((c) => c.kind === 'pdf' && typeof c.page === 'number') ?? null;
-  return { hasFigure, pdfCitation };
-}
+export { detectFigureQuestion };
 
 function parseScopeValue(scope: string): { chapterId?: string; parentTitle?: string } {
   if (scope.startsWith('ch:')) return { chapterId: scope.slice(3) };

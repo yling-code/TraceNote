@@ -13,6 +13,13 @@ function parseBoolParam(val: string | null): boolean {
   return val === '1' || val?.toLowerCase() === 'true';
 }
 
+function encodeRfc5987(filename: string): string {
+  return encodeURIComponent(filename).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
 export async function GET(req: Request, ctx: Ctx): Promise<Response> {
   try {
     const { id } = await ctx.params;
@@ -31,14 +38,37 @@ export async function GET(req: Request, ctx: Ctx): Promise<Response> {
       rawFormat &&
       rawFormat !== 'anki-csv' &&
       rawFormat !== 'excel-csv' &&
-      rawFormat !== 'excel-xlsx'
+      rawFormat !== 'excel-xlsx' &&
+      rawFormat !== 'notes_md' &&
+      rawFormat !== 'mistakes_md'
     ) {
       return NextResponse.json(
-        { error: `不支持的导出格式：${rawFormat}（允许值：anki-csv | excel-csv | excel-xlsx）` },
+        {
+          error: `不支持的导出格式：${rawFormat}（允许值：anki-csv | excel-csv | excel-xlsx | notes_md | mistakes_md）`,
+        },
         { status: 400 },
       );
     }
     const format: ExportFormat = (rawFormat as ExportFormat | undefined) ?? 'anki-csv';
+
+    const chapterId = sp.get('chapterId')?.trim() || undefined;
+    const parentTitle = sp.get('parentTitle')?.trim() || undefined;
+    const preview = sp.get('preview') === '1';
+
+    if (format === 'notes_md' || format === 'mistakes_md') {
+      const mdRes = await svc.exportMarkdown(id, { format, chapterId, parentTitle });
+      if (preview) {
+        return NextResponse.json(mdRes);
+      }
+      const fallbackMdName = format === 'mistakes_md' ? 'mistakes.md' : 'notes.md';
+      return new Response(mdRes.markdown, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${fallbackMdName}"; filename*=UTF-8''${encodeRfc5987(mdRes.filename)}`,
+        },
+      });
+    }
 
     const rawReviewMode = sp.get('reviewMode')?.trim();
     if (
@@ -56,13 +86,10 @@ export async function GET(req: Request, ctx: Ctx): Promise<Response> {
       );
     }
 
-    const chapterId = sp.get('chapterId')?.trim() || undefined;
-    const parentTitle = sp.get('parentTitle')?.trim() || undefined;
     const includeConcepts = parseBoolParam(sp.get('includeConcepts'));
     const onlyUnmastered = parseBoolParam(sp.get('onlyUnmastered'));
     const reviewMode: FlashcardReviewMode =
       (rawReviewMode as FlashcardReviewMode | undefined) ?? (onlyUnmastered ? 'unmastered' : 'all');
-    const preview = sp.get('preview') === '1';
 
     const res = await svc.exportAnkiCsv(id, {
       format,

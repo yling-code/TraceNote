@@ -11,11 +11,11 @@ export const metadata: Metadata = {
     '本地学术精读工作台 — 将 PDF 讲义与课堂逐字稿炼成可溯源三层笔记、按章题库与 Anki 闪卡',
   icons: {
     icon: [
-      { url: '/favicon.ico', sizes: 'any' },
-      { url: '/icon.png', type: 'image/png', sizes: '256x256' },
+      { url: '/icon.png?v=2', type: 'image/png', sizes: '256x256' },
+      { url: '/favicon.ico?v=2', sizes: 'any' },
     ],
-    shortcut: '/favicon.ico',
-    apple: '/icon.png',
+    shortcut: '/favicon.ico?v=2',
+    apple: '/icon.png?v=2',
   },
 };
 

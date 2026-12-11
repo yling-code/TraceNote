@@ -55,7 +55,9 @@ function parseMockExerciseBatch(
   prompt: string,
   pdfRefs: string[],
   chapterTitle: string,
+  solveMode?: 'extract_only' | 'solve_all',
 ): Record<string, unknown> {
+  const isExtractOnly = solveMode === 'extract_only';
   const snippets = parseSnippets(prompt);
   const questions: Array<Record<string, unknown>> = [];
   const answerEntries: Array<Record<string, unknown>> = [];
@@ -96,9 +98,10 @@ function parseMockExerciseBatch(
     const flushProblem = () => {
       if (!curStem) return;
       const isChoice = curOptions.length >= 2;
+      const hasOriginalAnswer = Boolean(curAns);
       questions.push({
         sourceNumber: curNum || undefined,
-        answerInferred: !curAns,
+        answerInferred: isExtractOnly ? false : !hasOriginalAnswer,
         type: isChoice
           ? 'choice'
           : /证明|求|计算|极限|积分|导数|方程/.test(curStem)
@@ -108,10 +111,18 @@ function parseMockExerciseBatch(
           questions.length % 3 === 0 ? 'easy' : questions.length % 3 === 1 ? 'medium' : 'hard',
         stem: curStem,
         options: isChoice ? curOptions : undefined,
-        answer:
-          curAns || (isChoice ? 'B' : `依据「${chapterTitle}」标准解法求得结果（模型解答）。`),
-        explanation:
-          curExp || `针对 ${curNum || '本题'} 结合原文 ${ref} 逐步代入定理与公式求解验证。`,
+        answer: hasOriginalAnswer
+          ? curAns
+          : isExtractOnly
+            ? ''
+            : isChoice
+              ? 'B'
+              : `依据「${chapterTitle}」标准解法求得结果（模型解答）。`,
+        explanation: curExp
+          ? curExp
+          : isExtractOnly
+            ? ''
+            : `针对 ${curNum || '本题'} 结合原文 ${ref} 逐步代入定理与公式求解验证。`,
         refs: [ref],
       });
       curNum = '';
@@ -314,8 +325,66 @@ export class MockProvider implements LLMProvider, VLMProvider {
     });
 
     if (meta?.taskKind === 'exercise_batch') {
-      const payload = parseMockExerciseBatch(req.userPrompt, meta.pdfRefs, t);
+      const payload = parseMockExerciseBatch(
+        req.userPrompt,
+        meta.pdfRefs,
+        t,
+        meta.exerciseSolveMode,
+      );
       const content = JSON.stringify(payload);
+      return {
+        content,
+        model: this.modelName,
+        finishReason: 'stop',
+        inputTokens: Math.ceil(req.userPrompt.length / 1.6),
+        outputTokens: Math.ceil(content.length / 1.6),
+        estimatedCost: 0,
+        currency: 'CNY',
+      };
+    }
+
+    if (meta?.taskKind === 'solve_question') {
+      const includeDiagram = !req.userPrompt.includes('不要输出 diagram');
+      const payload: Record<string, unknown> = {
+        answer: `模拟文本求解答案（${t}）：$y = x^2 + 1$`,
+        explanation: `步骤 1：根据「${t}」题干条件列出关系式。\n步骤 2：化简求解并核验边界条件。`,
+      };
+      if (includeDiagram) {
+        payload.diagram = {
+          kind: 'mermaid',
+          code: 'flowchart LR\n  A[审题列式] --> B[代数化简] --> C[核验边界]',
+          caption: '解题推导链路',
+        };
+      }
+      const content = JSON.stringify(payload);
+      return {
+        content,
+        model: this.modelName,
+        finishReason: 'stop',
+        inputTokens: Math.ceil(req.userPrompt.length / 1.6),
+        outputTokens: Math.ceil(content.length / 1.6),
+        estimatedCost: 0,
+        currency: 'CNY',
+      };
+    }
+
+    if (meta?.taskKind === 'answer_key_extract') {
+      const lines = req.userPrompt
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const entries: Array<Record<string, unknown>> = [];
+      for (const line of lines) {
+        const m = /^(?:(?:习题|练习题?)\s*)?(\d+(?:[-–—.]\d+)?)\s*[.、．:：)）]\s*(.+)$/.exec(line);
+        if (m) {
+          entries.push({
+            sourceNumber: m[1]!,
+            answer: m[2]!.trim(),
+            explanation: `参考答案解析：${m[2]!.trim()}`,
+          });
+        }
+      }
+      const content = JSON.stringify({ entries });
       return {
         content,
         model: this.modelName,
@@ -506,9 +575,28 @@ export class MockProvider implements LLMProvider, VLMProvider {
       unitKey: `vlm:${req.sourceId}:p${req.page}`,
       page: req.page,
     });
+    if (req.prompt?.includes('单题看图求解')) {
+      const payload = {
+        answer: `模拟看图求解答案（原书 p.${req.page}）：$G(s)=\\frac{K}{s(s+1)}$`,
+        explanation: `结合原书第 ${req.page} 页插图读取拓扑/坐标参数并逐步化简求解。`,
+        diagram: {
+          kind: 'mermaid',
+          code: 'flowchart LR\n  R[输入] --> G[前向通道] --> C[输出]',
+          caption: '原图结构复述',
+        },
+      };
+      return {
+        text: JSON.stringify(payload),
+        model: this.modelName,
+        finishReason: 'stop',
+        inputTokens: 1200,
+        outputTokens: 160,
+      };
+    }
     return {
       text: `[VLM 识图 p${req.page}] 扫描页公式识别：$$\\int_a^b f'(x)\\,dx = f(b) - f(a)$$，验证区间连续与可积性。`,
       model: this.modelName,
+      finishReason: 'stop',
       inputTokens: 1000,
       outputTokens: 80,
     };

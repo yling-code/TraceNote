@@ -560,9 +560,12 @@ export function chapterizeCourse(params: {
   const maxChars = params.maxChapterChars ?? CHAPTER_LIMITS.maxChapterChars;
   const allowExerciseSplit = params.allowExerciseSplit ?? true;
   const startIdx = Math.max(1, params.startChapterIndex ?? 1);
-  const sorted = [...params.sources].sort((a, b) => a.order - b.order);
+  const sorted = [...params.sources]
+    .filter((s) => s.contentMode !== 'answer_key')
+    .sort((a, b) => a.order - b.order);
   const pdfs = sorted.filter((s) => s.kind === 'pdf');
   if (!pdfs.length) {
+    if (!sorted.length) return [];
     return chapterizeTranscriptOnly(
       params.courseId,
       sorted,

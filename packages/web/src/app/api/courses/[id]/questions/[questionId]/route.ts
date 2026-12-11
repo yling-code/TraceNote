@@ -1,0 +1,43 @@
+import { NextResponse } from 'next/server';
+import type { Diagram } from '@course-notes/core/shared';
+import { getService, jsonError, readonlyDemoForbidden } from '@/lib/core-bridge';
+
+export const dynamic = 'force-dynamic';
+type Ctx = { params: Promise<{ id: string; questionId: string }> };
+
+export async function PATCH(req: Request, ctx: Ctx): Promise<NextResponse> {
+  const blocked = readonlyDemoForbidden();
+  if (blocked) return blocked;
+  try {
+    const { id, questionId } = await ctx.params;
+    const b = (await req.json()) as {
+      answer?: string;
+      explanation?: string;
+      diagram?: Diagram | null;
+      userNote?: string;
+      userImageIds?: string[];
+    };
+    const question = await getService().updateQuestionOverride(id, questionId, {
+      answer: b.answer,
+      explanation: b.explanation,
+      diagram: b.diagram,
+      userNote: b.userNote,
+      userImageIds: b.userImageIds,
+    });
+    return NextResponse.json({ question });
+  } catch (err) {
+    return jsonError(err, 400);
+  }
+}
+
+export async function DELETE(_req: Request, ctx: Ctx): Promise<NextResponse> {
+  const blocked = readonlyDemoForbidden();
+  if (blocked) return blocked;
+  try {
+    const { id, questionId } = await ctx.params;
+    const question = await getService().deleteQuestionOverride(id, questionId);
+    return NextResponse.json({ restored: true, question });
+  } catch (err) {
+    return jsonError(err, 400);
+  }
+}

@@ -15,10 +15,15 @@ export {
   type GenerateMoreQuestionsOptions,
   type GenerateMoreQuestionsServiceResult,
   type IngestResult,
+  type MarkdownExportResult,
   type MissingScanPageInfo,
   type QuestionFilterOptions,
   type SaveManualPageTextResult,
+  type SaveQuestionImageResult,
+  type SolveQuestionOptions,
+  type SolveQuestionServiceResult,
   type SourceModeUpdateInput,
+  type UpdateQuestionOverrideInput,
 } from './service.js';
 export {
   FSStore,
@@ -28,6 +33,12 @@ export {
   ValidationError,
   ReadOnlyCourseError,
   ReadOnlyDemoError,
+  SAFE_QUESTION_IMAGE_ID_RE,
+  assertSafeQuestionImageId,
+  applyQuestionOverride,
+  applyQuestionOverrides,
+  buildQuestionOverrideHashIndex,
+  sha256File,
   sha256Hex,
   newId,
 } from './storage/fs-store.js';
@@ -54,12 +65,42 @@ export {
   computeExerciseChapterInputHash,
   extractExerciseBatch,
   normalizeExerciseBatchSize,
+  resolveEffectiveExerciseSolveMode,
   splitDenseExercisePageText,
+  splitExercisePageIntoProblemChunks,
   splitExercisePagesIntoBatches,
   type ExerciseBatchSpec,
+  type ExerciseProgressReporter,
   type ExerciseSubPageCache,
   type ExerciseSubPageCacheEntry,
 } from './pipeline/exercise-extractor.js';
+export {
+  buildOutlineChapterMap,
+  extractAnswerKeyEntriesFromPages,
+  extractChapterNumberFromHeading,
+  extractLeadingProblemNumberFromStem,
+  matchAndBackfillQuestions,
+  parseChineseOrArabicNumber,
+  parseProblemNumber,
+  splitAnswerAndExplanation,
+  type AnswerKeyPageInput,
+  type BackfillMatchResult,
+  type BackfillTargetQuestion,
+  type ExtractedAnswerKeyEntry,
+  type ParsedProblemNumber,
+} from './pipeline/answer-key-extractor.js';
+export {
+  solveSingleQuestion,
+  type QuestionSolveMode,
+  type SolveSingleQuestionParams,
+  type SolveSingleQuestionResult,
+} from './pipeline/question-solver.js';
+export {
+  MINIMAL_1X1_PNG_BASE64,
+  testModelConnection,
+  type ModelConnectionTestInput,
+  type ModelConnectionTestResult,
+} from './providers/connection-test.js';
 export {
   generateMoreChapterQuestions,
   type GenerateMoreQuestionsResult,
@@ -110,7 +151,12 @@ export type {
   VisionOcrRequest,
   VisionOcrResponse,
 } from './providers/types.js';
-export { JobEngine, type ResumeBuildOptions, type StartBuildOptions } from './engine/job-engine.js';
+export {
+  JobEngine,
+  type ResumeBuildOptions,
+  type StartBackfillOptions,
+  type StartBuildOptions,
+} from './engine/job-engine.js';
 export {
   buildSyntheticPdf,
   type BuildPdfInput,

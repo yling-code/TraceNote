@@ -14,6 +14,7 @@ import {
   stripMathDelimiters,
   type FlashcardReviewMode,
 } from '../utils/quiz-utils.js';
+import { resolveQuestionAnswerStatus } from '../utils/diagram-utils.js';
 import { normalizeForDedupe } from '../utils/text-utils.js';
 import { formatExcelXlsx, type FormatExcelXlsxOptions } from '../utils/xlsx.js';
 
@@ -131,9 +132,14 @@ export function buildAnkiCards(params: BuildAnkiCardsParams): AnkiCard[] {
       : params.questions;
 
   for (const q of targetQuestions) {
+    const ansStatus = resolveQuestionAnswerStatus(q);
+    if (ansStatus === 'pending' || !q.answer.trim()) continue;
     const st = resolveQuestionMastery(q, masteryMap, hashIndex)?.status;
     const prefixNum = q.sourceNumber ? `${q.sourceNumber} · ` : '';
     const extraTags = st === 'wrong' || st === 'review' ? [st] : [];
+    const inferredSuffix =
+      ansStatus === 'inferred' ? '（模型解答）' : ansStatus === 'user_edited' ? '（自订答案）' : '';
+    const noteSuffix = q.userNote?.trim() ? `\n个人笔记：${q.userNote.trim()}` : '';
     add({
       courseId: params.courseId,
       chapterId: q.chapterId,
@@ -141,7 +147,7 @@ export function buildAnkiCards(params: BuildAnkiCardsParams): AnkiCard[] {
       questionDedupeHash: q.dedupeHash,
       kind: 'question',
       front: `[${prefixNum}${TYPE_LABELS[q.type]} · ${q.difficulty}]\n${q.stem}${q.options?.length ? `\n${q.options.join('\n')}` : ''}`,
-      back: `答案：${q.answer}${q.answerInferred ? '（模型解答）' : ''}\n解析：${q.explanation}`,
+      back: `答案：${q.answer}${inferredSuffix}\n解析：${q.explanation}${noteSuffix}`,
       tags: ['course-notes', q.chapterId, 'question', q.type, ...extraTags],
       citations: q.citations,
     });

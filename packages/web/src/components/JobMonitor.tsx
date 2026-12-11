@@ -1,7 +1,14 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Job, JobLogEntry } from '@course-notes/core/shared';
+
+function formatLocalLogTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(11, 19);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
 
 const STAGE_NAME: Record<string, string> = {
   vlm_ocr: '视觉识图',
@@ -39,6 +46,13 @@ export function JobMonitor({
   const [busy, setBusy] = useState(false);
   const [pollKey, setPollKey] = useState(0);
   const [err, setErr] = useState<string | null>(null);
+  const logBoxRef = useRef<HTMLPreElement | null>(null);
+  const stickToBottomRef = useRef(true);
+
+  useEffect(() => {
+    if (!showLogs || !logBoxRef.current || !stickToBottomRef.current) return;
+    logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+  }, [logs, showLogs]);
 
   useEffect(() => {
     let active = true;
@@ -118,7 +132,12 @@ export function JobMonitor({
             <button
               type="button"
               className="btn btn-sm btn-ghost"
-              onClick={() => setShowLogs((v) => !v)}
+              onClick={() =>
+                setShowLogs((v) => {
+                  if (!v) stickToBottomRef.current = true;
+                  return !v;
+                })
+              }
             >
               {showLogs ? '收起日志' : `运行日志 (${logs.length})`}
             </button>
@@ -171,10 +190,18 @@ export function JobMonitor({
 
       {showLogs && logs.length > 0 && (
         <div>
-          <pre className="csv-preview mono" style={{ maxHeight: 160, marginTop: 0 }}>
+          <pre
+            ref={logBoxRef}
+            className="csv-preview mono"
+            style={{ maxHeight: 220, marginTop: 0 }}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+            }}
+          >
             {logs
-              .slice(-24)
-              .map((l) => `[${l.at.slice(11, 19)}] ${l.message}`)
+              .slice(-80)
+              .map((l) => `[${formatLocalLogTime(l.at)}] ${l.message}`)
               .join('\n')}
           </pre>
           <div className="muted mono" style={{ fontSize: 11, marginTop: 5 }}>

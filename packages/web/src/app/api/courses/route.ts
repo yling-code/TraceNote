@@ -23,9 +23,11 @@ export async function GET(): Promise<NextResponse> {
 export async function POST(req: Request): Promise<NextResponse> {
   const blocked = readonlyDemoForbidden();
   if (blocked) return blocked;
+  let cleanup: (() => Promise<void>) | undefined;
   try {
     const svc = getService();
     const payload = await parseCourseUploadRequest(req);
+    cleanup = payload.cleanup;
     const created = await svc.createCourse({
       title: payload.title,
       description: payload.description,
@@ -36,5 +38,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     return NextResponse.json(await svc.ingestCourse(created.id), { status: 201 });
   } catch (err) {
     return jsonError(err, 400);
+  } finally {
+    await cleanup?.();
   }
 }

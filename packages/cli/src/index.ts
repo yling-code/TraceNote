@@ -38,8 +38,10 @@ const arr = (v: unknown) =>
 
 function parseContentMode(raw?: string): SourceContentMode | undefined {
   if (!raw) return undefined;
-  if (raw === 'auto' || raw === 'lecture' || raw === 'exercise') return raw;
-  throw new Error(`无效 --content-mode："${raw}"（允许值：auto | lecture | exercise）`);
+  if (raw === 'auto' || raw === 'lecture' || raw === 'exercise' || raw === 'answer_key') return raw;
+  throw new Error(
+    `无效 --content-mode："${raw}"（允许值：auto | lecture | exercise | answer_key）`,
+  );
 }
 
 async function handleBuild(args: string[]): Promise<number> {

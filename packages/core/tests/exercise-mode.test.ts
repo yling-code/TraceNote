@@ -15,6 +15,7 @@ import {
   extractExerciseBatch,
   mergeExerciseBatchQuestions,
   splitDenseExercisePageText,
+  splitExercisePageIntoProblemChunks,
   splitExercisePagesIntoBatches,
   type ExerciseSubPageCacheEntry,
   type LLMProvider,
@@ -1275,5 +1276,222 @@ describe('Exercise Workbook Mode: Auto-Detection, Manual Override, 2-Page Batchi
     });
     expect(bundle.concurrency).toBe(5);
     expect(bundle.vlmConcurrency).toBe(5);
+  });
+
+  it('splits unanswered multi-problem pages into parallel per-problem calls with progress logs and resets stale resumed completedUnits', async () => {
+    const page1Text = [
+      '◆ 基础习题册',
+      '',
+      '习题4-12（哈尔滨工业大学 2020）某控制系统如图所示。',
+      '（1）当控制器 G_c(s)=k/s，画出系统的闭环根轨迹图，并确定使系统闭环稳定的 k 值范围。',
+      '（2）当控制器 G_c(s)=k(s+tau)/s 时，确定使任意 k>0 系统稳定的参数 tau 范围。',
+      '',
+      '【知识点三】参数根轨迹的绘制和分析',
+      '',
+      '习题4-13（哈尔滨工业大学 2015）已知单位负反馈系统的开环传递函数为 G(s)=(2s+3)/(s(s+1)(Ts+1))，试绘制 T 为参变量的根轨迹图的大致图形，并标出各特征值点。',
+      '~60~',
+    ].join('\n');
+
+    const page2Text = [
+      '◆ 基础习题册',
+      '',
+      '习题4-14（北京交通大学 2023）单位负反馈系统的开环传递函数为 G_K(s)=K(0.25s+1)/(s(0.5s+1))。',
+      '（1）绘制根轨迹，标明分离点、会合点和使系统无超调的 K 的范围；',
+      '（2）当为正反馈时，绘制根轨迹，并求使系统稳定的 K 值。',
+      '',
+      '习题4-15（西安电子科技大学 2023）已知某系统的开环传递函数 G(s)=K(2-s)/(s(s+3))，绘制 K 从零到无穷大变化时的根轨迹图，并确定最佳阻尼比时的 K 值。',
+      '~61~',
+    ].join('\n');
+
+    // Unit checks on splitExercisePageIntoProblemChunks
+    const p1Chunks = splitExercisePageIntoProblemChunks(page1Text);
+    expect(p1Chunks).toHaveLength(2);
+    expect(p1Chunks![0]).toContain('习题4-12');
+    expect(p1Chunks![0]).not.toContain('【知识点三】');
+    expect(p1Chunks![1]).toContain('【知识点三】');
+    expect(p1Chunks![1]).toContain('习题4-13');
+    expect(p1Chunks![1]).not.toContain('~60~');
+
+    // Guardrails: inline answers or explicit back-references must NOT pre-split
+    expect(splitExercisePageIntoProblemChunks(`${page1Text}\n答：0<k<4`)).toBeNull();
+    expect(
+      splitExercisePageIntoProblemChunks(
+        page2Text.replace('已知某系统的开环传递函数', '续上题，若改为正反馈'),
+      ),
+    ).toBeNull();
+
+    // End-to-end extractExerciseBatch: skips doomed Tier-1 2-page call and runs all 4 problems concurrently
+    const src: Source = {
+      id: 'src_rl',
+      courseId: 'crs_rl',
+      order: 0,
+      kind: 'pdf',
+      name: '04_根轨迹.pdf',
+      relativePath: 'raw/04.pdf',
+      byteSize: 200,
+      sha256: 'rl4',
+      pageCount: 2,
+      charCount: page1Text.length + page2Text.length,
+      createdAt: new Date().toISOString(),
+    };
+    const seg1: Segment = {
+      id: 'seg_rl1',
+      sourceId: 'src_rl',
+      kind: 'pdf_page',
+      index: 0,
+      page: 37,
+      pageKind: 'scanned',
+      text: page1Text,
+    };
+    const seg2: Segment = {
+      id: 'seg_rl2',
+      sourceId: 'src_rl',
+      kind: 'pdf_page',
+      index: 1,
+      page: 38,
+      pageKind: 'scanned',
+      text: page2Text,
+    };
+    const ch = {
+      id: 'ch_47',
+      courseId: 'crs_rl',
+      index: 1,
+      title: '第 10 节（p37-p38）',
+      level: 0,
+      kind: 'exercise' as const,
+      origin: 'pdf_chunk' as const,
+      pdfSourceId: 'src_rl',
+      pageStart: 37,
+      pageEnd: 38,
+      pdfSegmentIds: ['seg_rl1', 'seg_rl2'],
+      transcriptSegmentIds: [],
+      alignment: null,
+      charCount: page1Text.length + page2Text.length,
+      warnings: [],
+    };
+    const batch = splitExercisePagesIntoBatches({ chapter: ch, pdfSegments: [seg1, seg2] })[0]!;
+    const seenUnitKeys: string[] = [];
+    const progressLogs: string[] = [];
+    const subCache = new Map<number, ExerciseSubPageCacheEntry>();
+    let activeCalls = 0;
+    let peakActive = 0;
+
+    const parallelLlm: LLMProvider = {
+      modelName: 'test-parallel',
+      async completeJson(req) {
+        const uk = req.meta?.unitKey ?? '';
+        seenUnitKeys.push(uk);
+        activeCalls++;
+        peakActive = Math.max(peakActive, activeCalls);
+        await new Promise((r) => setTimeout(r, 25));
+        activeCalls--;
+
+        const mainBody = req.userPrompt.split('## 本批待拆解 PDF 页面')[1] ?? req.userPrompt;
+        const m = mainBody.match(/习题4-\d+/);
+        const num = m ? m[0] : '习题未知';
+        const ref = req.meta?.pdfRefs?.[0] ?? 'P37';
+        return {
+          content: JSON.stringify({
+            questions: [
+              {
+                sourceNumber: num,
+                answerInferred: true,
+                type: 'calculation',
+                difficulty: 'hard',
+                stem: `${num} 根轨迹绘制与稳定性分析`,
+                answer: `${num} 推导解答`,
+                explanation: `${num} 解析`,
+                refs: [ref],
+              },
+            ],
+            answerEntries: [],
+            questionTypes: ['根轨迹'],
+            pitfalls: [],
+            formulas: [],
+          }),
+          model: 'test-parallel',
+          finishReason: 'stop',
+          inputTokens: 200,
+          outputTokens: 600,
+          estimatedCost: 0.004,
+          currency: 'CNY',
+        };
+      },
+    };
+
+    const art = await extractExerciseBatch({
+      courseId: 'crs_rl',
+      chapter: ch,
+      batch,
+      modality: 'pdf_only',
+      pureTextMode: false,
+      sources: [src],
+      segmentMap: new Map([
+        ['seg_rl1', seg1],
+        ['seg_rl2', seg2],
+      ]),
+      llm: parallelLlm,
+      jsonMode: 'json_object',
+      maxOutputTokens: 16384,
+      inputHash: 'hash_rl',
+      subConcurrency: 4,
+      onProgress: (msg) => {
+        progressLogs.push(msg);
+      },
+      subPageCache: {
+        load: async (p) => subCache.get(p) ?? null,
+        save: async (p, entry) => {
+          subCache.set(p, entry);
+        },
+      },
+    });
+
+    // Zero wasted Tier-1 2-page call; ran all 4 single-problem calls in parallel with deterministic output order
+    expect(seenUnitKeys).not.toContain('exercise_batch:ch_47:b01');
+    expect(seenUnitKeys).toHaveLength(4);
+    expect(peakActive).toBeGreaterThanOrEqual(2);
+    expect(art.questions.map((q) => q.sourceNumber)).toEqual([
+      '习题4-12',
+      '习题4-13',
+      '习题4-14',
+      '习题4-15',
+    ]);
+    expect(subCache.has(37)).toBe(true);
+    expect(subCache.has(38)).toBe(true);
+    expect(progressLogs.some((l) => l.includes('跳过整批直拆单页/单题并行求解'))).toBe(true);
+    expect(progressLogs.some((l) => l.includes('单页落盘'))).toBe(true);
+
+    // Resuming a job with stale inflated completedUnits must reset to actual disk truth (preCachedUnits)
+    const dir = await mkTmp();
+    const svc = new CourseNotesService({ dataDir: path.join(dir, 'data') });
+    const course = await svc.createCourse({
+      title: '续跑进度校准测试',
+      files: [{ name: 'wb.pdf', buffer: createSyntheticExerciseWorkbookPdf() }],
+    });
+    await svc.ingestCourse(course.id);
+    const j1 = await svc.startBuildJob(course.id, {
+      mode: 'full',
+      useMock: true,
+      awaitCompletion: true,
+    });
+    // Simulate stale job state where prior run recorded inflated completedUnits before artifact cleanup
+    const loaded = (await svc.store.loadJob(j1.id, course.id))!;
+    const genStage = loaded.stages.find((s) => s.stage === 'generate_chapters')!;
+    const trueTotal = genStage.totalUnits;
+    await svc.store.clearDerivedCourseArtifacts(course.id);
+    await svc.store.saveJob({
+      ...loaded,
+      status: 'cancelled',
+      stages: loaded.stages.map((s) =>
+        s.stage === 'generate_chapters'
+          ? { ...s, status: 'running', completedUnits: trueTotal + 50 }
+          : s,
+      ),
+    });
+    const resumed = await svc.resumeJob(j1.id, { useMock: true, awaitCompletion: true });
+    expect(resumed.status).toBe('completed');
+    const finalGen = resumed.stages.find((s) => s.stage === 'generate_chapters')!;
+    expect(finalGen.completedUnits).toBe(trueTotal);
+    expect(resumed.progressPercent).toBe(100);
   });
 });

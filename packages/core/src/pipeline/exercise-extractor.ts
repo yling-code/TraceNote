@@ -2,6 +2,7 @@ import type { LLMProvider } from '../providers/types.js';
 import { sha256Hex } from '../storage/fs-store.js';
 import {
   CHAPTER_LIMITS,
+  DIAGRAM_PROMPT_GUIDANCE,
   EXERCISE_PROMPT_VERSION,
   SCAN_PAGE_WARNING_TEXT,
   SCHEMA_VERSION,
@@ -11,6 +12,7 @@ import {
   ChapterQuestionsArtifactSchema,
   ExerciseBatchArtifactSchema,
   LLMExerciseBatchOutputSchema,
+  LLMExerciseExtractOnlyOutputSchema,
   type Chapter,
   type ChapterNotesJSON,
   type ChapterQuestionsArtifact,
@@ -19,8 +21,10 @@ import {
   type Currency,
   type ExerciseAnswerEntry,
   type ExerciseBatchArtifact,
+  type ExerciseSolveMode,
   type FormulaItem,
   type LLMExerciseBatchOutput,
+  type LLMExerciseExtractOnlyOutput,
   type Question,
   type Segment,
   type Source,
@@ -91,38 +95,50 @@ export function splitExercisePagesIntoBatches(params: {
   });
 }
 
+export function resolveEffectiveExerciseSolveMode(
+  requested: ExerciseSolveMode | undefined,
+  sources: Array<Pick<Source, 'contentMode'>>,
+): 'extract_only' | 'solve_all' {
+  if (requested === 'extract_only') return 'extract_only';
+  if (requested === 'solve_all') return 'solve_all';
+  return sources.some((s) => s.contentMode === 'answer_key') ? 'extract_only' : 'solve_all';
+}
+
 export function computeExerciseBatchInputHash(params: {
   chapter: Chapter;
   batch: ExerciseBatchSpec;
   providerModel: string;
   pureTextMode: boolean;
   vlmVerifiedPages?: Set<string>;
+  solveMode?: 'extract_only' | 'solve_all';
 }): string {
-  return sha256Hex(
-    JSON.stringify({
-      schemaVersion: SCHEMA_VERSION,
-      promptVersion: EXERCISE_PROMPT_VERSION,
-      chapterId: params.chapter.id,
-      batchIndex: params.batch.batchIndex,
-      pageStart: params.batch.pageStart,
-      pageEnd: params.batch.pageEnd,
-      providerModel: params.providerModel,
-      pureTextMode: params.pureTextMode,
-      prevTailHash: params.batch.prevTailText ? sha256Hex(params.batch.prevTailText, 12) : '',
-      nextHeadHash: params.batch.nextHeadText ? sha256Hex(params.batch.nextHeadText, 12) : '',
-      segments: params.batch.segments.map((s) => ({
-        id: s.id,
-        pageKind: s.pageKind,
-        manual: Boolean(s.isManualOverride),
-        vlmOk:
-          s.page !== undefined && params.vlmVerifiedPages
-            ? params.vlmVerifiedPages.has(`${s.sourceId}:${s.page}`)
-            : undefined,
-        text: s.text,
-      })),
-    }),
-    16,
-  );
+  // Hash red line: only mix solveMode when 'extract_only' so 'solve_all' remains byte-identical to v0.2.2
+  const payload: Record<string, unknown> = {
+    schemaVersion: SCHEMA_VERSION,
+    promptVersion: EXERCISE_PROMPT_VERSION,
+    chapterId: params.chapter.id,
+    batchIndex: params.batch.batchIndex,
+    pageStart: params.batch.pageStart,
+    pageEnd: params.batch.pageEnd,
+    providerModel: params.providerModel,
+    pureTextMode: params.pureTextMode,
+    prevTailHash: params.batch.prevTailText ? sha256Hex(params.batch.prevTailText, 12) : '',
+    nextHeadHash: params.batch.nextHeadText ? sha256Hex(params.batch.nextHeadText, 12) : '',
+    segments: params.batch.segments.map((s) => ({
+      id: s.id,
+      pageKind: s.pageKind,
+      manual: Boolean(s.isManualOverride),
+      vlmOk:
+        s.page !== undefined && params.vlmVerifiedPages
+          ? params.vlmVerifiedPages.has(`${s.sourceId}:${s.page}`)
+          : undefined,
+      text: s.text,
+    })),
+  };
+  if (params.solveMode === 'extract_only') {
+    payload.solveMode = 'extract_only';
+  }
+  return sha256Hex(JSON.stringify(payload), 16);
 }
 
 export function computeExerciseChapterInputHash(
@@ -147,23 +163,39 @@ const EXERCISE_SYSTEM_PROMPT = [
   '3. 无题量上限：当前批次有多少道原题就提取多少道（包括多小题拆题或题组），保留原题号 sourceNumber（如 "习题1-24"、"例1-1"、"3"）。',
   '4. 答案规则：优先保留原书答案与原解答；若原书未提供答案，请完整求解并将 answerInferred 设为 true；若当前页是集中参考答案页，请同时把题号与答案填入 answerEntries[{sourceNumber,answer,refs}]。',
   '5. 每道题和每条易错点/公式必须填 refs 数组，且只能引用输入给定的短号（如 ["P19"]），严禁编造编号；choice 题必须含至少 2 个 options。',
+  '6. JSON 键：questions[{sourceNumber,answerInferred,type,difficulty,stem,options,answer,explanation,diagram?,refs}], answerEntries[{sourceNumber,answer,refs}], questionTypes[string], pitfalls[{text,refs}], formulas[{name,latex,variables,conditions,refs}]；type 仅限 "choice" | "fill_blank" | "short_answer" | "calculation"，difficulty 仅限 "easy" | "medium" | "hard"。',
+  `7. ${DIAGRAM_PROMPT_GUIDANCE}`,
+].join('\n');
+
+const EXERCISE_EXTRACT_ONLY_SYSTEM_PROMPT = [
+  '你是严谨的大学课程习题「纯无损拆题」专家（仅提取原题，禁止盲解）。请仅输出完整合法 JSON，忠实提取给定页码范围内的每一道原题，绝不遗漏、绝不擅自求解无答案题。',
+  '1. 正文使用「纯文本 + $...$ / $$...$$ LaTeX + \\n 换行」，JSON 字符串内反斜杠双写（如 \\\\frac）。',
+  '2. 跨页归属规则：仅提取「题干起始位置落在当前批次页码范围内」的完整题目；若某题题干从本批末尾延伸至 [下页衔接参考]，请结合下页参考补全该题干；若某题题干明显起始于 [上页衔接参考]，不要重复提取。',
+  '3. 无题量上限：当前批次有多少道原题就提取多少道，准确保留原题号 sourceNumber（如 "习题4-20"、"12"、"一、1"）。',
+  '4. 严禁求解规则：若原页明确印有该题的答案或解析，则原样摘录到 answer 与 explanation，answerInferred 设为 false；若原页未印答案，严禁从头推导或猜答！必须置 answer 为 ""（空字符串）、explanation 为 ""、answerInferred 为 false！若当前页是集中参考答案页，请把题号与答案填入 answerEntries[{sourceNumber,answer,refs}]。',
+  '5. 每道题必须填 refs 数组且只能引用输入给定的短号（如 ["P19"]）；choice 题必须含至少 2 个 options；严禁输出 ASCII 字符画。',
   '6. JSON 键：questions[{sourceNumber,answerInferred,type,difficulty,stem,options,answer,explanation,refs}], answerEntries[{sourceNumber,answer,refs}], questionTypes[string], pitfalls[{text,refs}], formulas[{name,latex,variables,conditions,refs}]；type 仅限 "choice" | "fill_blank" | "short_answer" | "calculation"，difficulty 仅限 "easy" | "medium" | "hard"。',
 ].join('\n');
+
+type ParsedExerciseBatchPayload = LLMExerciseBatchOutput | LLMExerciseExtractOnlyOutput;
 
 function buildExerciseBatchPrompt(params: {
   ctx: ChapterRefContext;
   batch: ExerciseBatchSpec;
   concise: boolean;
+  solveMode?: 'extract_only' | 'solve_all';
 }): string {
-  const { ctx, batch, concise } = params;
+  const { ctx, batch, concise, solveMode } = params;
   const lines = [
     `# 习题章节：${ctx.chapter.title}${ctx.chapter.parentTitle ? `（${ctx.chapter.parentTitle}）` : ''}`,
     `当前批次：第 ${batch.batchIndex}/${batch.totalBatches} 批（覆盖 p.${batch.pageStart}–p.${batch.pageEnd}）`,
-    `模式：${ctx.pureTextMode ? '纯文本模式(无VLM)' : '多模态模式'}${batch.isAnswerBatch ? '；本批为集中参考答案页，请将全部答案提取至 answerEntries' : ''}`,
+    `模式：${ctx.pureTextMode ? '纯文本模式(无VLM)' : '多模态模式'}${solveMode === 'extract_only' ? '；拆题策略：仅提取原题（严禁求解无答案题）' : ''}${batch.isAnswerBatch ? '；本批为集中参考答案页，请将全部答案提取至 answerEntries' : ''}`,
   ];
   if (concise) {
     lines.push(
-      '[精简解析模式] 本页题目密集，请 100% 保留每道原题题干、选项、题号与准确答案，解析精炼为 1-3 步关键推导以确保 JSON 完整闭合。',
+      solveMode === 'extract_only'
+        ? '[精简模式] 本页题目密集，请 100% 保留每道原题题干、选项、题号与原页已有答案，无答案题置空字符串以确保 JSON 完整闭合。'
+        : '[精简解析模式] 本页题目密集，请 100% 保留每道原题题干、选项、题号与准确答案，解析精炼为 1-3 步关键推导以确保 JSON 完整闭合。',
     );
   }
   if (batch.prevTailText) {
@@ -183,7 +215,11 @@ function buildExerciseBatchPrompt(params: {
       `\n## [下页衔接参考（只读，仅用于补全本批末尾跨页截断的题干/解答）]\n${batch.nextHeadText}`,
     );
   }
-  lines.push('\n请无损逐题拆解并仅输出完整合法 JSON。');
+  lines.push(
+    solveMode === 'extract_only'
+      ? '\n请仅无损提取原题（不求解无答案题）并仅输出完整合法 JSON。'
+      : '\n请无损逐题拆解并仅输出完整合法 JSON。',
+  );
   return lines.join('\n');
 }
 
@@ -192,7 +228,7 @@ export const EXERCISE_MULTIPAGE_SATURATION_ANSWERS = 60;
 
 export interface ExerciseSubPageCacheEntry {
   inputHash: string;
-  parsed: LLMExerciseBatchOutput;
+  parsed: ParsedExerciseBatchPayload;
   model: string;
   inputTokens: number;
   outputTokens: number;
@@ -207,7 +243,7 @@ export interface ExerciseSubPageCache {
 }
 
 interface SubCallOutcome {
-  parsed: LLMExerciseBatchOutput;
+  parsed: ParsedExerciseBatchPayload;
   model: string;
   inputTokens: number;
   outputTokens: number;
@@ -235,6 +271,141 @@ class ExerciseSubCallTruncatedError extends Error {
 
 const PROBLEM_SPLIT_ANCHOR_RE =
   /^\s*(?:(?:习题|练习题?|思考题|自测题|题|例)\s*\d|[（(]?\d{1,3}\s*[）).、．:：\-–—]|[①②③④⑤⑥⑦⑧⑨⑩]|[一二三四五六七八九十]+[、.．])/;
+
+const EXPLICIT_MAJOR_PROBLEM_LINE_RE =
+  /^\s*(?:#{1,4}\s*|\*{1,2})?(?:习题|练习题?|思考题|自测题)\s*\d+(?:[-–—.]\d+)?(?![0-9a-zA-Z])/;
+
+const INLINE_ANSWER_LINE_RE =
+  /(?:^|\n)\s*(?:#{1,4}\s*|\*{1,2})?(?:答|答案|参考答案|解|解答|解析|证明|【解】|【答案】|【解析】)\s*[:：]/m;
+
+const CROSS_PROBLEM_BACKREF_RE = /(?:续上题|承上题|接上题|同上题|如上题|根据以上|根据上述)/;
+
+const STANDALONE_HEADING_LINE_RE = /^\s*(?:[◆●■★☆▪▸▶]|【[^】]{1,36}】|#{1,4}\s+\S)/;
+
+const PAGE_FOOTER_LINE_RE = /^\s*[~～\-—]+\s*\d{1,4}\s*[~～\-—]+\s*$/;
+
+/**
+ * Splits a page of unanswered multi-problem exercises into independent per-problem chunks
+ * (one LLM conversation per problem) so thinking models don't exhaust maxOutputTokens solving
+ * multiple heavy problems in one turn and problems can run in parallel.
+ * Returns null if the page has inline answers, <2 major problems, tiny stubs, or back-references.
+ */
+export function splitExercisePageIntoProblemChunks(text: string): string[] | null {
+  const trimmed = text.trim();
+  if (trimmed.length < 180) return null;
+  if (INLINE_ANSWER_LINE_RE.test(trimmed)) return null;
+
+  const lines = trimmed.split(/\r?\n/);
+  const problemStartLines: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (EXPLICIT_MAJOR_PROBLEM_LINE_RE.test(lines[i]!)) {
+      problemStartLines.push(i);
+    }
+  }
+  if (problemStartLines.length < 2) return null;
+
+  const splitStarts = [0];
+  for (let k = 1; k < problemStartLines.length; k++) {
+    let start = problemStartLines[k]!;
+    let probe = start - 1;
+    while (probe > problemStartLines[k - 1]! && lines[probe]!.trim() === '') {
+      probe--;
+    }
+    if (
+      probe > problemStartLines[k - 1]! &&
+      STANDALONE_HEADING_LINE_RE.test(lines[probe]!) &&
+      lines[probe]!.trim().length <= 48
+    ) {
+      start = probe;
+    }
+    splitStarts.push(start);
+  }
+
+  const chunks: string[] = [];
+  for (let i = 0; i < splitStarts.length; i++) {
+    const from = splitStarts[i]!;
+    const to = i + 1 < splitStarts.length ? splitStarts[i + 1]! : lines.length;
+    const chunkText = lines
+      .slice(from, to)
+      .filter((ln) => !PAGE_FOOTER_LINE_RE.test(ln))
+      .join('\n')
+      .trim();
+    if (!chunkText) return null;
+    chunks.push(chunkText);
+  }
+
+  if (chunks.length < 2) return null;
+  const avgLen = chunks.reduce((acc, c) => acc + c.length, 0) / chunks.length;
+  if (avgLen < 70) return null;
+  if (chunks.slice(1).some((c) => CROSS_PROBLEM_BACKREF_RE.test(c))) return null;
+  return chunks;
+}
+
+function countUnansweredMajorProblemsOnPage(text: string): number {
+  const trimmed = text.trim();
+  if (trimmed.length < 120 || INLINE_ANSWER_LINE_RE.test(trimmed)) return 0;
+  let count = 0;
+  for (const line of trimmed.split(/\r?\n/)) {
+    if (EXPLICIT_MAJOR_PROBLEM_LINE_RE.test(line)) count++;
+  }
+  return count;
+}
+
+function shouldPreSplitMultiPageBatch(chapter: Chapter, batch: ExerciseBatchSpec): boolean {
+  if (batch.segments.length <= 1) return false;
+  if (batch.isAnswerBatch) return false;
+  if (chapter.answerPageNumbers && chapter.answerPageNumbers.length > 0) return false;
+
+  let totalUnanswered = 0;
+  let pagesWithUnanswered = 0;
+  for (const seg of batch.segments) {
+    if (splitExercisePageIntoProblemChunks(seg.text)) return true;
+    const cnt = countUnansweredMajorProblemsOnPage(seg.text);
+    if (cnt > 0) {
+      totalUnanswered += cnt;
+      pagesWithUnanswered++;
+    }
+  }
+  return totalUnanswered >= 2 && pagesWithUnanswered >= 2;
+}
+
+async function mapSettledWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  workerFn: (item: T, index: number) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> {
+  const results = new Array<PromiseSettledResult<R>>(items.length);
+  const limit = Math.max(1, Math.min(Math.floor(concurrency), items.length));
+  if (limit <= 1) {
+    for (let i = 0; i < items.length; i++) {
+      try {
+        results[i] = { status: 'fulfilled', value: await workerFn(items[i]!, i) };
+      } catch (reason) {
+        results[i] = { status: 'rejected', reason };
+      }
+    }
+    return results;
+  }
+
+  let cursor = 0;
+  const runner = async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      try {
+        results[idx] = { status: 'fulfilled', value: await workerFn(items[idx]!, idx) };
+      } catch (reason) {
+        results[idx] = { status: 'rejected', reason };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, runner));
+  return results;
+}
+
+export type ExerciseProgressReporter = (
+  message: string,
+  level?: 'info' | 'warn',
+) => Promise<void> | void;
 
 /** Split an ultra-dense single page into two balanced chunks along a problem-number or line boundary. */
 export function splitDenseExercisePageText(text: string): [string, string] | null {
@@ -298,6 +469,7 @@ async function runExerciseSubCall(params: {
   jsonMode: 'json_object' | 'prompt_only';
   maxOutputTokens: number;
   unitKey: string;
+  solveMode?: 'extract_only' | 'solve_all';
   conciseFirst?: boolean;
   chunkNote?: string;
   signal?: AbortSignal;
@@ -308,6 +480,7 @@ async function runExerciseSubCall(params: {
   let totalOut = 0;
   let totalCost = 0;
   let currency: Currency = 'CNY';
+  const isExtractOnly = params.solveMode === 'extract_only';
 
   for (let attempt = 1; attempt <= 2; attempt++) {
     const concise = Boolean(params.conciseFirst) || attempt === 2;
@@ -315,6 +488,7 @@ async function runExerciseSubCall(params: {
       ctx: params.ctx,
       batch: params.batch,
       concise,
+      solveMode: params.solveMode,
     });
     const withChunk = params.chunkNote ? `${basePrompt}\n\n${params.chunkNote}` : basePrompt;
     const userPrompt =
@@ -327,7 +501,7 @@ async function runExerciseSubCall(params: {
         : params.maxOutputTokens;
 
     const res = await params.llm.completeJson({
-      systemPrompt: EXERCISE_SYSTEM_PROMPT,
+      systemPrompt: isExtractOnly ? EXERCISE_EXTRACT_ONLY_SYSTEM_PROMPT : EXERCISE_SYSTEM_PROMPT,
       userPrompt,
       jsonMode: params.jsonMode,
       maxOutputTokens: effectiveMaxTokens,
@@ -341,6 +515,7 @@ async function runExerciseSubCall(params: {
         transcriptRefs: [],
         textRefs: [],
         taskKind: 'exercise_batch',
+        exerciseSolveMode: params.solveMode ?? 'solve_all',
         unitKey: params.unitKey,
         batchIndex: params.batch.batchIndex,
         pageRange: { start: params.batch.pageStart, end: params.batch.pageEnd },
@@ -372,7 +547,9 @@ async function runExerciseSubCall(params: {
     }
 
     try {
-      const parsed = LLMExerciseBatchOutputSchema.parse(repairAndParseJson(res.content));
+      const parsed = isExtractOnly
+        ? LLMExerciseExtractOnlyOutputSchema.parse(repairAndParseJson(res.content))
+        : LLMExerciseBatchOutputSchema.parse(repairAndParseJson(res.content));
       // Treat multi-page dense output saturation like length truncation -> subdivide to single pages
       if (
         params.batch.segments.length > 1 &&
@@ -439,12 +616,104 @@ async function extractSingleExercisePage(params: {
   jsonMode: 'json_object' | 'prompt_only';
   maxOutputTokens: number;
   unitKey: string;
+  solveMode?: 'extract_only' | 'solve_all';
   conciseFirst?: boolean;
   chunkNote?: string;
   depth?: number;
+  allowProblemPreSplit?: boolean;
+  subConcurrency?: number;
+  onProgress?: ExerciseProgressReporter;
   signal?: AbortSignal;
 }): Promise<SubCallOutcome> {
   const depth = params.depth ?? 0;
+
+  // Proactively split unanswered multi-problem pages into independent per-problem conversations
+  // (only in solve_all mode; extract_only does not solve so full pages stay fast and cheap)
+  if (
+    depth === 0 &&
+    params.solveMode !== 'extract_only' &&
+    params.allowProblemPreSplit !== false &&
+    !params.singleBatch.isAnswerBatch &&
+    !(params.chapter.answerPageNumbers && params.chapter.answerPageNumbers.length > 0)
+  ) {
+    const problemChunks = splitExercisePageIntoProblemChunks(params.segment.text);
+    if (problemChunks) {
+      await params.onProgress?.(
+        `单页按题拆解 ${params.unitKey}（p.${params.singleBatch.pageStart}）：拆为 ${problemChunks.length} 道独立单题对话${(params.subConcurrency ?? 1) > 1 ? '并行' : ''}求解`,
+        'info',
+      );
+      const settled = await mapSettledWithConcurrency(
+        problemChunks,
+        params.subConcurrency ?? 1,
+        async (chunkText, ci) => {
+          const partSeg: Segment = { ...params.segment, text: chunkText };
+          const partBatch: ExerciseBatchSpec = {
+            ...params.singleBatch,
+            segments: [partSeg],
+            prevTailText: ci === 0 ? params.singleBatch.prevTailText : '',
+            nextHeadText: ci + 1 === problemChunks.length ? params.singleBatch.nextHeadText : '',
+          };
+          const out = await extractSingleExercisePage({
+            ...params,
+            singleBatch: partBatch,
+            segment: partSeg,
+            unitKey: `${params.unitKey}_q${ci + 1}`,
+            chunkNote: `[单题独立拆解 第 ${ci + 1}/${problemChunks.length} 题] 本页含多道无答案大题，当前仅无损提取并求解本段中的原题，严禁编造或遗漏。`,
+            allowProblemPreSplit: false,
+            depth: 0,
+          });
+          await params.onProgress?.(
+            `完成单题 ${params.unitKey}_q${ci + 1}（p.${params.singleBatch.pageStart}，${ci + 1}/${problemChunks.length}）：提取 ${out.parsed.questions.length} 题，Token ${out.inputTokens}/${out.outputTokens}`,
+            'info',
+          );
+          return out;
+        },
+      );
+
+      let sumIn = 0;
+      let sumOut = 0;
+      let sumCost = 0;
+      let sumAttempts = 0;
+      let currency: Currency = 'CNY';
+      let lastModel = params.llm.modelName;
+      const mergedParsed: ParsedExerciseBatchPayload = {
+        questions: [],
+        answerEntries: [],
+        questionTypes: [],
+        pitfalls: [],
+        formulas: [],
+      };
+
+      for (const r of settled) {
+        if (r.status === 'rejected') throw r.reason;
+      }
+      for (const r of settled) {
+        if (r.status !== 'fulfilled') continue;
+        const subOut = r.value;
+        sumIn += subOut.inputTokens;
+        sumOut += subOut.outputTokens;
+        sumCost = Math.round((sumCost + subOut.estimatedCost) * 10000) / 10000;
+        sumAttempts += subOut.attempts;
+        currency = subOut.currency;
+        lastModel = subOut.model;
+        mergedParsed.questions.push(...subOut.parsed.questions);
+        mergedParsed.answerEntries.push(...subOut.parsed.answerEntries);
+        mergedParsed.questionTypes.push(...subOut.parsed.questionTypes);
+        mergedParsed.pitfalls.push(...subOut.parsed.pitfalls);
+        mergedParsed.formulas.push(...subOut.parsed.formulas);
+      }
+      return {
+        parsed: mergedParsed,
+        model: lastModel,
+        inputTokens: sumIn,
+        outputTokens: sumOut,
+        estimatedCost: sumCost,
+        currency,
+        attempts: Math.max(1, sumAttempts),
+      };
+    }
+  }
+
   const subSegMap = new Map(params.segmentMap);
   subSegMap.set(params.segment.id, params.segment);
   const singleCtx = buildChapterRefContext({
@@ -466,6 +735,7 @@ async function extractSingleExercisePage(params: {
       jsonMode: params.jsonMode,
       maxOutputTokens: params.maxOutputTokens,
       unitKey: params.unitKey,
+      solveMode: params.solveMode,
       conciseFirst: params.conciseFirst,
       chunkNote: params.chunkNote,
       signal: params.signal,
@@ -484,6 +754,11 @@ async function extractSingleExercisePage(params: {
       throw err;
     }
 
+    await params.onProgress?.(
+      `单页 ${params.unitKey}（p.${params.singleBatch.pageStart}）触及输出上限，自动按题号二分拆解（第 ${depth + 1} 层）…`,
+      'warn',
+    );
+
     const boostedMaxTokens = Math.min(16384, Math.round(params.maxOutputTokens * 1.5));
     let sumIn = err.usage.inputTokens;
     let sumOut = err.usage.outputTokens;
@@ -492,7 +767,7 @@ async function extractSingleExercisePage(params: {
     let currency: Currency = err.usage.currency;
     let lastModel = params.llm.modelName;
 
-    const mergedParsed: LLMExerciseBatchOutput = {
+    const mergedParsed: ParsedExerciseBatchPayload = {
       questions: [],
       answerEntries: [],
       questionTypes: [],
@@ -500,26 +775,38 @@ async function extractSingleExercisePage(params: {
       formulas: [],
     };
 
-    for (let pi = 0; pi < parts.length; pi++) {
-      const partText = parts[pi]!;
-      const partSeg: Segment = { ...params.segment, text: partText };
-      const partBatch: ExerciseBatchSpec = {
-        ...params.singleBatch,
-        segments: [partSeg],
-        prevTailText: pi === 0 ? params.singleBatch.prevTailText : parts[pi - 1]!.slice(-350),
-        nextHeadText:
-          pi + 1 < parts.length ? parts[pi + 1]!.slice(0, 600) : params.singleBatch.nextHeadText,
-      };
-      const subOut = await extractSingleExercisePage({
-        ...params,
-        singleBatch: partBatch,
-        segment: partSeg,
-        maxOutputTokens: boostedMaxTokens,
-        unitKey: `${params.unitKey}_c${pi + 1}`,
-        conciseFirst: true,
-        chunkNote: `[页内分段拆解 第 ${pi + 1}/${parts.length} 段] 本页题目/答案极密集，请仅无损提取本段原文内的题目与答案条目，严禁遗漏。`,
-        depth: depth + 1,
-      });
+    const settledParts = await mapSettledWithConcurrency(
+      parts,
+      params.subConcurrency ?? 1,
+      async (partText, pi) => {
+        const partSeg: Segment = { ...params.segment, text: partText };
+        const partBatch: ExerciseBatchSpec = {
+          ...params.singleBatch,
+          segments: [partSeg],
+          prevTailText: pi === 0 ? params.singleBatch.prevTailText : parts[pi - 1]!.slice(-350),
+          nextHeadText:
+            pi + 1 < parts.length ? parts[pi + 1]!.slice(0, 600) : params.singleBatch.nextHeadText,
+        };
+        return extractSingleExercisePage({
+          ...params,
+          singleBatch: partBatch,
+          segment: partSeg,
+          maxOutputTokens: boostedMaxTokens,
+          unitKey: `${params.unitKey}_c${pi + 1}`,
+          conciseFirst: true,
+          allowProblemPreSplit: false,
+          chunkNote: `[页内分段拆解 第 ${pi + 1}/${parts.length} 段] 本页题目/答案极密集，请仅无损提取本段原文内的题目与答案条目，严禁遗漏。`,
+          depth: depth + 1,
+        });
+      },
+    );
+
+    for (const r of settledParts) {
+      if (r.status === 'rejected') throw r.reason;
+    }
+    for (const r of settledParts) {
+      if (r.status !== 'fulfilled') continue;
+      const subOut = r.value;
       sumIn += subOut.inputTokens;
       sumOut += subOut.outputTokens;
       sumCost = Math.round((sumCost + subOut.estimatedCost) * 10000) / 10000;
@@ -550,11 +837,12 @@ function materializeExerciseBatchOutput(params: {
   courseId: string;
   chapter: Chapter;
   batch: ExerciseBatchSpec;
-  parsed: LLMExerciseBatchOutput;
+  parsed: ParsedExerciseBatchPayload;
   ctx: ChapterRefContext;
   inputHash: string;
   hashModel: string;
   providerModel: string;
+  solveMode?: 'extract_only' | 'solve_all';
   usage: {
     inputTokens: number;
     outputTokens: number;
@@ -564,8 +852,18 @@ function materializeExerciseBatchOutput(params: {
   };
   generatedAt?: string;
 }): ExerciseBatchArtifact {
-  const { courseId, chapter, batch, parsed, ctx, inputHash, hashModel, providerModel, usage } =
-    params;
+  const {
+    courseId,
+    chapter,
+    batch,
+    parsed,
+    ctx,
+    inputHash,
+    hashModel,
+    providerModel,
+    solveMode,
+    usage,
+  } = params;
   const now = params.generatedAt ?? new Date().toISOString();
   const cite = (refs: string[], isFormula = false) =>
     expandAndValidateRefs(refs, ctx, { isFormula });
@@ -573,9 +871,35 @@ function materializeExerciseBatchOutput(params: {
   const usedIds = new Set<string>();
   const questions: Question[] = parsed.questions.map((q) => {
     const c = cite(q.refs, q.type === 'calculation');
+    const isExtractOnly = solveMode === 'extract_only';
+    const rawAns = (q.answer ?? '').trim();
+    const rawExp = (q.explanation ?? '').trim();
+
+    let answer = rawAns;
+    let explanation = rawExp;
+    let answerInferred = q.answerInferred;
+    let answerStatus: Question['answerStatus'];
+
+    if (isExtractOnly) {
+      // Strictly never keep model-inferred answers in extract_only mode
+      if (!rawAns || q.answerInferred) {
+        answer = '';
+        explanation = '';
+        answerInferred = false;
+        answerStatus = 'pending';
+      } else {
+        answer = rawAns;
+        explanation = rawExp;
+        answerInferred = false;
+        answerStatus = 'official';
+      }
+    } else {
+      answerStatus = q.answerInferred ? 'inferred' : rawAns ? 'official' : 'pending';
+    }
+
     const dedupeHash = computeQuestionDedupeHash(
       q.stem,
-      q.answer,
+      answer,
       q.type === 'choice' ? q.options : undefined,
     );
     const baseId = `${chapter.id}_ex_${dedupeHash.slice(0, 10)}`;
@@ -590,16 +914,18 @@ function materializeExerciseBatchOutput(params: {
       courseId,
       chapterId: chapter.id,
       sourceNumber: q.sourceNumber?.trim() || undefined,
-      answerInferred: q.answerInferred,
+      answerInferred,
+      answerStatus,
+      ...(q.diagram ? { diagram: q.diagram } : {}),
       type: q.type,
       difficulty: q.difficulty,
       stem: q.stem,
       options: q.type === 'choice' ? q.options : undefined,
-      answer: q.answer,
-      explanation: q.explanation,
+      answer,
+      explanation,
       citations: c.citations,
       inferred: c.inferred,
-      confidence: q.answerInferred ? 'low' : c.confidence,
+      confidence: answerInferred ? 'low' : c.confidence,
       dedupeHash,
     };
   });
@@ -660,10 +986,15 @@ export async function extractExerciseBatch(params: {
   jsonMode: 'json_object' | 'prompt_only';
   maxOutputTokens: number;
   inputHash: string;
+  solveMode?: 'extract_only' | 'solve_all';
   subPageCache?: ExerciseSubPageCache;
+  /** Max concurrent sub-page / per-problem LLM calls within this batch (default 1 for deterministic sequential order). */
+  subConcurrency?: number;
+  onProgress?: ExerciseProgressReporter;
   signal?: AbortSignal;
 }): Promise<ExerciseBatchArtifact> {
   const { batch } = params;
+  const subConcurrency = Math.max(1, Math.floor(params.subConcurrency ?? 1));
   const subChapter: Chapter = {
     ...params.chapter,
     pdfSegmentIds: batch.segments.map((s) => s.id),
@@ -689,6 +1020,7 @@ export async function extractExerciseBatch(params: {
       inputHash: params.inputHash,
       hashModel: params.llm.modelName,
       providerModel: 'skipped-unreadable-scan',
+      solveMode: params.solveMode,
       usage: { inputTokens: 0, outputTokens: 0, estimatedCost: 0, currency: 'CNY', attempts: 1 },
     });
   }
@@ -710,6 +1042,9 @@ export async function extractExerciseBatch(params: {
       jsonMode: params.jsonMode,
       maxOutputTokens: params.maxOutputTokens,
       unitKey,
+      solveMode: params.solveMode,
+      subConcurrency,
+      onProgress: params.onProgress,
       signal: params.signal,
     });
     return materializeExerciseBatchOutput({
@@ -721,6 +1056,7 @@ export async function extractExerciseBatch(params: {
       inputHash: params.inputHash,
       hashModel: params.llm.modelName,
       providerModel: out.model,
+      solveMode: params.solveMode,
       usage: {
         inputTokens: out.inputTokens,
         outputTokens: out.outputTokens,
@@ -745,8 +1081,19 @@ export async function extractExerciseBatch(params: {
     }
   }
 
+  const preSplitUnanswered =
+    !hasCachedSubPage &&
+    params.solveMode !== 'extract_only' &&
+    shouldPreSplitMultiPageBatch(params.chapter, batch);
+  if (preSplitUnanswered) {
+    await params.onProgress?.(
+      `习题批 ${unitKey}（p.${batch.pageStart}–p.${batch.pageEnd}）含多道无答案大题，跳过整批直拆单页/单题${subConcurrency > 1 ? '并行' : ''}求解`,
+      'info',
+    );
+  }
+
   let priorUsage: SubCallUsage | undefined;
-  if (!hasCachedSubPage) {
+  if (!hasCachedSubPage && !preSplitUnanswered) {
     try {
       const out = await runExerciseSubCall({
         courseId: params.courseId,
@@ -757,6 +1104,7 @@ export async function extractExerciseBatch(params: {
         jsonMode: params.jsonMode,
         maxOutputTokens: params.maxOutputTokens,
         unitKey,
+        solveMode: params.solveMode,
         signal: params.signal,
       });
       return materializeExerciseBatchOutput({
@@ -768,6 +1116,7 @@ export async function extractExerciseBatch(params: {
         inputHash: params.inputHash,
         hashModel: params.llm.modelName,
         providerModel: out.model,
+        solveMode: params.solveMode,
         usage: {
           inputTokens: out.inputTokens,
           outputTokens: out.outputTokens,
@@ -781,10 +1130,14 @@ export async function extractExerciseBatch(params: {
         throw err;
       }
       priorUsage = err.usage;
+      await params.onProgress?.(
+        `习题批 ${unitKey}（p.${batch.pageStart}–p.${batch.pageEnd}）整批触及上限（${err.usage.outputTokens} tok），自动降级为逐页/单题${subConcurrency > 1 ? '并行' : ''}拆解`,
+        'warn',
+      );
     }
   }
 
-  // Tier 2 -> Tier 3 -> Tier 4: Subdivide into single-page sub-calls with per-page persistence & intra-page chunking
+  // Tier 2 -> Tier 3 -> Tier 4: Subdivide into single-page sub-calls with per-page persistence & per-problem / intra-page chunking
   let sumIn = priorUsage?.inputTokens ?? 0;
   let sumOut = priorUsage?.outputTokens ?? 0;
   let sumCost = priorUsage?.estimatedCost ?? 0;
@@ -792,7 +1145,7 @@ export async function extractExerciseBatch(params: {
   let currency: Currency = priorUsage?.currency ?? 'CNY';
   let lastModel = params.llm.modelName;
 
-  const mergedParsed: LLMExerciseBatchOutput = {
+  const mergedParsed: ParsedExerciseBatchPayload = {
     questions: [],
     answerEntries: [],
     questionTypes: [],
@@ -800,23 +1153,28 @@ export async function extractExerciseBatch(params: {
     formulas: [],
   };
 
-  for (let si = 0; si < batch.segments.length; si++) {
-    const seg = batch.segments[si]!;
-    const pNum = seg.page ?? seg.index + 1;
+  const settledPages = await mapSettledWithConcurrency(
+    batch.segments,
+    subConcurrency,
+    async (seg, si): Promise<SubCallOutcome> => {
+      const pNum = seg.page ?? seg.index + 1;
+      const cachedPage = params.subPageCache ? await params.subPageCache.load(pNum) : null;
+      if (cachedPage && cachedPage.inputHash === params.inputHash) {
+        await params.onProgress?.(
+          `跳过已完成单页 ${unitKey}_p${pNum}（复用单页缓存，${cachedPage.parsed.questions.length} 题）`,
+          'info',
+        );
+        return {
+          parsed: cachedPage.parsed,
+          model: cachedPage.model,
+          inputTokens: cachedPage.inputTokens,
+          outputTokens: cachedPage.outputTokens,
+          estimatedCost: cachedPage.estimatedCost,
+          currency: cachedPage.currency,
+          attempts: cachedPage.attempts,
+        };
+      }
 
-    const cachedPage = params.subPageCache ? await params.subPageCache.load(pNum) : null;
-    let subOut: SubCallOutcome;
-    if (cachedPage && cachedPage.inputHash === params.inputHash) {
-      subOut = {
-        parsed: cachedPage.parsed,
-        model: cachedPage.model,
-        inputTokens: cachedPage.inputTokens,
-        outputTokens: cachedPage.outputTokens,
-        estimatedCost: cachedPage.estimatedCost,
-        currency: cachedPage.currency,
-        attempts: cachedPage.attempts,
-      };
-    } else {
       const singleBatch: ExerciseBatchSpec = {
         ...batch,
         pageStart: pNum,
@@ -829,7 +1187,7 @@ export async function extractExerciseBatch(params: {
             ? batch.segments[si + 1]!.text.trim().slice(0, 600)
             : batch.nextHeadText,
       };
-      subOut = await extractSingleExercisePage({
+      const subOut = await extractSingleExercisePage({
         courseId: params.courseId,
         chapter: params.chapter,
         singleBatch,
@@ -843,6 +1201,9 @@ export async function extractExerciseBatch(params: {
         jsonMode: params.jsonMode,
         maxOutputTokens: params.maxOutputTokens,
         unitKey: `${unitKey}_p${pNum}`,
+        solveMode: params.solveMode,
+        subConcurrency,
+        onProgress: params.onProgress,
         signal: params.signal,
       });
       await params.subPageCache?.save(pNum, {
@@ -855,8 +1216,20 @@ export async function extractExerciseBatch(params: {
         currency: subOut.currency,
         attempts: subOut.attempts,
       });
-    }
+      await params.onProgress?.(
+        `单页落盘 ${unitKey}_p${pNum}：提取 ${subOut.parsed.questions.length} 题，Token ${subOut.inputTokens}/${subOut.outputTokens}`,
+        'info',
+      );
+      return subOut;
+    },
+  );
 
+  for (const r of settledPages) {
+    if (r.status === 'rejected') throw r.reason;
+  }
+  for (const r of settledPages) {
+    if (r.status !== 'fulfilled') continue;
+    const subOut = r.value;
     sumIn += subOut.inputTokens;
     sumOut += subOut.outputTokens;
     sumCost = Math.round((sumCost + subOut.estimatedCost) * 10000) / 10000;
@@ -880,6 +1253,7 @@ export async function extractExerciseBatch(params: {
     inputHash: params.inputHash,
     hashModel: params.llm.modelName,
     providerModel: lastModel,
+    solveMode: params.solveMode,
     usage: {
       inputTokens: sumIn,
       outputTokens: sumOut,
@@ -903,6 +1277,7 @@ export function assembleExerciseChapter(params: {
   batchSize: number;
   chapterInputHash: string;
   hashModel: string;
+  solveMode?: 'extract_only' | 'solve_all';
 }): { notes: ChapterNotesJSON; questionsArtifact: ChapterQuestionsArtifact } {
   const ordered = [...params.batches].sort((a, b) => a.batchIndex - b.batchIndex);
   const mergedQuestions = mergeExerciseBatchQuestions({
@@ -1024,6 +1399,7 @@ export function assembleExerciseChapter(params: {
       extractedCount: questions.length,
       questionTypes: questionTypes.slice(0, 12),
       failedBatches: failedIndices.length ? failedIndices : undefined,
+      solveMode: params.solveMode === 'extract_only' ? 'extract_only' : undefined,
     },
     courseId: params.courseId,
     chapterId: params.chapter.id,

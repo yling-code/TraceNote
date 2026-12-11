@@ -2,6 +2,13 @@ import crypto from 'node:crypto';
 import { PdftoppmMissingError, renderPdfPageToPng } from '../parsers/pdf-vlm.js';
 import { buildAnkiCards, exportCardsToAnkiCsv } from '../pipeline/anki-builder.js';
 import {
+  buildOutlineChapterMap,
+  extractAnswerKeyEntriesFromPages,
+  matchAndBackfillQuestions,
+  type AnswerKeyPageInput,
+  type BackfillTargetQuestion,
+} from '../pipeline/answer-key-extractor.js';
+import {
   computeChapterInputHash,
   generateChapterArtifacts,
 } from '../pipeline/chapter-generator.js';
@@ -13,20 +20,26 @@ import {
   computeExerciseChapterInputHash,
   extractExerciseBatch,
   normalizeExerciseBatchSize,
+  resolveEffectiveExerciseSolveMode,
   splitExercisePagesIntoBatches,
   type ExerciseBatchSpec,
 } from '../pipeline/exercise-extractor.js';
 import { deduplicateQuestions } from '../pipeline/question-deduper.js';
 import { hydrateSegmentText } from '../pipeline/segment-hydrator.js';
 import { createProviders } from '../providers/factory.js';
-import type { MockProviderOptions } from '../providers/mock-provider.js';
-import { ConfigStore } from '../storage/config-store.js';
+import { MockProvider, type MockProviderOptions } from '../providers/mock-provider.js';
+import { OpenAICompatProvider } from '../providers/openai-compat.js';
+import type { LLMProvider, VLMProvider } from '../providers/types.js';
+import { ConfigStore, resolveEffectiveLlm, resolveEffectiveVlm } from '../storage/config-store.js';
 import {
   CourseLockedError,
   FSStore,
   NotFoundError,
   ReadOnlyCourseError,
   ValidationError,
+  applyQuestionOverride,
+  applyQuestionOverrides,
+  buildQuestionOverrideHashIndex,
   isPidAlive,
   newId,
   sha256Hex,
@@ -35,6 +48,7 @@ import {
   CURRENT_CHAPTERIZER_VERSION,
   SCAN_PAGE_WARNING_TEXT,
   SCHEMA_VERSION,
+  VLM_OCR_ANSWER_KEY_PROMPT,
   VLM_OCR_DEFAULT_PROMPT,
   VLM_OCR_EXERCISE_PROMPT,
   VLM_OCR_PROMPT_VERSION,
@@ -46,6 +60,7 @@ import type {
   ChapterNotesJSON,
   Course,
   ExerciseBatchArtifact,
+  ExerciseSolveMode,
   Job,
   JobStage,
   JobStageState,
@@ -55,6 +70,7 @@ import type {
   Segment,
   VlmPageArtifact,
 } from '../types/schemas.js';
+import { resolveQuestionAnswerStatus } from '../utils/diagram-utils.js';
 
 function detectSuspiciousVlmSolving(text: string, isExerciseHint: boolean): string | null {
   const trimmed = text.trim();
@@ -82,6 +98,8 @@ export interface StartBuildOptions {
   chapterIds?: string[];
   /** Number of pages per batch for `kind='exercise'` chapters (1..4, default 2). */
   exerciseBatchSize?: number;
+  /** Exercise solving strategy: 'auto' (extract_only if answer_key exists, else solve_all), 'extract_only', or 'solve_all'. */
+  exerciseSolveMode?: ExerciseSolveMode;
   useMock?: boolean;
   mockVlm?: boolean;
   mockOptions?: MockProviderOptions;
@@ -90,11 +108,19 @@ export interface StartBuildOptions {
 
 export interface ResumeBuildOptions {
   exerciseBatchSize?: number;
+  exerciseSolveMode?: ExerciseSolveMode;
   useMock?: boolean;
   mockVlm?: boolean;
   mockOptions?: MockProviderOptions;
   awaitCompletion?: boolean;
   staleMs?: number;
+}
+
+export interface StartBackfillOptions {
+  useMock?: boolean;
+  mockVlm?: boolean;
+  mockOptions?: MockProviderOptions;
+  awaitCompletion?: boolean;
 }
 
 class JobCancelledError extends Error {
@@ -104,22 +130,77 @@ class JobCancelledError extends Error {
   }
 }
 
+function withLlmConcurrencyLimit(llm: LLMProvider, maxConcurrent: number): LLMProvider {
+  const limit = Math.max(1, Math.floor(maxConcurrent));
+  let active = 0;
+  const waiters: Array<() => void> = [];
+
+  const acquire = (signal?: AbortSignal): Promise<void> => {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason ?? new JobCancelledError());
+    }
+    if (active < limit) {
+      active++;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const onGrant = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        const idx = waiters.indexOf(onGrant);
+        if (idx >= 0) waiters.splice(idx, 1);
+        reject(signal?.reason ?? new JobCancelledError());
+      };
+      waiters.push(onGrant);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  };
+
+  const release = () => {
+    const next = waiters.shift();
+    if (next) {
+      next();
+    } else {
+      active = Math.max(0, active - 1);
+    }
+  };
+
+  return {
+    modelName: llm.modelName,
+    async completeJson(req) {
+      await acquire(req.signal);
+      try {
+        return await llm.completeJson(req);
+      } finally {
+        release();
+      }
+    },
+  };
+}
+
 const STAGE_WEIGHTS: Record<string, number> = {
   vlm_ocr: 20,
   generate_chapters: 70,
+  backfill_answers: 15,
   build_anki: 10,
 };
 
 function calcProgress(stages: JobStageState[]): number {
-  let pct = 0;
+  let totalWeight = 0;
+  let weightedDone = 0;
   for (const s of stages) {
     const w = STAGE_WEIGHTS[s.stage] ?? 0;
-    if (s.status === 'completed' || s.status === 'skipped') pct += w;
+    if (w <= 0) continue;
+    totalWeight += w;
+    if (s.status === 'completed' || s.status === 'skipped') weightedDone += w;
     else if ((s.status === 'running' || s.status === 'failed') && s.totalUnits > 0) {
-      pct += (w * Math.min(s.completedUnits, s.totalUnits)) / s.totalUnits;
+      weightedDone += (w * Math.min(s.completedUnits, s.totalUnits)) / s.totalUnits;
     }
   }
-  return Math.min(100, Math.round(pct));
+  if (totalWeight <= 0) return 0;
+  return Math.min(100, Math.round((weightedDone / totalWeight) * 100));
 }
 
 export class JobEngine {
@@ -169,12 +250,29 @@ export class JobEngine {
       targets = chapters;
     }
 
+    const hasAnswerKey = course.sources.some((s) => s.contentMode === 'answer_key');
     const now = new Date().toISOString();
+    const stages: JobStageState[] = [
+      { stage: 'vlm_ocr', status: 'pending', totalUnits: 0, completedUnits: 0 },
+      { stage: 'generate_chapters', status: 'pending', totalUnits: 0, completedUnits: 0 },
+      ...(hasAnswerKey
+        ? [
+            {
+              stage: 'backfill_answers' as const,
+              status: 'pending' as const,
+              totalUnits: 0,
+              completedUnits: 0,
+            },
+          ]
+        : []),
+      { stage: 'build_anki', status: 'pending', totalUnits: 1, completedUnits: 0 },
+    ];
     const job: Job = {
       id: newId('job'),
       courseId,
       type: 'build',
       mode,
+      exerciseSolveMode: options.exerciseSolveMode,
       useMock: Boolean(options.useMock),
       trialConfig:
         mode === 'trial' && !options.chapterIds?.length
@@ -184,9 +282,58 @@ export class JobEngine {
       status: 'queued',
       currentStage: 'vlm_ocr',
       progressPercent: 0,
+      stages,
+      failedUnits: [],
+      bootId: this.bootId,
+      pid: process.pid,
+      heartbeatAt: now,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await this.store.clearCancelSignal(courseId, job.id);
+    await this.store.saveJob(job);
+    await this.store.saveCourse({ ...course, latestJobId: job.id, updatedAt: now });
+    return this.launch(job, options);
+  }
+
+  /**
+   * Launch an independent answer-key backfill job (zero re-runs of completed lecture/exercise chapters).
+   */
+  async startBackfillAnswersJob(
+    courseId: string,
+    options: StartBackfillOptions = {},
+  ): Promise<Job> {
+    const course = await this.store.loadCourse(courseId);
+    if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
+    if (course.isDemo) {
+      throw new ReadOnlyCourseError('内置示例课为只读体验课程，不可执行答案回填。');
+    }
+    const answerKeys = course.sources.filter(
+      (s) => s.kind === 'pdf' && s.contentMode === 'answer_key',
+    );
+    if (!answerKeys.length) {
+      throw new ValidationError(
+        '本课程尚未配置配套答案册（请上传或标记至少 1 份 contentMode="answer_key" 的 PDF）。',
+      );
+    }
+    const activeLock = await this.store.getActiveCourseLock(courseId);
+    if (activeLock) throw new CourseLockedError(courseId, activeLock);
+
+    const now = new Date().toISOString();
+    const job: Job = {
+      id: newId('job'),
+      courseId,
+      type: 'backfill_answers',
+      mode: 'full',
+      useMock: Boolean(options.useMock),
+      targetChapterIds: [],
+      status: 'queued',
+      currentStage: 'vlm_ocr',
+      progressPercent: 0,
       stages: [
         { stage: 'vlm_ocr', status: 'pending', totalUnits: 0, completedUnits: 0 },
-        { stage: 'generate_chapters', status: 'pending', totalUnits: 0, completedUnits: 0 },
+        { stage: 'backfill_answers', status: 'pending', totalUnits: 0, completedUnits: 0 },
         { stage: 'build_anki', status: 'pending', totalUnits: 1, completedUnits: 0 },
       ],
       failedUnits: [],
@@ -257,9 +404,10 @@ export class JobEngine {
   }> {
     const course = await this.store.loadCourse(courseId);
     if (!course) return { chapterCount: 0, completedCount: 0, questionCount: 0, cardCount: 0 };
-    const [allChapters, manualOverrides] = await Promise.all([
+    const [allChapters, manualOverrides, questionOverrides] = await Promise.all([
       this.store.loadChapters(courseId),
       this.store.listManualPageOverrides(courseId),
+      this.store.loadQuestionOverrides(courseId),
     ]);
     const manualKeys = new Set(
       manualOverrides.filter((m) => m.text.trim().length > 0).map((m) => `${m.sourceId}:${m.page}`),
@@ -280,13 +428,18 @@ export class JobEngine {
       if (q) rawQs.push(...q.questions);
       if (extraQ) rawQs.push(...extraQ.questions);
     }
-    const dedupedQs = deduplicateQuestions(rawQs, { chapterKinds });
+    const dedupedQs = applyQuestionOverrides(
+      deduplicateQuestions(rawQs, { chapterKinds }),
+      questionOverrides,
+    );
     const cards = allNotes.length
       ? buildAnkiCards({ courseId, notesList: allNotes, questions: dedupedQs })
       : [];
-    if (cards.length) {
+    if (allNotes.length) {
       await this.store.saveAnkiCards(courseId, cards);
-      await this.store.saveAnkiCsv(courseId, exportCardsToAnkiCsv(cards, course.title));
+      if (cards.length) {
+        await this.store.saveAnkiCsv(courseId, exportCardsToAnkiCsv(cards, course.title));
+      }
     }
 
     // Preserve manual_override flags even if overrides.sources came from VLM stage
@@ -385,7 +538,7 @@ export class JobEngine {
     const allJobs = await this.store.rebuildJobsIndex();
     const byCourse = new Map<string, Job[]>();
     for (const job of allJobs) {
-      if (job.type !== 'build') continue;
+      if (job.type !== 'build' && job.type !== 'backfill_answers') continue;
       if (job.status !== 'running' && job.status !== 'queued' && job.status !== 'interrupted') {
         continue;
       }
@@ -536,13 +689,54 @@ export class JobEngine {
         if (mo.text.trim().length > 0) manualByPageKey.set(`${mo.sourceId}:${mo.page}`, mo);
       }
 
-      const targetChapters = allChapters.filter((c) => job.targetChapterIds.includes(c.id));
-      const providers = createProviders(config, {
-        useMock: options.useMock ?? job.useMock,
-        mockVlm: options.mockVlm,
-        mockOptions: options.mockOptions,
-      });
-      const pureTextMode = providers.vlm === null;
+      const isBackfillOnlyJob = job.type === 'backfill_answers';
+      const targetChapters = isBackfillOnlyJob
+        ? []
+        : allChapters.filter((c) => job.targetChapterIds.includes(c.id));
+      const useMock = options.useMock ?? job.useMock;
+
+      let llmProvider: LLMProvider | null = null;
+      let vlmProvider: VLMProvider | null = null;
+      let llmConcurrency = 1;
+      let vlmConcurrency = 1;
+      let jsonMode: 'json_object' | 'prompt_only' = 'json_object';
+      let maxOutputTokens = 6144;
+
+      if (isBackfillOnlyJob) {
+        if (useMock) {
+          const mock = new MockProvider(options.mockOptions);
+          const enableVlm = options.mockVlm ?? resolveEffectiveVlm(config) !== null;
+          llmProvider = mock;
+          vlmProvider = enableVlm ? mock : null;
+        } else {
+          const llmCfg = resolveEffectiveLlm(config);
+          const vlmCfg = resolveEffectiveVlm(config);
+          if (llmCfg) {
+            llmProvider = new OpenAICompatProvider(llmCfg);
+            llmConcurrency = llmCfg.concurrency;
+            jsonMode = llmCfg.jsonMode;
+            maxOutputTokens = llmCfg.maxOutputTokens;
+          }
+          if (vlmCfg) {
+            vlmProvider = new OpenAICompatProvider(vlmCfg);
+            vlmConcurrency = Math.min(6, Math.max(1, vlmCfg.concurrency, llmConcurrency));
+          }
+        }
+      } else {
+        const providers = createProviders(config, {
+          useMock,
+          mockVlm: options.mockVlm,
+          mockOptions: options.mockOptions,
+        });
+        llmProvider = providers.llm;
+        vlmProvider = providers.vlm;
+        llmConcurrency = providers.concurrency;
+        vlmConcurrency = providers.vlmConcurrency;
+        jsonMode = providers.jsonMode;
+        maxOutputTokens = providers.maxOutputTokens;
+      }
+
+      const pureTextMode = vlmProvider === null;
       const exerciseBatchSize = normalizeExerciseBatchSize(options.exerciseBatchSize);
 
       job.status = 'running';
@@ -551,7 +745,7 @@ export class JobEngine {
       await save();
       await this.store.saveCourse({
         ...course,
-        status: 'building',
+        status: isBackfillOnlyJob ? course.status : 'building',
         latestJobId: job.id,
         updatedAt: new Date().toISOString(),
       });
@@ -561,7 +755,7 @@ export class JobEngine {
         for (const s of await this.store.loadParsedSegments(courseId, src.id)) segMap.set(s.id, s);
       }
 
-      // Stage 1: VLM OCR (skips pages with manual override — P0-3)
+      // Stage 1: VLM OCR (skips pages with manual override — P0-3; also scans answer_key PDFs)
       job.currentStage = 'vlm_ocr';
       const vlmSt = stageOf('vlm_ocr');
       const vlmTargets: Array<{
@@ -571,6 +765,7 @@ export class JobEngine {
         seg: Segment;
         sha256: string;
         pdfPath: string;
+        isAnswerKey: boolean;
       }> = [];
       const seenVlmKey = new Set<string>();
       for (const ch of targetChapters) {
@@ -591,6 +786,33 @@ export class JobEngine {
                 seg,
                 sha256: src.sha256,
                 pdfPath,
+                isAnswerKey: false,
+              });
+            }
+          }
+        }
+      }
+      // Also enqueue scanned/formula_dense pages from answer_key PDFs (reusing permanent artifacts/vlm/ cache)
+      const answerKeySourcesInitial = course.sources.filter(
+        (s) => s.kind === 'pdf' && s.contentMode === 'answer_key',
+      );
+      for (const src of answerKeySourcesInitial) {
+        const pdfPath = this.store.resolveCourseSubpath(courseId, src.relativePath);
+        for (const seg of segMap.values()) {
+          if (seg.sourceId !== src.id || seg.kind !== 'pdf_page') continue;
+          if (seg.page && seg.pageKind && seg.pageKind !== 'text') {
+            const k = `${src.id}:${seg.page}`;
+            if (manualByPageKey.has(k)) continue;
+            if (!seenVlmKey.has(k)) {
+              seenVlmKey.add(k);
+              vlmTargets.push({
+                sourceId: src.id,
+                sourceName: src.name,
+                page: seg.page,
+                seg,
+                sha256: src.sha256,
+                pdfPath,
+                isAnswerKey: true,
               });
             }
           }
@@ -606,11 +828,11 @@ export class JobEngine {
       }));
       vlmSt.totalUnits = vlmTargets.length;
 
-      if (!providers.vlm || !vlmTargets.length) {
+      if (!vlmProvider || !vlmTargets.length) {
         vlmSt.status = 'skipped';
         vlmSt.completedUnits = 0;
         vlmSt.finishedAt = new Date().toISOString();
-        if (!providers.vlm && vlmTargets.length) {
+        if (!vlmProvider && vlmTargets.length) {
           const scans = vlmTargets
             .filter((t) => t.seg.pageKind === 'scanned')
             .map((t) => `p${t.page}`);
@@ -621,12 +843,13 @@ export class JobEngine {
           );
         }
       } else {
-        const hashForTag = (t: (typeof vlmTargets)[number], promptTag: 'ex' | 'lec') =>
+        const hashForTag = (t: (typeof vlmTargets)[number], promptTag: 'ex' | 'lec' | 'ak') =>
           sha256Hex(
-            `${t.sha256}:p${t.page}:${providers.vlm!.modelName}:${SCHEMA_VERSION}:${VLM_OCR_PROMPT_VERSION}:${promptTag}`,
+            `${t.sha256}:p${t.page}:${vlmProvider.modelName}:${SCHEMA_VERSION}:${VLM_OCR_PROMPT_VERSION}:${promptTag}`,
             16,
           );
         const hashFor = (t: (typeof vlmTargets)[number]) => {
+          if (t.isAnswerKey) return hashForTag(t, 'ak');
           const srcMeta = sourcesClone.find((s) => s.id === t.sourceId);
           const pageMeta = srcMeta?.pages?.find((p) => p.page === t.page);
           return hashForTag(t, pageMeta?.isExercisePage ? 'ex' : 'lec');
@@ -642,7 +865,8 @@ export class JobEngine {
           // Reuse clean v2-strict-ocr cache even after a page is later promoted lec -> ex
           const cacheHit =
             cached &&
-            (cached.inputHash === hashFor(t) || cached.inputHash === hashForTag(t, 'lec'));
+            (cached.inputHash === hashFor(t) ||
+              (!t.isAnswerKey && cached.inputHash === hashForTag(t, 'lec')));
           if (cacheHit) {
             cachedCount++;
             vlmArtifactByKey.set(pageKey, cached);
@@ -657,11 +881,11 @@ export class JobEngine {
         }
         vlmSt.status = 'running';
         vlmSt.startedAt = vlmSt.startedAt ?? new Date().toISOString();
-        vlmSt.completedUnits = Math.max(vlmSt.completedUnits, cachedCount);
+        vlmSt.completedUnits = cachedCount;
         await save();
 
         const vlmWorkerCount = Math.min(
-          Math.max(1, providers.vlmConcurrency),
+          Math.max(1, vlmConcurrency),
           Math.max(1, pendingVlmTargets.length),
         );
         if (pendingVlmTargets.length > 0) {
@@ -684,11 +908,16 @@ export class JobEngine {
               binaryPath: config.pdftoppmPath,
               signal: ctrl.signal,
             });
-            const ocr = await providers.vlm!.ocrPage({
+            const ocrPrompt = t.isAnswerKey
+              ? VLM_OCR_ANSWER_KEY_PROMPT
+              : pageMeta?.isExercisePage
+                ? VLM_OCR_EXERCISE_PROMPT
+                : VLM_OCR_DEFAULT_PROMPT;
+            const ocr = await vlmProvider.ocrPage({
               pngBuffer: png,
               page: t.page,
               sourceId: t.sourceId,
-              prompt: pageMeta?.isExercisePage ? VLM_OCR_EXERCISE_PROMPT : VLM_OCR_DEFAULT_PROMPT,
+              prompt: ocrPrompt,
               signal: ctrl.signal,
             });
             if (ocr.finishReason === 'length') {
@@ -708,10 +937,9 @@ export class JobEngine {
             await this.store.saveVlmPage(courseId, savedArt);
             vlmArtifactByKey.set(pageKey, savedArt);
             vlmVerifiedPages.add(pageKey);
-            const solveWarn = detectSuspiciousVlmSolving(
-              ocr.text,
-              Boolean(pageMeta?.isExercisePage),
-            );
+            const solveWarn = t.isAnswerKey
+              ? null
+              : detectSuspiciousVlmSolving(ocr.text, Boolean(pageMeta?.isExercisePage));
             if (pageMeta) {
               pageMeta.ocrStatus = 'vlm_done';
               pageMeta.warning = solveWarn ?? undefined;
@@ -823,353 +1051,597 @@ export class JobEngine {
       // Post-OCR secondary exercise detection for scanned PDFs whose text layer was empty at ingest
       let newlyDetectedExPages = 0;
       const promotedExerciseChapterIds: string[] = [];
-      for (const src of effectiveSources) {
-        if (src.kind !== 'pdf' || src.contentMode === 'lecture' || !src.pages?.length) continue;
-        const allowPostOcrDetect =
-          (course.chapterizerVersion ?? 1) >= CURRENT_CHAPTERIZER_VERSION ||
-          src.contentMode === 'auto';
-        if (!allowPostOcrDetect) continue;
-        const hasHydratedScan = src.pages.some(
-          (p) => p.kind !== 'text' && vlmVerifiedPages.has(`${src.id}:${p.page}`),
-        );
-        if (!hasHydratedScan) continue;
-
-        const srcSegs: Segment[] = [];
-        for (const seg of segMap.values()) {
-          if (seg.sourceId === src.id && seg.kind === 'pdf_page') srcSegs.push(seg);
-        }
-        const reClassified = classifySourceExercisePages(src, srcSegs, { useHydratedText: true });
-        const byPage = new Map(reClassified.pages.map((p) => [p.page, p]));
-        let sourceChanged = false;
-        for (const p of src.pages) {
-          const next = byPage.get(p.page);
-          if (!next) continue;
-          if (Boolean(next.isExercisePage) && !p.isExercisePage) {
-            newlyDetectedExPages++;
-            sourceChanged = true;
-          } else if (Boolean(next.isAnswerPage) !== Boolean(p.isAnswerPage)) {
-            sourceChanged = true;
-          }
-          p.isExercisePage = next.isExercisePage;
-          p.isAnswerPage = next.isAnswerPage;
-          p.exerciseSignalScore = next.exerciseSignalScore;
-        }
-        if (sourceChanged) {
-          updatedSources = effectiveSources;
-        }
-
-        for (const ch of targetChapters) {
-          if (ch.pdfSourceId !== src.id || !ch.pageStart || !ch.pageEnd) continue;
-          if ((ch.kind ?? 'lecture') === 'exercise') continue;
-          const chPages = src.pages.filter((p) => p.page >= ch.pageStart! && p.page <= ch.pageEnd!);
-          const exCount = chPages.filter((p) => p.isExercisePage).length;
-          if (chPages.length > 0 && (exCount >= 2 || exCount * 2 >= chPages.length)) {
-            const ansPages = chPages.filter((p) => p.isAnswerPage).map((p) => p.page);
-            ch.kind = 'exercise';
-            ch.answerPageNumbers = ansPages.length ? ansPages : undefined;
-            promotedExerciseChapterIds.push(ch.id);
-          }
-        }
-      }
-      if (newlyDetectedExPages > 0 || promotedExerciseChapterIds.length > 0) {
-        updatedSources = effectiveSources;
-        await this.store.saveChapters(courseId, allChapters);
-        await log(
-          'info',
-          `OCR 后二次探测新增识别 ${newlyDetectedExPages} 页习题页${promotedExerciseChapterIds.length ? `，自动切换 ${promotedExerciseChapterIds.length} 个章节（${promotedExerciseChapterIds.join(', ')}）为习题册无损拆题模式` : ''}。`,
-          'vlm_ocr',
-        );
-      }
-
-      await save();
-
-      // Stage 2: Lecture single-call OR Exercise 2-page batching (product-as-truth resume)
-      job.currentStage = 'generate_chapters';
-      const genSt = stageOf('generate_chapters');
-
-      type LecturePlan = {
-        kind: 'lecture';
-        chapter: Chapter;
-        inputHash: string;
-        cached: boolean;
-      };
-      type ExercisePlan = {
-        kind: 'exercise';
-        chapter: Chapter;
-        batches: ExerciseBatchSpec[];
-        batchHashes: string[];
-        cachedBatches: Map<number, ExerciseBatchArtifact>;
-        chapterInputHash: string;
-        fullyCached: boolean;
-      };
-
-      const plans = new Map<string, LecturePlan | ExercisePlan>();
-      let totalWorkUnits = 0;
-      let preCachedUnits = 0;
-
-      for (const ch of targetChapters) {
-        if ((ch.kind ?? 'lecture') === 'exercise') {
-          const pdfSegs = ch.pdfSegmentIds
-            .map((id) => segMap.get(id))
-            .filter((s): s is Segment => Boolean(s));
-          const batches = splitExercisePagesIntoBatches({
-            chapter: ch,
-            pdfSegments: pdfSegs,
-            batchSize: exerciseBatchSize,
-          });
-          const batchHashes = batches.map((batch) =>
-            computeExerciseBatchInputHash({
-              chapter: ch,
-              batch,
-              providerModel: providers.llm.modelName,
-              pureTextMode,
-              vlmVerifiedPages,
-            }),
-          );
-          const chapterInputHash = computeExerciseChapterInputHash(exerciseBatchSize, batchHashes);
-          const cachedBatches = new Map<number, ExerciseBatchArtifact>();
-          for (let i = 0; i < batches.length; i++) {
-            const b = batches[i]!;
-            const cached = await this.store.loadExerciseBatch(courseId, ch.id, b.batchIndex);
-            if (cached && cached.inputHash === batchHashes[i]) {
-              cachedBatches.set(b.batchIndex, cached);
-            }
-          }
-          const [exN, exQ] = await Promise.all([
-            this.store.loadChapterNotes(courseId, ch.id),
-            this.store.loadChapterQuestions(courseId, ch.id),
-          ]);
-          const fullyCached =
-            cachedBatches.size === batches.length &&
-            exN?.inputHash === chapterInputHash &&
-            exQ?.inputHash === chapterInputHash;
-
-          const units = Math.max(1, batches.length);
-          totalWorkUnits += units;
-          preCachedUnits += fullyCached ? units : cachedBatches.size;
-
-          plans.set(ch.id, {
-            kind: 'exercise',
-            chapter: ch,
-            batches,
-            batchHashes,
-            cachedBatches,
-            chapterInputHash,
-            fullyCached,
-          });
-        } else {
-          const segs = [...ch.pdfSegmentIds, ...ch.transcriptSegmentIds]
-            .map((id) => segMap.get(id))
-            .filter((s): s is Segment => Boolean(s));
-          const inputHash = computeChapterInputHash({
-            chapter: ch,
-            segments: segs,
-            providerModel: providers.llm.modelName,
-            pureTextMode,
-            vlmVerifiedPages,
-          });
-          const [exN, exQ] = await Promise.all([
-            this.store.loadChapterNotes(courseId, ch.id),
-            this.store.loadChapterQuestions(courseId, ch.id),
-          ]);
-          const cached = exN?.inputHash === inputHash && exQ?.inputHash === inputHash;
-          totalWorkUnits += 1;
-          if (cached) preCachedUnits += 1;
-          plans.set(ch.id, { kind: 'lecture', chapter: ch, inputHash, cached });
-        }
-      }
-
-      genSt.totalUnits = totalWorkUnits;
-      genSt.status = 'running';
-      genSt.startedAt = genSt.startedAt ?? new Date().toISOString();
-      genSt.completedUnits = Math.max(genSt.completedUnits, preCachedUnits);
-      await save();
-
-      const runChapter = async (ch: Chapter) => {
-        await checkCancel();
-        const plan = plans.get(ch.id)!;
-
-        if (plan.kind === 'lecture') {
-          if (plan.cached) {
-            await log('info', `跳过已完成章节 ${ch.id}（复用已落盘产物）`, 'generate_chapters');
-            return;
-          }
-          try {
-            const res = await generateChapterArtifacts({
-              courseId,
-              chapter: ch,
-              modality: course.modality,
-              pureTextMode,
-              vlmVerifiedPages,
-              sources: effectiveSources,
-              segmentMap: segMap,
-              llm: providers.llm,
-              jsonMode: providers.jsonMode,
-              maxOutputTokens: providers.maxOutputTokens,
-              inputHash: plan.inputHash,
-              signal: ctrl.signal,
-            });
-            await this.store.saveChapterNotes(courseId, res.notes);
-            await this.store.saveChapterQuestions(courseId, res.questionsArtifact);
-            genSt.completedUnits++;
-            const retryNote = res.attempts > 1 ? `（重试 ${res.attempts - 1} 次）` : '';
-            await log(
-              'info',
-              `完成章节 ${ch.id}${retryNote}：公式 ${res.notes.formulas.length}，补充 ${res.notes.supplements.length}，题库 ${res.questionsArtifact.questions.length}，Token ${res.notes.usage.inputTokens}/${res.notes.usage.outputTokens}`,
-              'generate_chapters',
-            );
-          } catch (err) {
-            if (err instanceof JobCancelledError || (await isCancelled())) {
-              throw new JobCancelledError();
-            }
-            job.failedUnits.push({
-              unitKey: `chapter:${ch.id}`,
-              stage: 'generate_chapters',
-              error: String(err),
-            });
-            await log('error', `章节 ${ch.id} 失败：${String(err)}`, 'generate_chapters');
-          }
-          await save();
-          return;
-        }
-
-        // Exercise chapter: per-batch product-as-truth extraction & resume
-        if (plan.fullyCached) {
-          await log(
-            'info',
-            `跳过已完成习题章 ${ch.id}（复用全部 ${plan.batches.length} 批产物）`,
-            'generate_chapters',
-          );
-          return;
-        }
-
-        const completedBatches: ExerciseBatchArtifact[] = [];
-        const failedBatchIndices: number[] = [];
-
-        for (let i = 0; i < plan.batches.length; i++) {
-          await checkCancel();
-          const batch = plan.batches[i]!;
-          const batchHash = plan.batchHashes[i]!;
-          const unitKey = `exercise_batch:${ch.id}:b${String(batch.batchIndex).padStart(2, '0')}`;
-          const cached = plan.cachedBatches.get(batch.batchIndex);
-          if (cached) {
-            completedBatches.push(cached);
-            await log(
-              'info',
-              `跳过已完成习题批 ${unitKey}（p.${batch.pageStart}–p.${batch.pageEnd}，复用落盘）`,
-              'generate_chapters',
-            );
+      if (!isBackfillOnlyJob) {
+        for (const src of effectiveSources) {
+          if (
+            src.kind !== 'pdf' ||
+            src.contentMode === 'lecture' ||
+            src.contentMode === 'answer_key' ||
+            !src.pages?.length
+          ) {
             continue;
           }
-
-          try {
-            const art = await extractExerciseBatch({
-              courseId,
-              chapter: ch,
-              batch,
-              modality: course.modality,
-              pureTextMode,
-              vlmVerifiedPages,
-              sources: effectiveSources,
-              segmentMap: segMap,
-              llm: providers.llm,
-              jsonMode: providers.jsonMode,
-              maxOutputTokens: providers.maxOutputTokens,
-              inputHash: batchHash,
-              subPageCache: {
-                load: (page) =>
-                  this.store.loadExerciseSubPageCache(courseId, ch.id, batch.batchIndex, page),
-                save: (page, entry) =>
-                  this.store.saveExerciseSubPageCache(
-                    courseId,
-                    ch.id,
-                    batch.batchIndex,
-                    page,
-                    entry,
-                  ),
-              },
-              signal: ctrl.signal,
-            });
-            await this.store.saveExerciseBatch(courseId, art);
-            await this.store.clearExerciseSubPageCache(
-              courseId,
-              ch.id,
-              batch.batchIndex,
-              batch.segments.map((s) => s.page ?? s.index + 1),
-            );
-            completedBatches.push(art);
-            genSt.completedUnits++;
-            await log(
-              'info',
-              `完成习题批 ${unitKey}（p.${batch.pageStart}–p.${batch.pageEnd}）：提取 ${art.questions.length} 题，答案条目 ${art.answerEntries.length}`,
-              'generate_chapters',
-            );
-          } catch (err) {
-            if (err instanceof JobCancelledError || (await isCancelled())) {
-              throw new JobCancelledError();
-            }
-            failedBatchIndices.push(batch.batchIndex);
-            job.failedUnits.push({
-              unitKey,
-              stage: 'generate_chapters',
-              error: String(err),
-            });
-            await log('error', `习题批 ${unitKey} 失败：${String(err)}`, 'generate_chapters');
-          }
-          await save();
-        }
-
-        if (completedBatches.length > 0 || plan.batches.length === 0) {
-          const finalChapterHash =
-            failedBatchIndices.length > 0
-              ? `${plan.chapterInputHash}:partial`
-              : plan.chapterInputHash;
-          const assembled = assembleExerciseChapter({
-            courseId,
-            chapter: ch,
-            batches: completedBatches,
-            totalBatches: plan.batches.length,
-            failedBatchIndices,
-            batchSize: exerciseBatchSize,
-            chapterInputHash: finalChapterHash,
-            hashModel: providers.llm.modelName,
-          });
-          await this.store.saveChapterNotes(courseId, assembled.notes);
-          await this.store.saveChapterQuestions(courseId, assembled.questionsArtifact);
-          if (plan.batches.length === 0) {
-            genSt.completedUnits++;
-          }
-          await log(
-            failedBatchIndices.length ? 'warn' : 'info',
-            `汇总习题章 ${ch.id}：完成 ${completedBatches.length}/${plan.batches.length} 批，合计提取 ${assembled.questionsArtifact.questions.length} 题`,
-            'generate_chapters',
+          const allowPostOcrDetect =
+            (course.chapterizerVersion ?? 1) >= CURRENT_CHAPTERIZER_VERSION ||
+            src.contentMode === 'auto';
+          if (!allowPostOcrDetect) continue;
+          const hasHydratedScan = src.pages.some(
+            (p) => p.kind !== 'text' && vlmVerifiedPages.has(`${src.id}:${p.page}`),
           );
-          await save();
-        }
-      };
+          if (!hasHydratedScan) continue;
 
-      let cursor = 0;
-      const worker = async () => {
-        while (cursor < targetChapters.length) {
-          await checkCancel();
-          const ch = targetChapters[cursor++];
-          if (ch) await runChapter(ch);
+          const srcSegs: Segment[] = [];
+          for (const seg of segMap.values()) {
+            if (seg.sourceId === src.id && seg.kind === 'pdf_page') srcSegs.push(seg);
+          }
+          const reClassified = classifySourceExercisePages(src, srcSegs, { useHydratedText: true });
+          const byPage = new Map(reClassified.pages.map((p) => [p.page, p]));
+          let sourceChanged = false;
+          for (const p of src.pages) {
+            const next = byPage.get(p.page);
+            if (!next) continue;
+            if (Boolean(next.isExercisePage) && !p.isExercisePage) {
+              newlyDetectedExPages++;
+              sourceChanged = true;
+            } else if (Boolean(next.isAnswerPage) !== Boolean(p.isAnswerPage)) {
+              sourceChanged = true;
+            }
+            p.isExercisePage = next.isExercisePage;
+            p.isAnswerPage = next.isAnswerPage;
+            p.exerciseSignalScore = next.exerciseSignalScore;
+          }
+          if (sourceChanged) {
+            updatedSources = effectiveSources;
+          }
+
+          for (const ch of targetChapters) {
+            if (ch.pdfSourceId !== src.id || !ch.pageStart || !ch.pageEnd) continue;
+            if ((ch.kind ?? 'lecture') === 'exercise') continue;
+            const chPages = src.pages.filter(
+              (p) => p.page >= ch.pageStart! && p.page <= ch.pageEnd!,
+            );
+            const exCount = chPages.filter((p) => p.isExercisePage).length;
+            if (chPages.length > 0 && (exCount >= 2 || exCount * 2 >= chPages.length)) {
+              const ansPages = chPages.filter((p) => p.isAnswerPage).map((p) => p.page);
+              ch.kind = 'exercise';
+              ch.answerPageNumbers = ansPages.length ? ansPages : undefined;
+              promotedExerciseChapterIds.push(ch.id);
+            }
+          }
         }
-      };
-      const workerCount = Math.min(Math.max(1, providers.concurrency), targetChapters.length);
-      const settled = await Promise.allSettled(Array.from({ length: workerCount }, worker));
-      if (
-        (await isCancelled()) ||
-        settled.some((r) => r.status === 'rejected' && r.reason instanceof JobCancelledError)
-      ) {
-        throw new JobCancelledError();
+        if (newlyDetectedExPages > 0 || promotedExerciseChapterIds.length > 0) {
+          updatedSources = effectiveSources;
+          await this.store.saveChapters(courseId, allChapters);
+          await log(
+            'info',
+            `OCR 后二次探测新增识别 ${newlyDetectedExPages} 页习题页${promotedExerciseChapterIds.length ? `，自动切换 ${promotedExerciseChapterIds.length} 个章节（${promotedExerciseChapterIds.join(', ')}）为习题册无损拆题模式` : ''}。`,
+            'vlm_ocr',
+          );
+        }
       }
 
-      const chFails = job.failedUnits.filter((u) => u.stage === 'generate_chapters');
-      genSt.status = chFails.length ? 'failed' : 'completed';
-      genSt.error = chFails.length ? `${chFails.length} 个生成单元失败` : undefined;
-      genSt.finishedAt = new Date().toISOString();
       await save();
+
+      const sharedLlm = llmProvider ? withLlmConcurrencyLimit(llmProvider, llmConcurrency) : null;
+
+      // Stage 2: Lecture single-call OR Exercise 2-page batching (product-as-truth resume; skipped for backfill_answers jobs)
+      if (!isBackfillOnlyJob && sharedLlm) {
+        job.currentStage = 'generate_chapters';
+        const genSt = stageOf('generate_chapters');
+        const requestedSolveMode = options.exerciseSolveMode ?? job.exerciseSolveMode ?? 'auto';
+        const effectiveSolveMode = resolveEffectiveExerciseSolveMode(
+          requestedSolveMode,
+          effectiveSources,
+        );
+
+        type LecturePlan = {
+          kind: 'lecture';
+          chapter: Chapter;
+          inputHash: string;
+          cached: boolean;
+        };
+        type ExercisePlan = {
+          kind: 'exercise';
+          chapter: Chapter;
+          batches: ExerciseBatchSpec[];
+          batchHashes: string[];
+          cachedBatches: Map<number, ExerciseBatchArtifact>;
+          chapterInputHash: string;
+          fullyCached: boolean;
+        };
+
+        const plans = new Map<string, LecturePlan | ExercisePlan>();
+        let totalWorkUnits = 0;
+        let preCachedUnits = 0;
+
+        for (const ch of targetChapters) {
+          if ((ch.kind ?? 'lecture') === 'exercise') {
+            const pdfSegs = ch.pdfSegmentIds
+              .map((id) => segMap.get(id))
+              .filter((s): s is Segment => Boolean(s));
+            const batches = splitExercisePagesIntoBatches({
+              chapter: ch,
+              pdfSegments: pdfSegs,
+              batchSize: exerciseBatchSize,
+            });
+            const batchHashes = batches.map((batch) =>
+              computeExerciseBatchInputHash({
+                chapter: ch,
+                batch,
+                providerModel: sharedLlm.modelName,
+                pureTextMode,
+                vlmVerifiedPages,
+                solveMode: effectiveSolveMode,
+              }),
+            );
+            const chapterInputHash = computeExerciseChapterInputHash(
+              exerciseBatchSize,
+              batchHashes,
+            );
+            const cachedBatches = new Map<number, ExerciseBatchArtifact>();
+            for (let i = 0; i < batches.length; i++) {
+              const b = batches[i]!;
+              const cached = await this.store.loadExerciseBatch(courseId, ch.id, b.batchIndex);
+              if (cached && cached.inputHash === batchHashes[i]) {
+                cachedBatches.set(b.batchIndex, cached);
+              }
+            }
+            const [exN, exQ] = await Promise.all([
+              this.store.loadChapterNotes(courseId, ch.id),
+              this.store.loadChapterQuestions(courseId, ch.id),
+            ]);
+            let fullyCached =
+              cachedBatches.size === batches.length &&
+              exN?.inputHash === chapterInputHash &&
+              exQ?.inputHash === chapterInputHash;
+
+            // Zero-rerun compatibility: when mode is 'auto' and an answer_key was appended later,
+            // do NOT invalidate previously completed v0.2.2 solve_all exercise chapters!
+            if (
+              !fullyCached &&
+              requestedSolveMode === 'auto' &&
+              effectiveSolveMode === 'extract_only' &&
+              exN &&
+              exQ
+            ) {
+              const legacyBatchHashes = batches.map((batch) =>
+                computeExerciseBatchInputHash({
+                  chapter: ch,
+                  batch,
+                  providerModel: sharedLlm.modelName,
+                  pureTextMode,
+                  vlmVerifiedPages,
+                  solveMode: 'solve_all',
+                }),
+              );
+              const legacyChapterHash = computeExerciseChapterInputHash(
+                exerciseBatchSize,
+                legacyBatchHashes,
+              );
+              if (exN.inputHash === legacyChapterHash && exQ.inputHash === legacyChapterHash) {
+                fullyCached = true;
+              }
+            }
+
+            const units = Math.max(1, batches.length);
+            totalWorkUnits += units;
+            preCachedUnits += fullyCached ? units : cachedBatches.size;
+
+            plans.set(ch.id, {
+              kind: 'exercise',
+              chapter: ch,
+              batches,
+              batchHashes,
+              cachedBatches,
+              chapterInputHash,
+              fullyCached,
+            });
+          } else {
+            const segs = [...ch.pdfSegmentIds, ...ch.transcriptSegmentIds]
+              .map((id) => segMap.get(id))
+              .filter((s): s is Segment => Boolean(s));
+            const inputHash = computeChapterInputHash({
+              chapter: ch,
+              segments: segs,
+              providerModel: sharedLlm.modelName,
+              pureTextMode,
+              vlmVerifiedPages,
+            });
+            const [exN, exQ] = await Promise.all([
+              this.store.loadChapterNotes(courseId, ch.id),
+              this.store.loadChapterQuestions(courseId, ch.id),
+            ]);
+            const cached = exN?.inputHash === inputHash && exQ?.inputHash === inputHash;
+            totalWorkUnits += 1;
+            if (cached) preCachedUnits += 1;
+            plans.set(ch.id, { kind: 'lecture', chapter: ch, inputHash, cached });
+          }
+        }
+
+        genSt.totalUnits = totalWorkUnits;
+        genSt.status = 'running';
+        genSt.startedAt = genSt.startedAt ?? new Date().toISOString();
+        genSt.completedUnits = preCachedUnits;
+        await save();
+
+        const runChapter = async (ch: Chapter) => {
+          await checkCancel();
+          const plan = plans.get(ch.id)!;
+
+          if (plan.kind === 'lecture') {
+            if (plan.cached) {
+              await log('info', `跳过已完成章节 ${ch.id}（复用已落盘产物）`, 'generate_chapters');
+              return;
+            }
+            try {
+              await log('info', `开始章节 ${ch.id}（${ch.title}）…`, 'generate_chapters');
+              const res = await generateChapterArtifacts({
+                courseId,
+                chapter: ch,
+                modality: course.modality,
+                pureTextMode,
+                vlmVerifiedPages,
+                sources: effectiveSources,
+                segmentMap: segMap,
+                llm: sharedLlm,
+                jsonMode,
+                maxOutputTokens,
+                inputHash: plan.inputHash,
+                signal: ctrl.signal,
+              });
+              await this.store.saveChapterNotes(courseId, res.notes);
+              await this.store.saveChapterQuestions(courseId, res.questionsArtifact);
+              genSt.completedUnits++;
+              const retryNote = res.attempts > 1 ? `（重试 ${res.attempts - 1} 次）` : '';
+              await log(
+                'info',
+                `完成章节 ${ch.id}${retryNote}：公式 ${res.notes.formulas.length}，补充 ${res.notes.supplements.length}，题库 ${res.questionsArtifact.questions.length}，Token ${res.notes.usage.inputTokens}/${res.notes.usage.outputTokens}`,
+                'generate_chapters',
+              );
+            } catch (err) {
+              if (err instanceof JobCancelledError || (await isCancelled())) {
+                throw new JobCancelledError();
+              }
+              job.failedUnits.push({
+                unitKey: `chapter:${ch.id}`,
+                stage: 'generate_chapters',
+                error: String(err),
+              });
+              await log('error', `章节 ${ch.id} 失败：${String(err)}`, 'generate_chapters');
+            }
+            await save();
+            return;
+          }
+
+          // Exercise chapter: per-batch product-as-truth extraction & resume
+          if (plan.fullyCached) {
+            await log(
+              'info',
+              `跳过已完成习题章 ${ch.id}（复用全部 ${plan.batches.length} 批产物）`,
+              'generate_chapters',
+            );
+            return;
+          }
+
+          const completedBatches: ExerciseBatchArtifact[] = [];
+          const failedBatchIndices: number[] = [];
+
+          for (let i = 0; i < plan.batches.length; i++) {
+            await checkCancel();
+            const batch = plan.batches[i]!;
+            const batchHash = plan.batchHashes[i]!;
+            const unitKey = `exercise_batch:${ch.id}:b${String(batch.batchIndex).padStart(2, '0')}`;
+            const cached = plan.cachedBatches.get(batch.batchIndex);
+            if (cached) {
+              completedBatches.push(cached);
+              await log(
+                'info',
+                `跳过已完成习题批 ${unitKey}（p.${batch.pageStart}–p.${batch.pageEnd}，复用落盘）`,
+                'generate_chapters',
+              );
+              continue;
+            }
+
+            try {
+              await log(
+                'info',
+                `开始习题批 ${unitKey}（p.${batch.pageStart}–p.${batch.pageEnd}，模式=${effectiveSolveMode}）…`,
+                'generate_chapters',
+              );
+              const art = await extractExerciseBatch({
+                courseId,
+                chapter: ch,
+                batch,
+                modality: course.modality,
+                pureTextMode,
+                vlmVerifiedPages,
+                sources: effectiveSources,
+                segmentMap: segMap,
+                llm: sharedLlm,
+                jsonMode,
+                maxOutputTokens,
+                inputHash: batchHash,
+                solveMode: effectiveSolveMode,
+                subConcurrency: llmConcurrency,
+                onProgress: (msg, level) => log(level ?? 'info', msg, 'generate_chapters'),
+                subPageCache: {
+                  load: (page) =>
+                    this.store.loadExerciseSubPageCache(courseId, ch.id, batch.batchIndex, page),
+                  save: (page, entry) =>
+                    this.store.saveExerciseSubPageCache(
+                      courseId,
+                      ch.id,
+                      batch.batchIndex,
+                      page,
+                      entry,
+                    ),
+                },
+                signal: ctrl.signal,
+              });
+              await this.store.saveExerciseBatch(courseId, art);
+              await this.store.clearExerciseSubPageCache(
+                courseId,
+                ch.id,
+                batch.batchIndex,
+                batch.segments.map((s) => s.page ?? s.index + 1),
+              );
+              completedBatches.push(art);
+              genSt.completedUnits++;
+              await log(
+                'info',
+                `完成习题批 ${unitKey}（p.${batch.pageStart}–p.${batch.pageEnd}）：提取 ${art.questions.length} 题，答案条目 ${art.answerEntries.length}`,
+                'generate_chapters',
+              );
+            } catch (err) {
+              if (err instanceof JobCancelledError || (await isCancelled())) {
+                throw new JobCancelledError();
+              }
+              failedBatchIndices.push(batch.batchIndex);
+              job.failedUnits.push({
+                unitKey,
+                stage: 'generate_chapters',
+                error: String(err),
+              });
+              await log('error', `习题批 ${unitKey} 失败：${String(err)}`, 'generate_chapters');
+            }
+            await save();
+          }
+
+          if (completedBatches.length > 0 || plan.batches.length === 0) {
+            const finalChapterHash =
+              failedBatchIndices.length > 0
+                ? `${plan.chapterInputHash}:partial`
+                : plan.chapterInputHash;
+            const assembled = assembleExerciseChapter({
+              courseId,
+              chapter: ch,
+              batches: completedBatches,
+              totalBatches: plan.batches.length,
+              failedBatchIndices,
+              batchSize: exerciseBatchSize,
+              chapterInputHash: finalChapterHash,
+              hashModel: sharedLlm.modelName,
+              solveMode: effectiveSolveMode,
+            });
+            await this.store.saveChapterNotes(courseId, assembled.notes);
+            await this.store.saveChapterQuestions(courseId, assembled.questionsArtifact);
+            if (plan.batches.length === 0) {
+              genSt.completedUnits++;
+            }
+            await log(
+              failedBatchIndices.length ? 'warn' : 'info',
+              `汇总习题章 ${ch.id}：完成 ${completedBatches.length}/${plan.batches.length} 批，合计提取 ${assembled.questionsArtifact.questions.length} 题`,
+              'generate_chapters',
+            );
+            await save();
+          }
+        };
+
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < targetChapters.length) {
+            await checkCancel();
+            const ch = targetChapters[cursor++];
+            if (ch) await runChapter(ch);
+          }
+        };
+        const workerCount = Math.min(Math.max(1, llmConcurrency), targetChapters.length);
+        const settled = await Promise.allSettled(Array.from({ length: workerCount }, worker));
+        if (
+          (await isCancelled()) ||
+          settled.some((r) => r.status === 'rejected' && r.reason instanceof JobCancelledError)
+        ) {
+          throw new JobCancelledError();
+        }
+
+        const chFails = job.failedUnits.filter((u) => u.stage === 'generate_chapters');
+        genSt.status = chFails.length ? 'failed' : 'completed';
+        genSt.error = chFails.length ? `${chFails.length} 个生成单元失败` : undefined;
+        genSt.finishedAt = new Date().toISOString();
+        await save();
+      }
+
+      // Stage 2.5 (or primary stage for backfill_answers jobs): Non-destructive Answer Key Backfill
+      const answerKeySources = effectiveSources.filter(
+        (s) => s.kind === 'pdf' && s.contentMode === 'answer_key',
+      );
+      if (isBackfillOnlyJob || answerKeySources.length > 0) {
+        await checkCancel();
+        job.currentStage = 'backfill_answers';
+        const bfSt = stageOf('backfill_answers');
+        bfSt.status = 'running';
+        bfSt.totalUnits = Math.max(1, answerKeySources.length);
+        bfSt.completedUnits = 0;
+        bfSt.startedAt = bfSt.startedAt ?? new Date().toISOString();
+        await save();
+
+        try {
+          const akPages: AnswerKeyPageInput[] = [];
+          for (const src of answerKeySources) {
+            const outlineMap = buildOutlineChapterMap(
+              src.outline,
+              src.pageCount ?? src.pages?.length ?? 0,
+            );
+            const srcSegs = [...segMap.values()]
+              .filter((s) => s.sourceId === src.id && s.kind === 'pdf_page' && s.page !== undefined)
+              .sort((a, b) => (a.page ?? 0) - (b.page ?? 0));
+            for (const seg of srcSegs) {
+              akPages.push({
+                sourceId: src.id,
+                sourceName: src.name,
+                page: seg.page!,
+                segmentId: seg.id,
+                text: seg.text,
+                outlineChapterNum: outlineMap.get(seg.page!) ?? null,
+              });
+            }
+          }
+
+          await log(
+            'info',
+            `开始解析配套答案册（共 ${answerKeySources.length} 份，${akPages.length} 页）…`,
+            'backfill_answers',
+          );
+
+          const extractedEntries = await extractAnswerKeyEntriesFromPages({
+            courseId,
+            pages: akPages,
+            singleAnswerKeySource: answerKeySources.length <= 1,
+            llm: sharedLlm ?? undefined,
+            jsonMode,
+            maxOutputTokens,
+            signal: ctrl.signal,
+          });
+
+          const questionOverrides = await this.store.loadQuestionOverrides(courseId);
+          const ovHashIndex = buildQuestionOverrideHashIndex(questionOverrides);
+
+          const baseByChapter = new Map<
+            string,
+            Awaited<ReturnType<FSStore['loadChapterQuestions']>>
+          >();
+          const extraByChapter = new Map<
+            string,
+            Awaited<ReturnType<FSStore['loadChapterExtraQuestions']>>
+          >();
+          const targets: BackfillTargetQuestion[] = [];
+
+          for (const ch of allChapters) {
+            const [baseArt, extraArt] = await Promise.all([
+              this.store.loadChapterQuestions(courseId, ch.id),
+              this.store.loadChapterExtraQuestions(courseId, ch.id),
+            ]);
+            baseByChapter.set(ch.id, baseArt);
+            extraByChapter.set(ch.id, extraArt);
+            for (const q of baseArt?.questions ?? []) {
+              const eff = applyQuestionOverride(q, questionOverrides, ovHashIndex);
+              targets.push({
+                question: q,
+                chapter: ch,
+                effectiveStatus: resolveQuestionAnswerStatus(eff),
+              });
+            }
+            for (const q of extraArt?.questions ?? []) {
+              const eff = applyQuestionOverride(q, questionOverrides, ovHashIndex);
+              targets.push({
+                question: q,
+                chapter: ch,
+                effectiveStatus: resolveQuestionAnswerStatus(eff),
+              });
+            }
+          }
+
+          const bfRes = matchAndBackfillQuestions({ targets, entries: extractedEntries });
+
+          // Persist updated questions back to chapter artifacts WITHOUT touching inputHash or dedupeHash
+          const matchedIds = new Set(bfRes.updatedQuestionsById.keys());
+          const matchedDedupeHashes = new Set<string>();
+          for (const q of bfRes.updatedQuestionsById.values()) {
+            if (q.dedupeHash) matchedDedupeHashes.add(q.dedupeHash);
+          }
+
+          for (const ch of allChapters) {
+            const baseArt = baseByChapter.get(ch.id);
+            if (baseArt && baseArt.questions.some((q) => matchedIds.has(q.id))) {
+              const nextQs = baseArt.questions.map(
+                (q) => bfRes.updatedQuestionsById.get(q.id) ?? q,
+              );
+              await this.store.saveChapterQuestions(courseId, {
+                ...baseArt,
+                questions: nextQs,
+              });
+            }
+            const extraArt = extraByChapter.get(ch.id);
+            if (extraArt && extraArt.questions.some((q) => matchedIds.has(q.id))) {
+              const nextExtra = extraArt.questions.map(
+                (q) => bfRes.updatedQuestionsById.get(q.id) ?? q,
+              );
+              await this.store.saveChapterExtraQuestions(courseId, {
+                ...extraArt,
+                questions: nextExtra,
+                updatedAt: new Date().toISOString(),
+              });
+            }
+          }
+
+          // Clear superseded `inferred` override answers when official answer key backfills them
+          // (NEVER touch `user_edited`, and always preserve userNote / userImageIds / diagram)
+          if (matchedIds.size > 0 && Object.keys(questionOverrides).length > 0) {
+            await this.store.mutateQuestionOverrides(courseId, (ovMap) => {
+              for (const [key, entry] of Object.entries(ovMap)) {
+                const hit =
+                  matchedIds.has(entry.questionId) ||
+                  matchedIds.has(key) ||
+                  (entry.dedupeHash ? matchedDedupeHashes.has(entry.dedupeHash) : false);
+                if (!hit || entry.answerStatus === 'user_edited') continue;
+                const cleaned = {
+                  ...entry,
+                  answer: undefined,
+                  explanation: undefined,
+                  answerStatus: undefined,
+                  answerInferred: undefined,
+                  confidence: undefined,
+                  solvedBy: undefined,
+                  updatedAt: new Date().toISOString(),
+                };
+                const hasResidual =
+                  cleaned.userNote !== undefined ||
+                  (cleaned.userImageIds && cleaned.userImageIds.length > 0) ||
+                  cleaned.diagram !== undefined;
+                if (hasResidual) {
+                  ovMap[key] = cleaned;
+                } else {
+                  delete ovMap[key];
+                }
+              }
+            });
+          }
+
+          bfSt.completedUnits = bfSt.totalUnits;
+          bfSt.status = 'completed';
+          bfSt.finishedAt = new Date().toISOString();
+          await log(
+            'info',
+            `答案回填完成：解析 ${bfRes.extractedCount} 条答案，精准回填 ${bfRes.matchedCount} 题，保留用户手改 ${bfRes.preservedUserEditedCount} 题，保留已有官方答案 ${bfRes.preservedOfficialCount} 题，未匹配条目 ${bfRes.unmatchedEntryCount} 条，仍待解答 ${bfRes.remainingPendingCount} 题。`,
+            'backfill_answers',
+          );
+          await save();
+        } catch (err) {
+          if (err instanceof JobCancelledError || (await isCancelled())) {
+            throw new JobCancelledError();
+          }
+          bfSt.status = 'failed';
+          bfSt.error = String(err);
+          bfSt.finishedAt = new Date().toISOString();
+          job.failedUnits.push({
+            unitKey: 'backfill_answers',
+            stage: 'backfill_answers',
+            error: String(err),
+          });
+          await log('error', `答案回填失败：${String(err)}`, 'backfill_answers');
+          await save();
+        }
+      }
 
       // Stage 3: Deduplicate Questions & Build Anki CSV
       await checkCancel();

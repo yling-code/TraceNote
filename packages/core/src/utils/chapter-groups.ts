@@ -1,6 +1,8 @@
 import type { Chapter, Course, Source } from '../types/schemas.js';
 
-export type SourceRef = Pick<Source, 'id' | 'kind' | 'name' | 'order'>;
+export type SourceRef = Pick<Source, 'id' | 'kind' | 'name' | 'order'> & {
+  contentMode?: Source['contentMode'];
+};
 
 export interface ChapterGroupNode<T extends Chapter = Chapter> {
   key: string;
@@ -36,7 +38,9 @@ export function stripPdfExtension(name: string): string {
  * Uses an occupied-title Set so duplicate filenames (e.g. `a.pdf` + `a (2).pdf` + `a.pdf`) NEVER collide.
  */
 export function buildUniquePdfGroupTitles(sources: SourceRef[]): Map<string, string> {
-  const pdfs = [...sources].filter((s) => s.kind === 'pdf').sort((a, b) => a.order - b.order);
+  const pdfs = [...sources]
+    .filter((s) => s.kind === 'pdf' && s.contentMode !== 'answer_key')
+    .sort((a, b) => a.order - b.order);
   const used = new Set<string>();
   const titles = new Map<string, string>();
   for (const pdf of pdfs) {
@@ -99,7 +103,7 @@ export function formatChapterBreadcrumb(
  */
 export function applyPdfParentGroups<T extends Chapter>(chapters: T[], sources?: SourceRef[]): T[] {
   if (!chapters.length || !sources?.length) return chapters;
-  const pdfSources = sources.filter((s) => s.kind === 'pdf');
+  const pdfSources = sources.filter((s) => s.kind === 'pdf' && s.contentMode !== 'answer_key');
   if (!pdfSources.length) return chapters;
 
   const pdfTitles = buildUniquePdfGroupTitles(sources);
@@ -227,7 +231,9 @@ export function formatCourseUnitSummary(
   course: Pick<Course, 'sources' | 'stats' | 'isDemo'>,
   chapters?: Array<Pick<Chapter, 'origin' | 'parentTitle' | 'sourceGroupTitle' | 'pdfSourceId'>>,
 ): CourseUnitProgressText {
-  const pdfSources = course.sources.filter((s) => s.kind === 'pdf');
+  const pdfSources = course.sources.filter(
+    (s) => s.kind === 'pdf' && s.contentMode !== 'answer_key',
+  );
   const pdfCount = pdfSources.length;
   const sourceCount = course.sources.length;
   const totalCount = Math.max(chapters ? chapters.length : course.stats.chapterCount, 0);

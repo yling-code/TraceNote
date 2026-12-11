@@ -12,6 +12,12 @@ export const VLM_OCR_DEFAULT_PROMPT =
 export const VLM_OCR_EXERCISE_PROMPT =
   '本页为习题/练习页，请以严格 OCR 转录模式逐字识别本页已印刷或手写的题号、题干、选项、公式与原页已有答案（公式用标准 LaTeX $...$ / $$...$$）。严禁求解题目、严禁补全空白答题区、严禁编造原页不存在的解答步骤！空白横线与留白一律输出 ____，插图仅标注 [插图：图名]。';
 
+export const VLM_OCR_ANSWER_KEY_PROMPT =
+  '本页为课程配套参考答案与解析页，请以严格逐字 OCR 转录模式精确识别本页所有章节标题、题号、答案文字、完整推导步骤与数学公式（公式用标准 LaTeX $...$ / $$...$$），按原排版顺序输出纯文本。严禁遗漏题号与跨页承接段落，严禁自行编造原页不存在的解答；插图仅标注 [插图：图名]。';
+
+export const DIAGRAM_PROMPT_GUIDANCE =
+  '数图结合规则：仅当示意图明显比纯文字更易懂时输出可选字段 diagram:{kind:"mermaid"|"svg",code,caption?}（流程/状态/树/图/时序/推导链用 mermaid；几何/数轴区间/坐标趋势/受力或供需曲线用简洁安全的纯几何 svg，禁止 script/foreignObject/外链）；无必要时省略 diagram，严禁输出 ASCII 字符画。';
+
 export const SCAN_PAGE_WARNING_TEXT = '该页为扫描页，配置视觉模型（VLM）后可解析';
 export const FORMULA_DENSE_WARNING_TEXT =
   '该页公式/图表密集，当前仅使用文本层解析，配置视觉模型（VLM）可提升准确度';

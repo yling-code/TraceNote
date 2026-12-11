@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { ExerciseSolveModeSchema, type ExerciseSolveMode } from '@course-notes/core/shared';
 import {
   ensureBootstrapped,
   getService,
@@ -36,13 +37,18 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
     const svc = getService();
     const b = (await req.json()) as {
       action?: 'cancel' | 'retry' | 'resume';
+      exerciseSolveMode?: ExerciseSolveMode;
       useMock?: boolean;
       mockVlm?: boolean;
     };
+    const exerciseSolveMode = b.exerciseSolveMode
+      ? ExerciseSolveModeSchema.parse(b.exerciseSolveMode)
+      : undefined;
     if (b.action === 'cancel') return NextResponse.json({ job: await svc.cancelJob(jobId) });
     if (b.action === 'retry')
       return NextResponse.json({
         job: await svc.retryJob(jobId, {
+          exerciseSolveMode,
           useMock: b.useMock,
           mockVlm: b.mockVlm,
           awaitCompletion: false,
@@ -51,6 +57,7 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
     if (b.action === 'resume')
       return NextResponse.json({
         job: await svc.resumeJob(jobId, {
+          exerciseSolveMode,
           useMock: b.useMock,
           mockVlm: b.mockVlm,
           awaitCompletion: false,

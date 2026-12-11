@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { sanitizeDiagramSvg } from '../utils/diagram-utils.js';
 import { SCHEMA_VERSION } from './constants.js';
 
 export const CurrencySchema = z.enum(['CNY', 'USD']);
@@ -14,10 +15,25 @@ export const CourseStatusSchema = z.enum([
   'failed',
 ]);
 export const SourceKindSchema = z.enum(['pdf', 'srt', 'vtt', 'md', 'txt', 'pasted_text']);
-export const SourceContentModeSchema = z.enum(['auto', 'lecture', 'exercise']);
+export const SourceContentModeSchema = z.enum(['auto', 'lecture', 'exercise', 'answer_key']);
 export const ChapterKindSchema = z.enum(['lecture', 'exercise']);
 export const MasteryStatusSchema = z.enum(['mastered', 'review', 'wrong']);
-export const ExportFormatSchema = z.enum(['anki-csv', 'excel-csv', 'excel-xlsx']);
+export const ExportFormatSchema = z.enum([
+  'anki-csv',
+  'excel-csv',
+  'excel-xlsx',
+  'notes_md',
+  'mistakes_md',
+]);
+export const ExerciseSolveModeSchema = z.enum(['auto', 'extract_only', 'solve_all']);
+export const DiagramKindSchema = z.enum(['mermaid', 'svg']);
+export const QuestionAnswerStatusSchema = z.enum([
+  'official',
+  'inferred',
+  'user_edited',
+  'pending',
+]);
+export const QuestionSolvedBySchema = z.enum(['vision', 'text']);
 export const PageRangeSchema = z
   .object({
     start: z.number().int().positive(),
@@ -29,7 +45,7 @@ export const CitationKindSchema = z.enum(['pdf', 'transcript', 'text', 'inferred
 export const ConfidenceLevelSchema = z.enum(['high', 'medium', 'low']);
 export const QuestionTypeSchema = z.enum(['choice', 'fill_blank', 'short_answer', 'calculation']);
 export const DifficultyLevelSchema = z.enum(['easy', 'medium', 'hard']);
-export const JobTypeSchema = z.enum(['ingest', 'build']);
+export const JobTypeSchema = z.enum(['ingest', 'build', 'backfill_answers']);
 export const JobStageSchema = z.enum([
   'parse',
   'chapterize',
@@ -37,6 +53,7 @@ export const JobStageSchema = z.enum([
   'estimate',
   'vlm_ocr',
   'generate_chapters',
+  'backfill_answers',
   'build_anki',
 ]);
 export const JobStatusSchema = z.enum([
@@ -272,14 +289,47 @@ export const FormulaItemSchema = z.object({
   conditions: z.string().optional(),
   ...CitedBase,
 });
+export const DiagramSchema = z.object({
+  kind: DiagramKindSchema,
+  code: z.string().min(1),
+  caption: z.string().optional(),
+});
+
+function coerceOptionalDiagram(val: unknown): unknown {
+  if (val === undefined || val === null || typeof val !== 'object' || Array.isArray(val)) {
+    return undefined;
+  }
+  const obj = val as Record<string, unknown>;
+  const rawKind = typeof obj.kind === 'string' ? obj.kind.trim().toLowerCase() : '';
+  const rawCode = typeof obj.code === 'string' ? obj.code.trim() : '';
+  if ((rawKind !== 'mermaid' && rawKind !== 'svg') || !rawCode) {
+    return undefined;
+  }
+  let code = rawCode;
+  if (rawKind === 'svg') {
+    const clean = sanitizeDiagramSvg(rawCode);
+    if (!clean) return undefined;
+    code = clean;
+  }
+  const caption =
+    typeof obj.caption === 'string' && obj.caption.trim().length > 0
+      ? obj.caption.trim()
+      : undefined;
+  return caption ? { kind: rawKind, code, caption } : { kind: rawKind, code };
+}
+
+export const OptionalDiagramSchema = z.preprocess(coerceOptionalDiagram, DiagramSchema.optional());
+
 export const ConceptBlockSchema = z.object({
   title: z.string(),
   explanation: z.string(),
+  diagram: OptionalDiagramSchema,
   ...CitedBase,
 });
 export const DerivationBlockSchema = z.object({
   title: z.string(),
   steps: z.array(z.string()),
+  diagram: OptionalDiagramSchema,
   ...CitedBase,
 });
 export const ExampleBlockSchema = z.object({
@@ -316,6 +366,7 @@ export const ExerciseChapterMetaSchema = z.object({
   extractedCount: z.number().int().nonnegative(),
   questionTypes: z.array(z.string()).default([]),
   failedBatches: z.array(z.number().int().positive()).optional(),
+  solveMode: z.enum(['extract_only', 'solve_all']).optional(),
 });
 
 export const ChapterNotesJSONSchema = z.object({
@@ -347,13 +398,32 @@ export const ChapterNotesJSONSchema = z.object({
   warnings: z.array(z.string()),
 });
 
-export const QuestionSchema = z
+function enrichLegacyQuestionAnswerStatus(val: unknown): unknown {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return val;
+  const obj = val as Record<string, unknown>;
+  if (obj.answerStatus !== undefined && obj.answerStatus !== null && obj.answerStatus !== '') {
+    return obj;
+  }
+  const derived = obj.answerInferred
+    ? 'inferred'
+    : typeof obj.answer === 'string' && obj.answer.trim().length > 0
+      ? 'official'
+      : 'pending';
+  return { ...obj, answerStatus: derived };
+}
+
+const BaseQuestionSchema = z
   .object({
     id: z.string(),
     courseId: z.string(),
     chapterId: z.string(),
     sourceNumber: z.string().optional(),
     answerInferred: z.boolean().optional(),
+    answerStatus: QuestionAnswerStatusSchema.optional(),
+    diagram: OptionalDiagramSchema,
+    userNote: z.string().optional(),
+    userImageIds: z.array(z.string()).optional(),
+    solvedBy: QuestionSolvedBySchema.optional(),
     type: QuestionTypeSchema,
     difficulty: DifficultyLevelSchema,
     stem: z.string(),
@@ -372,6 +442,34 @@ export const QuestionSchema = z
       });
     }
   });
+
+export const QuestionSchema = z.preprocess(enrichLegacyQuestionAnswerStatus, BaseQuestionSchema);
+
+export const QuestionOverrideEntrySchema = z.object({
+  questionId: z.string(),
+  chapterId: z.string().optional(),
+  dedupeHash: z.string().optional(),
+  answer: z.string().optional(),
+  explanation: z.string().optional(),
+  diagram: z.preprocess(
+    (v) => (v === null ? null : coerceOptionalDiagram(v)),
+    DiagramSchema.nullable().optional(),
+  ),
+  answerStatus: QuestionAnswerStatusSchema.optional(),
+  answerInferred: z.boolean().optional(),
+  confidence: ConfidenceLevelSchema.optional(),
+  solvedBy: QuestionSolvedBySchema.optional(),
+  userNote: z.string().optional(),
+  userImageIds: z.array(z.string()).optional(),
+  updatedAt: z.string(),
+});
+
+export const QuestionOverridesArtifactSchema = z.object({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  courseId: z.string(),
+  updatedAt: z.string(),
+  overrides: z.record(z.string(), QuestionOverrideEntrySchema).default({}),
+});
 
 export const ChapterQuestionsArtifactSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
@@ -668,6 +766,7 @@ const LLMQuestionItemSchema = z
   .object({
     sourceNumber: z.preprocess(coerceOptionalString, z.string().optional()),
     answerInferred: z.boolean().optional(),
+    diagram: OptionalDiagramSchema,
     type: z.preprocess(coerceQuestionType, QuestionTypeSchema),
     difficulty: z.preprocess(coerceDifficulty, DifficultyLevelSchema).default('medium'),
     stem: z.string().min(1),
@@ -689,9 +788,46 @@ const LLMQuestionItemSchema = z
     }
   });
 
+const LLMExtractOnlyQuestionItemSchema = z
+  .object({
+    sourceNumber: z.preprocess(coerceOptionalString, z.string().optional()),
+    answerInferred: z.boolean().optional(),
+    diagram: OptionalDiagramSchema,
+    type: z.preprocess(coerceQuestionType, QuestionTypeSchema),
+    difficulty: z.preprocess(coerceDifficulty, DifficultyLevelSchema).default('medium'),
+    stem: z.string().min(1),
+    options: z.preprocess(
+      (v) => (v === undefined || v === null ? undefined : coerceLinesToArray(v)),
+      z.array(z.string().min(1)).optional(),
+    ),
+    answer: z
+      .preprocess((v) => (v === undefined || v === null ? '' : coerceScalarToString(v)), z.string())
+      .default(''),
+    explanation: z
+      .preprocess((v) => (v === undefined || v === null ? '' : coerceStringValue(v)), z.string())
+      .default(''),
+    refs: Refs,
+  })
+  .superRefine((q, ctx) => {
+    if (q.type === 'choice' && (!q.options || q.options.length < 2)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['options'],
+        message: '选择题至少需要 2 个选项',
+      });
+    }
+  });
+
 const LLMChapterFullSchema = z.object({
   concepts: z
-    .array(z.object({ title: z.string().min(1), explanation: z.string().min(1), refs: Refs }))
+    .array(
+      z.object({
+        title: z.string().min(1),
+        explanation: z.string().min(1),
+        diagram: OptionalDiagramSchema,
+        refs: Refs,
+      }),
+    )
     .default([])
     .transform((a) => a.slice(0, 6)),
   derivations: z
@@ -699,6 +835,7 @@ const LLMChapterFullSchema = z.object({
       z.object({
         title: z.string().min(1),
         steps: z.preprocess(coerceLinesToArray, z.array(z.string().min(1)).min(1)),
+        diagram: OptionalDiagramSchema,
         refs: Refs,
       }),
     )
@@ -766,6 +903,51 @@ export const LLMExerciseBatchOutputSchema = z.object({
   formulas: z.array(LLMFormulaItemSchema).default([]),
 });
 
+export const LLMExerciseExtractOnlyOutputSchema = z.object({
+  questions: z.array(LLMExtractOnlyQuestionItemSchema).default([]),
+  answerEntries: z
+    .array(
+      z.object({
+        sourceNumber: z.preprocess(coerceScalarToString, z.string().min(1)),
+        answer: z.preprocess(coerceScalarToString, z.string().min(1)),
+        refs: Refs,
+      }),
+    )
+    .default([]),
+  questionTypes: z
+    .preprocess(
+      (v) => (v === undefined || v === null ? [] : coerceTokensToArray(v)),
+      z.array(z.string().min(1)),
+    )
+    .default([]),
+  pitfalls: z.array(z.object({ text: z.string().min(1), refs: Refs })).default([]),
+  formulas: z.array(LLMFormulaItemSchema).default([]),
+});
+
+export const LLMSingleQuestionSolveOutputSchema = z.object({
+  answer: z.preprocess(coerceScalarToString, z.string().min(1)),
+  explanation: z.preprocess(coerceStringValue, z.string().min(1)),
+  diagram: OptionalDiagramSchema,
+});
+
+export const LLMAnswerKeyPageOutputSchema = z.object({
+  entries: z
+    .array(
+      z.object({
+        sourceNumber: z.preprocess(coerceScalarToString, z.string().min(1)),
+        chapterHint: z.preprocess(coerceOptionalString, z.string().optional()),
+        answer: z.preprocess(coerceStringValue, z.string().min(1)),
+        explanation: z
+          .preprocess(
+            (v) => (v === undefined || v === null ? '' : coerceStringValue(v)),
+            z.string(),
+          )
+          .default(''),
+      }),
+    )
+    .default([]),
+});
+
 export const LLMMoreQuestionsOutputSchema = z.object({
   questions: z.array(LLMQuestionItemSchema).default([]),
 });
@@ -792,6 +974,7 @@ export const JobSchema = z.object({
   courseId: z.string(),
   type: JobTypeSchema,
   mode: BuildModeSchema.default('full'),
+  exerciseSolveMode: ExerciseSolveModeSchema.optional(),
   useMock: z.boolean().default(false),
   trialConfig: z
     .object({
@@ -826,6 +1009,13 @@ export type SourceContentMode = z.infer<typeof SourceContentModeSchema>;
 export type ChapterKind = z.infer<typeof ChapterKindSchema>;
 export type MasteryStatus = z.infer<typeof MasteryStatusSchema>;
 export type ExportFormat = z.infer<typeof ExportFormatSchema>;
+export type ExerciseSolveMode = z.infer<typeof ExerciseSolveModeSchema>;
+export type DiagramKind = z.infer<typeof DiagramKindSchema>;
+export type Diagram = z.infer<typeof DiagramSchema>;
+export type QuestionAnswerStatus = z.infer<typeof QuestionAnswerStatusSchema>;
+export type QuestionSolvedBy = z.infer<typeof QuestionSolvedBySchema>;
+export type QuestionOverrideEntry = z.infer<typeof QuestionOverrideEntrySchema>;
+export type QuestionOverridesArtifact = z.infer<typeof QuestionOverridesArtifactSchema>;
 export type PageRange = z.infer<typeof PageRangeSchema>;
 export type PageKind = z.infer<typeof PageKindSchema>;
 export type ScanPageWarning = z.infer<typeof ScanPageWarningSchema>;
@@ -863,6 +1053,9 @@ export type VlmPageArtifact = z.infer<typeof VlmPageArtifactSchema>;
 export type AnkiCard = z.infer<typeof AnkiCardSchema>;
 export type LLMChapterOutput = z.infer<typeof LLMChapterOutputSchema>;
 export type LLMExerciseBatchOutput = z.infer<typeof LLMExerciseBatchOutputSchema>;
+export type LLMExerciseExtractOnlyOutput = z.infer<typeof LLMExerciseExtractOnlyOutputSchema>;
+export type LLMSingleQuestionSolveOutput = z.infer<typeof LLMSingleQuestionSolveOutputSchema>;
+export type LLMAnswerKeyPageOutput = z.infer<typeof LLMAnswerKeyPageOutputSchema>;
 export type LLMMoreQuestionsOutput = z.infer<typeof LLMMoreQuestionsOutputSchema>;
 export type JobType = z.infer<typeof JobTypeSchema>;
 export type JobStage = z.infer<typeof JobStageSchema>;

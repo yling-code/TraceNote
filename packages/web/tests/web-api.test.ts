@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { buildSyntheticPdf } from '@course-notes/core';
+import { buildSyntheticPdf, MINIMAL_1X1_PNG_BASE64, sha256Hex } from '@course-notes/core';
 import {
   DEMO_COURSE_ID,
   EXCEL_CSV_HEADERS,
@@ -14,9 +14,11 @@ import {
 import { getService } from '@/lib/core-bridge';
 import { GET as getHealth } from '@/app/api/health/route';
 import { GET as getConfig, PUT as putConfig } from '@/app/api/config/route';
+import { POST as postConfigTest } from '@/app/api/config/test/route';
 import { GET as listCourses, POST as createCourse } from '@/app/api/courses/route';
 import {
   GET as getCourse,
+  PATCH as patchCourse,
   POST as postCourseAction,
   DELETE as deleteCourse,
 } from '@/app/api/courses/[id]/route';
@@ -29,6 +31,13 @@ import {
   DELETE as deleteMastery,
 } from '@/app/api/courses/[id]/mastery/route';
 import { GET as getPages, PUT as putPages } from '@/app/api/courses/[id]/pages/route';
+import {
+  PATCH as patchQuestion,
+  DELETE as deleteQuestionOverride,
+} from '@/app/api/courses/[id]/questions/[questionId]/route';
+import { POST as postSolveQuestion } from '@/app/api/courses/[id]/questions/[questionId]/solve/route';
+import { POST as postQuestionImage } from '@/app/api/courses/[id]/questions/[questionId]/images/route';
+import { GET as getQuestionImage } from '@/app/api/courses/[id]/question-images/[imageId]/route';
 import { GET as getJob } from '@/app/api/jobs/[jobId]/route';
 import { POST as postServerShutdown } from '@/app/api/server/shutdown/route';
 
@@ -462,12 +471,20 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
       // Defense-in-depth: underlying core service also switches to readOnly: true
       expect(getService().readOnly).toBe(true);
 
-      // Non-demo raw PDF file and non-demo job MUST be blocked (404) in readonly demo mode (Audit #6)
+      // Non-demo raw PDF file, question image, and non-demo job MUST be blocked (404) in readonly demo mode (Audit #6)
       const privFileRes = await getCourseFile(
         new Request(`http://localhost/api/courses/${privCid}/files/${privSrcId}`),
         { params: Promise.resolve({ id: privCid, sourceId: privSrcId }) },
       );
       expect(privFileRes.status).toBe(404);
+
+      const privImgRes = await getQuestionImage(
+        new Request(
+          `http://localhost/api/courses/${privCid}/question-images/qimg_1234567890abcdef.png`,
+        ),
+        { params: Promise.resolve({ id: privCid, imageId: 'qimg_1234567890abcdef.png' }) },
+      );
+      expect(privImgRes.status).toBe(404);
 
       const privJobGetRes = await getJob(new Request(`http://localhost/api/jobs/${privJobId}`), {
         params: Promise.resolve({ jobId: privJobId }),
@@ -502,7 +519,7 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
       // Dynamic filesystem scan of every route.ts under src/app/api
       const apiRoot = path.resolve(import.meta.dirname, '../src/app/api');
       const routeFiles = await findAllApiRouteFiles(apiRoot);
-      expect(routeFiles.length).toBeGreaterThanOrEqual(10);
+      expect(routeFiles.length).toBeGreaterThanOrEqual(15);
 
       const mutatingMethods = ['POST', 'PUT', 'PATCH', 'DELETE'] as const;
       let checkedMutatingHandlers = 0;
@@ -516,13 +533,22 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
           const req = new Request('http://localhost/api/readonly-scan-check', {
             method,
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'build', questionId: 'q1', sourceId: 's1', page: 1 }),
+            body: JSON.stringify({
+              action: 'build',
+              target: 'llm',
+              title: 'blocked',
+              questionId: 'q1',
+              sourceId: 's1',
+              page: 1,
+            }),
           });
           const ctx = {
             params: Promise.resolve({
               id: DEMO_COURSE_ID,
               jobId: 'job_fake',
               sourceId: 'src_fake',
+              questionId: 'q_fake',
+              imageId: 'qimg_1234567890abcdef.png',
             }),
           };
           const res = (await (handler as (r: Request, c: unknown) => Promise<Response>)(
@@ -538,8 +564,8 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
         }
       }
 
-      // Verify we scanned all expected mutating handlers across config, courses, [id], sources, mastery, pages, jobs, server/shutdown
-      expect(checkedMutatingHandlers).toBeGreaterThanOrEqual(10);
+      // Verify we scanned all expected mutating handlers across v0.1-v0.3 routes
+      expect(checkedMutatingHandlers).toBeGreaterThanOrEqual(16);
     } finally {
       if (prevFlag === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
       else process.env.COURSE_NOTES_READONLY_DEMO = prevFlag;
@@ -821,6 +847,426 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
     } finally {
       delete process.env.TRACENOTE_PORTABLE;
       delete process.env.TRACENOTE_SHUTDOWN_TOKEN;
+    }
+
+    await deleteCourse(new Request(`http://localhost/api/courses/${cid}`, { method: 'DELETE' }), {
+      params: Promise.resolve({ id: cid }),
+    });
+  });
+
+  it('covers v0.3.0 Web APIs: streaming multipart upload, selective chapterIds + extract_only build, answer_key backfill, single-question solve, PATCH/DELETE overrides, image upload & traversal block, config test ping, course rename, and Markdown export', async () => {
+    // 1. Streaming multipart PDF upload (File.stream -> temp file -> raw/) with 2 chapters
+    const pdfTwoCh = buildSyntheticPdf({
+      bookmarks: [
+        { title: '第一章 习题', page: 1, level: 0 },
+        { title: '第二章 习题', page: 2, level: 0 },
+      ],
+      pages: [
+        {
+          lines: [
+            { text: '第一章 同步习题', size: 15, bold: true },
+            { text: '习题1-1 如图所示，根据电路图求节点电压 $U_A$。', size: 11 },
+            { text: '习题1-2 求导数 $(e^{3x})^{\\prime}$。', size: 11 },
+          ],
+        },
+        {
+          lines: [
+            { text: '第二章 同步习题', size: 15, bold: true },
+            { text: '习题2-1 求积分 $\\int_0^1 2x\\,dx$。', size: 11 },
+          ],
+        },
+      ],
+    });
+
+    const form = new FormData();
+    form.append('title', 'v0.3.0 全新 API 测试课');
+    form.append('contentMode', 'exercise');
+    form.append(
+      'files',
+      new File([new Uint8Array(pdfTwoCh)], '01_习题集.pdf', { type: 'application/pdf' }),
+    );
+    const mpCreateRes = await createCourse(
+      new Request('http://localhost/api/courses', { method: 'POST', body: form }),
+    );
+    expect(mpCreateRes.status).toBe(201);
+    const created = (await mpCreateRes.json()) as {
+      course: { id: string; sources: Array<{ byteSize: number; sha256: string }> };
+      chapters: Array<{ id: string }>;
+    };
+    const cid = created.course.id;
+    expect(created.course.sources[0]!.byteSize).toBe(pdfTwoCh.length);
+    expect(created.course.sources[0]!.sha256).toBe(sha256Hex(pdfTwoCh));
+    expect(created.chapters).toHaveLength(2);
+
+    // 2. Rename course via PATCH /api/courses/[id] (+ guard demo & empty title)
+    const renameRes = await patchCourse(
+      new Request(`http://localhost/api/courses/${cid}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '自动控制与高数联调课', description: '含答案册与错题本' }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(renameRes.status).toBe(200);
+    expect(((await renameRes.json()) as { course: { title: string } }).course.title).toBe(
+      '自动控制与高数联调课',
+    );
+    const demoRenameRes = await patchCourse(
+      new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '禁止修改示例课' }),
+      }),
+      { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+    );
+    expect(demoRenameRes.status).toBe(400);
+
+    // 3. Selective chapter build (chapterIds: [ch1]) with exerciseSolveMode: 'extract_only'
+    const ch1Id = created.chapters[0]!.id;
+    const ch2Id = created.chapters[1]!.id;
+    const selBuildRes = await postCourseAction(
+      new Request(`http://localhost/api/courses/${cid}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'build',
+          chapterIds: [ch1Id],
+          exerciseSolveMode: 'extract_only',
+          useMock: true,
+        }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(selBuildRes.status).toBe(202);
+    const selJob = ((await selBuildRes.json()) as { job: { id: string } }).job;
+    expect(await waitForJobCompletion(selJob.id)).toBe('completed');
+
+    // Only ch1 is ready; ch2 remains pending!
+    const ovSel = (await (
+      await getCourse(new Request(`http://localhost/api/courses/${cid}`), {
+        params: Promise.resolve({ id: cid }),
+      })
+    ).json()) as { chapters: Array<{ id: string; notesStatus: string }> };
+    expect(ovSel.chapters.find((c) => c.id === ch1Id)?.notesStatus).toBe('ready');
+    expect(ovSel.chapters.find((c) => c.id === ch2Id)?.notesStatus).toBe('pending');
+
+    const ch1Qs = (
+      (await (
+        await getCourse(new Request(`http://localhost/api/courses/${cid}?view=questions`), {
+          params: Promise.resolve({ id: cid }),
+        })
+      ).json()) as {
+        questions: Array<{
+          id: string;
+          sourceNumber?: string;
+          answer: string;
+          answerStatus?: string;
+        }>;
+      }
+    ).questions;
+    expect(ch1Qs).toHaveLength(2);
+    expect(ch1Qs.every((q) => q.answerStatus === 'pending' && q.answer === '')).toBe(true);
+
+    // 4. On-demand single-question solve (vision mock for figure question)
+    const q1 = ch1Qs.find((q) => q.sourceNumber?.includes('1-1'))!;
+    const q2 = ch1Qs.find((q) => q.sourceNumber?.includes('1-2'))!;
+    const solveRes = await postSolveQuestion(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/solve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'vision', useMock: true, mockVlm: true }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(solveRes.status).toBe(200);
+    const solveData = (await solveRes.json()) as {
+      solvedBy: string;
+      question: { answerStatus: string; solvedBy: string; diagram?: { kind: string } };
+    };
+    expect(solveData.solvedBy).toBe('vision');
+    expect(solveData.question.answerStatus).toBe('inferred');
+    expect(solveData.question.diagram?.kind).toBe('mermaid');
+
+    // 5. PATCH manual answer edit (locks user_edited & rejects malicious SVG) + upload PNG + traversal block
+    const badSvgPatch = await patchQuestion(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          diagram: { kind: 'svg', code: '<svg><script>alert(1)</script></svg>' },
+        }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(badSvgPatch.status).toBe(400);
+
+    const editRes = await patchQuestion(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          answer: '$U_A = 12\\,\\text{V}$',
+          explanation: '节点电流方程直接解得 $U_A = 12\\,\\text{V}$。',
+          userNote: 'KCL 节点法必考点',
+          diagram: {
+            kind: 'mermaid',
+            code: 'flowchart LR\n  A[列KCL方程] --> B[解得U_A=12V]',
+            caption: '求解思路',
+          },
+        }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(editRes.status).toBe(200);
+    const editedQ = (
+      (await editRes.json()) as {
+        question: { answerStatus: string; answerInferred: boolean; confidence: string };
+      }
+    ).question;
+    expect(editedQ.answerStatus).toBe('user_edited');
+    expect(editedQ.answerInferred).toBe(false);
+    expect(editedQ.confidence).toBe('high');
+
+    // Upload valid PNG image & serve via GET /question-images/[imageId]
+    const imgForm = new FormData();
+    imgForm.append(
+      'image',
+      new File([Buffer.from(MINIMAL_1X1_PNG_BASE64, 'base64')], 'note.png', { type: 'image/png' }),
+    );
+    const imgUpRes = await postQuestionImage(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/images`, {
+        method: 'POST',
+        body: imgForm,
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(imgUpRes.status).toBe(201);
+    const imgUp = (await imgUpRes.json()) as { imageId: string; url: string };
+    expect(imgUp.imageId).toMatch(/^qimg_[a-f0-9]{16}\.png$/);
+
+    const imgGetRes = await getQuestionImage(
+      new Request(`http://localhost/api/courses/${cid}/question-images/${imgUp.imageId}`),
+      { params: Promise.resolve({ id: cid, imageId: imgUp.imageId }) },
+    );
+    expect(imgGetRes.status).toBe(200);
+    expect(imgGetRes.headers.get('content-type')).toBe('image/png');
+    expect(imgGetRes.headers.get('x-content-type-options')).toBe('nosniff');
+
+    // Reject invalid MIME/SVG and oversized (>10MB) image uploads
+    const badImgForm = new FormData();
+    badImgForm.append(
+      'image',
+      new File([Buffer.from('<svg><script>alert(1)</script></svg>')], 'xss.svg', {
+        type: 'image/svg+xml',
+      }),
+    );
+    const badImgRes = await postQuestionImage(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/images`, {
+        method: 'POST',
+        body: badImgForm,
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(badImgRes.status).toBe(400);
+
+    const bigImgRes = await postQuestionImage(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/images`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          base64: Buffer.alloc(10 * 1024 * 1024 + 16, 0).toString('base64'),
+          mimeType: 'image/png',
+        }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(bigImgRes.status).toBe(413);
+
+    // Path traversal & invalid image IDs MUST be blocked with 400
+    for (const badId of ['../course.json', '..%2Fcourse.json', 'a/b.png', 'evil.svg']) {
+      const travRes = await getQuestionImage(
+        new Request(
+          `http://localhost/api/courses/${cid}/question-images/${encodeURIComponent(badId)}`,
+        ),
+        { params: Promise.resolve({ id: cid, imageId: badId }) },
+      );
+      expect(travRes.status, `traversal id ${badId} must return 400`).toBe(400);
+    }
+
+    // 6. Append answer_key PDF + run independent backfill_answers action (protects q1 user_edited, upgrades q2 pending -> official)
+    const akPdf = buildSyntheticPdf({
+      pages: [
+        {
+          lines: [
+            { text: '第一章 参考答案', size: 15, bold: true },
+            { text: '习题1-1 答案：10V。', size: 11 },
+            { text: '习题1-2 答案：$3e^{3x}$。解析：复合求导乘以内层导数 3。', size: 11 },
+          ],
+        },
+      ],
+    });
+    const appendAkRes = await appendCourseSources(
+      new Request(`http://localhost/api/courses/${cid}/sources`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contentMode: 'answer_key',
+          files: [{ name: '答案册.pdf', kind: 'pdf', base64: akPdf.toString('base64') }],
+        }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(appendAkRes.status).toBe(200);
+    expect(((await appendAkRes.json()) as { addedChapters: unknown[] }).addedChapters).toHaveLength(
+      0,
+    );
+
+    const bfActionRes = await postCourseAction(
+      new Request(`http://localhost/api/courses/${cid}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'backfill_answers', useMock: true }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(bfActionRes.status).toBe(202);
+    const bfJob = ((await bfActionRes.json()) as { job: { id: string; type: string } }).job;
+    expect(bfJob.type).toBe('backfill_answers');
+    expect(await waitForJobCompletion(bfJob.id)).toBe('completed');
+
+    const afterBfQs = (
+      (await (
+        await getCourse(new Request(`http://localhost/api/courses/${cid}?view=questions`), {
+          params: Promise.resolve({ id: cid }),
+        })
+      ).json()) as {
+        questions: Array<{ id: string; answer: string; answerStatus: string }>;
+      }
+    ).questions;
+    expect(afterBfQs.find((q) => q.id === q1.id)?.answer).toContain('12'); // user_edited preserved!
+    expect(afterBfQs.find((q) => q.id === q2.id)?.answer).toContain('3e^{3x}');
+    expect(afterBfQs.find((q) => q.id === q2.id)?.answerStatus).toBe('official');
+
+    // 7. Mark q1 wrong and export both notes_md & mistakes_md with RFC 5987 Chinese filename header
+    await putMastery(
+      new Request(`http://localhost/api/courses/${cid}/mastery`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ questionId: q1.id, status: 'wrong', lastAnswer: '8V' }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+
+    const notesMdRes = await getAnkiExport(
+      new Request(`http://localhost/api/courses/${cid}/export?format=notes_md`),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(notesMdRes.status).toBe(200);
+    expect(notesMdRes.headers.get('content-type')).toBe('text/markdown; charset=utf-8');
+    expect(notesMdRes.headers.get('content-disposition')).toContain("filename*=UTF-8''");
+    const notesMdText = await notesMdRes.text();
+    expect(notesMdText).toContain('# 自动控制与高数联调课');
+    expect(notesMdText).toContain('```mermaid');
+    expect(notesMdText).toContain('KCL 节点法必考点');
+
+    const mistakesMdRes = await getAnkiExport(
+      new Request(`http://localhost/api/courses/${cid}/export?format=mistakes_md`),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(mistakesMdRes.status).toBe(200);
+    const mistakesMdText = await mistakesMdRes.text();
+    expect(mistakesMdText).toContain('错题与待复习本');
+    expect(mistakesMdText).toContain('$U_A = 12\\,\\text{V}$');
+    expect(mistakesMdText).toContain('8V');
+
+    // DELETE override restores q1 back to base (non-user_edited)
+    const delOvRes = await deleteQuestionOverride(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}`, { method: 'DELETE' }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(delOvRes.status).toBe(200);
+    expect(
+      ((await delOvRes.json()) as { restored: boolean; question: { answerStatus: string } })
+        .restored,
+    ).toBe(true);
+
+    // 8. POST /api/config/test (masked key fallback + 401 hint + VLM ping)
+    await putConfig(
+      new Request('http://localhost/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          llm: {
+            preset: 'deepseek',
+            baseUrl: 'http://127.0.0.1:18888/v1',
+            apiKey: 'sk-stored-real-key-8888',
+            model: 'deepseek-chat',
+            supportsVision: false,
+            jsonMode: 'json_object',
+            maxOutputTokens: 6144,
+            timeoutMs: 10000,
+            concurrency: 2,
+            pricing: {
+              inputPerMTok: 2,
+              outputPerMTok: 8,
+              imagePerPage: 0,
+              currency: 'CNY',
+              charsPerToken: 1.6,
+            },
+          },
+          vlm: 'same',
+        }),
+      }),
+    );
+
+    const origFetch = globalThis.fetch;
+    try {
+      let seenAuth = '';
+      globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+        seenAuth = String((init?.headers as Record<string, string>)?.Authorization ?? '');
+        return new Response(
+          JSON.stringify({ model: 'deepseek-chat', choices: [{ message: { content: 'OK' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      const pingLlmRes = await postConfigTest(
+        new Request('http://localhost/api/config/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target: 'llm', draft: { apiKey: 'sk-****8888' } }),
+        }),
+      );
+      expect(pingLlmRes.status).toBe(200);
+      const pingLlm = (await pingLlmRes.json()) as {
+        ok: boolean;
+        latencyMs: number;
+        model: string;
+      };
+      expect(pingLlm.ok).toBe(true);
+      expect(pingLlm.latencyMs).toBeGreaterThan(0);
+      expect(seenAuth).toBe('Bearer sk-stored-real-key-8888');
+
+      globalThis.fetch = (async () =>
+        new Response('unauthorized', { status: 401 })) as typeof fetch;
+      const failPingRes = await postConfigTest(
+        new Request('http://localhost/api/config/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target: 'vlm' }),
+        }),
+      );
+      expect(failPingRes.status).toBe(200);
+      const failPing = (await failPingRes.json()) as {
+        ok: boolean;
+        hint?: string;
+        pdftoppmAvailable?: boolean;
+      };
+      expect(failPing.ok).toBe(false);
+      expect(failPing.hint).toContain('API Key');
+      expect(typeof failPing.pdftoppmAvailable).toBe('boolean');
+    } finally {
+      globalThis.fetch = origFetch;
     }
 
     await deleteCourse(new Request(`http://localhost/api/courses/${cid}`, { method: 'DELETE' }), {

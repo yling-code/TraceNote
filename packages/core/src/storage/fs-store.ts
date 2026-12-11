@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import type { ZodType, ZodTypeDef } from 'zod';
+import { SCHEMA_VERSION } from '../types/constants.js';
 import {
   AnkiCardSchema,
   ChapterExtraQuestionsArtifactSchema,
@@ -14,6 +17,7 @@ import {
   JobSchema,
   ManualPageOverrideSchema,
   MasteryLogRecordSchema,
+  QuestionOverridesArtifactSchema,
   SegmentSchema,
   VlmPageArtifactSchema,
   type AnkiCard,
@@ -28,13 +32,106 @@ import {
   type JobLogEntry,
   type ManualPageOverride,
   type MasteryLogRecord,
+  type Question,
   type QuestionMasteryEntry,
+  type QuestionOverrideEntry,
   type Segment,
   type VlmPageArtifact,
 } from '../types/schemas.js';
+import { resolveQuestionAnswerStatus } from '../utils/diagram-utils.js';
 
 export const sha256Hex = (input: string | Buffer, len = 64): string =>
   crypto.createHash('sha256').update(input).digest('hex').slice(0, len);
+
+/** Compute SHA-256 hex digest and exact byte size of a file via streaming (O(1) RAM for 200MB+ PDFs). */
+export async function sha256File(filePath: string): Promise<{ sha256: string; byteSize: number }> {
+  const hash = crypto.createHash('sha256');
+  let byteSize = 0;
+  await new Promise<void>((resolve, reject) => {
+    const stream = createReadStream(filePath);
+    stream.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      byteSize += buf.length;
+      hash.update(buf);
+    });
+    stream.on('error', reject);
+    stream.on('end', () => resolve());
+  });
+  return { sha256: hash.digest('hex'), byteSize };
+}
+
+export const SAFE_QUESTION_IMAGE_ID_RE =
+  /^[a-zA-Z0-9][a-zA-Z0-9_-]{2,80}\.(?:png|jpg|jpeg|webp|gif)$/;
+
+export function assertSafeQuestionImageId(imageId: string): void {
+  if (!SAFE_QUESTION_IMAGE_ID_RE.test(imageId)) {
+    throw new ValidationError(`非法图片 ID：${imageId}`);
+  }
+}
+
+export function buildQuestionOverrideHashIndex(
+  overrides: Record<string, QuestionOverrideEntry>,
+): Map<string, QuestionOverrideEntry> {
+  const map = new Map<string, QuestionOverrideEntry>();
+  for (const ov of Object.values(overrides)) {
+    if (!ov.dedupeHash) continue;
+    const prev = map.get(ov.dedupeHash);
+    if (!prev || ov.updatedAt > prev.updatedAt) {
+      map.set(ov.dedupeHash, ov);
+    }
+  }
+  return map;
+}
+
+/** Merge persistent question override onto a base question while preserving `id` & `dedupeHash` untouched. */
+export function applyQuestionOverride(
+  q: Question,
+  overrides: Record<string, QuestionOverrideEntry>,
+  hashIndex?: Map<string, QuestionOverrideEntry>,
+): Question {
+  const ov =
+    overrides[q.id] ??
+    (q.dedupeHash
+      ? (hashIndex ?? buildQuestionOverrideHashIndex(overrides)).get(q.dedupeHash)
+      : undefined);
+  if (!ov) {
+    const status = resolveQuestionAnswerStatus(q);
+    return q.answerStatus === status ? q : { ...q, answerStatus: status };
+  }
+  const mergedAnswer = ov.answer !== undefined ? ov.answer : q.answer;
+  const mergedExplanation = ov.explanation !== undefined ? ov.explanation : q.explanation;
+  const mergedDiagram =
+    ov.diagram === null ? undefined : ov.diagram !== undefined ? ov.diagram : q.diagram;
+  const mergedAnswerInferred =
+    ov.answerInferred !== undefined ? ov.answerInferred : q.answerInferred;
+  const mergedStatus =
+    ov.answerStatus ??
+    resolveQuestionAnswerStatus({
+      answerStatus: q.answerStatus,
+      answerInferred: mergedAnswerInferred,
+      answer: mergedAnswer,
+    });
+  return {
+    ...q,
+    answer: mergedAnswer,
+    explanation: mergedExplanation,
+    diagram: mergedDiagram,
+    answerInferred: mergedAnswerInferred,
+    answerStatus: mergedStatus,
+    confidence: ov.confidence ?? q.confidence,
+    solvedBy: ov.solvedBy ?? q.solvedBy,
+    userNote: ov.userNote !== undefined ? ov.userNote : q.userNote,
+    userImageIds: ov.userImageIds !== undefined ? ov.userImageIds : q.userImageIds,
+  };
+}
+
+export function applyQuestionOverrides(
+  questions: Question[],
+  overrides: Record<string, QuestionOverrideEntry>,
+): Question[] {
+  const hashIndex = buildQuestionOverrideHashIndex(overrides);
+  return questions.map((q) => applyQuestionOverride(q, overrides, hashIndex));
+}
 
 export const newId = (prefix: string): string =>
   `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
@@ -303,6 +400,55 @@ export class FSStore {
     return rel;
   }
 
+  /**
+   * Stream-import a file on disk into `raw/` without buffering it in memory.
+   * When `opts.move` is true, moves via O(1) rename on the same drive and transparently
+   * falls back to streaming copy + unlink on cross-device (EXDEV) volumes.
+   */
+  async importRawFileFromPath(
+    courseId: string,
+    filename: string,
+    srcPath: string,
+    opts?: { move?: boolean; byteSize?: number; sha256?: string },
+  ): Promise<{ relativePath: string; byteSize: number; sha256: string }> {
+    const rel = path.posix.join('raw', filename.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_'));
+    const destPath = this.resolveCourseSubpath(courseId, rel);
+    await fs.mkdir(path.dirname(destPath), { recursive: true });
+
+    let byteSize = opts?.byteSize;
+    let sha256 = opts?.sha256;
+    if (byteSize === undefined || !sha256) {
+      const stats = await sha256File(srcPath);
+      byteSize = stats.byteSize;
+      sha256 = stats.sha256;
+    }
+
+    if (opts?.move) {
+      try {
+        await fs.rename(srcPath, destPath);
+        return { relativePath: rel, byteSize, sha256 };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'EACCES') {
+          throw err;
+        }
+      }
+    }
+
+    const tmpDest = `${destPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      await pipeline(createReadStream(srcPath), createWriteStream(tmpDest));
+      await fs.rename(tmpDest, destPath);
+    } catch (err) {
+      await fs.rm(tmpDest, { force: true }).catch(() => undefined);
+      throw err;
+    }
+    if (opts?.move) {
+      await fs.rm(srcPath, { force: true }).catch(() => undefined);
+    }
+    return { relativePath: rel, byteSize, sha256 };
+  }
+
   saveParsedSegments = (cid: string, sid: string, segs: Segment[]) => {
     assertSafeId(sid, 'sourceId');
     return writeJsonAtomic(this.artifactPath(cid, 'parsed', `${sid}.json`), segs);
@@ -486,13 +632,61 @@ export class FSStore {
     ((await readJsonIfExists<AnkiCard[]>(this.artifactPath(cid, 'anki-cards.json'))) ?? []).map(
       (c) => AnkiCardSchema.parse(c),
     );
+  questionOverridesPath = (cid: string) => this.artifactPath(cid, 'question-overrides.json');
+
+  async loadQuestionOverrides(cid: string): Promise<Record<string, QuestionOverrideEntry>> {
+    const art = await readJsonIfExists(
+      this.questionOverridesPath(cid),
+      QuestionOverridesArtifactSchema,
+    );
+    return art?.overrides ?? {};
+  }
+
+  async mutateQuestionOverrides<T>(
+    cid: string,
+    fn: (overrides: Record<string, QuestionOverrideEntry>) => Promise<T> | T,
+  ): Promise<T> {
+    return this.enqueueWrite(`question-overrides:${cid}`, async () => {
+      const existing = await this.loadQuestionOverrides(cid);
+      const copy: Record<string, QuestionOverrideEntry> = { ...existing };
+      const result = await fn(copy);
+      const art = QuestionOverridesArtifactSchema.parse({
+        schemaVersion: SCHEMA_VERSION,
+        courseId: cid,
+        updatedAt: new Date().toISOString(),
+        overrides: copy,
+      });
+      await writeJsonAtomic(this.questionOverridesPath(cid), art);
+      return result;
+    });
+  }
+
+  resolveQuestionImagePath(cid: string, imageId: string): string {
+    assertSafeQuestionImageId(imageId);
+    return this.resolveCourseSubpath(cid, path.posix.join('artifacts', 'question-images', imageId));
+  }
+
+  async saveQuestionImage(cid: string, imageId: string, bytes: Buffer): Promise<string> {
+    const fullPath = this.resolveQuestionImagePath(cid, imageId);
+    await writeFileAtomic(fullPath, bytes);
+    return fullPath;
+  }
+
   async saveExportFile(
     cid: string,
     format: ExportFormat,
     content: string | Buffer,
   ): Promise<string> {
     const filename =
-      format === 'excel-xlsx' ? 'excel.xlsx' : format === 'excel-csv' ? 'excel.csv' : 'anki.csv';
+      format === 'excel-xlsx'
+        ? 'excel.xlsx'
+        : format === 'excel-csv'
+          ? 'excel.csv'
+          : format === 'notes_md'
+            ? 'notes.md'
+            : format === 'mistakes_md'
+              ? 'mistakes.md'
+              : 'anki.csv';
     const p = path.join(this.courseDir(cid), 'exports', filename);
     await writeFileAtomic(p, content);
     return p;

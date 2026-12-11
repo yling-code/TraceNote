@@ -207,9 +207,16 @@ export function mergeExerciseBatchQuestions(params: {
       if (normNum) {
         const ansEntry = pickAnswerEntry(normNum, q);
         if (ansEntry) {
-          const shouldBackfill = q.answerInferred || !q.answer.trim();
+          const shouldBackfill =
+            q.answerStatus !== 'user_edited' && (q.answerInferred || !q.answer.trim());
           if (shouldBackfill) {
-            q = { ...q, answer: ansEntry.answer, answerInferred: false };
+            q = {
+              ...q,
+              answer: ansEntry.answer,
+              answerInferred: false,
+              answerStatus: 'official',
+              confidence: 'high',
+            };
           }
           // Append answer-page citations if not already present
           const seen = new Set(q.citations.map((c) => `${c.kind}:${c.segmentId ?? c.label}`));

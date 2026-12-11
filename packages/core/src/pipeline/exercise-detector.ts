@@ -270,7 +270,10 @@ export function classifySourceExercisePages(
     let isExercisePage = auto.ex;
     let isAnswerPage = auto.ans;
 
-    if (mode === 'lecture') {
+    if (mode === 'answer_key') {
+      isExercisePage = false;
+      isAnswerPage = true;
+    } else if (mode === 'lecture') {
       isExercisePage = false;
       isAnswerPage = false;
     } else if (mode === 'exercise') {

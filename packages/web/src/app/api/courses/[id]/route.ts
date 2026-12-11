@@ -1,6 +1,12 @@
 import { NextResponse } from 'next/server';
 import type { MoreQuestionsFocus, SourceModeUpdateInput } from '@course-notes/core';
-import { parsePageRanges, type PageRange, type SourceContentMode } from '@course-notes/core/shared';
+import {
+  ExerciseSolveModeSchema,
+  parsePageRanges,
+  type ExerciseSolveMode,
+  type PageRange,
+  type SourceContentMode,
+} from '@course-notes/core/shared';
 import {
   ensureBootstrapped,
   getService,
@@ -63,6 +69,22 @@ export async function GET(req: Request, ctx: Ctx): Promise<NextResponse> {
   }
 }
 
+export async function PATCH(req: Request, ctx: Ctx): Promise<NextResponse> {
+  const blocked = readonlyDemoForbidden();
+  if (blocked) return blocked;
+  try {
+    const { id } = await ctx.params;
+    const b = (await req.json()) as { title?: string; description?: string };
+    const course = await getService().renameCourse(id, {
+      title: String(b.title ?? ''),
+      description: b.description,
+    });
+    return NextResponse.json({ course });
+  } catch (err) {
+    return jsonError(err, 400);
+  }
+}
+
 export async function DELETE(_req: Request, ctx: Ctx): Promise<NextResponse> {
   const blocked = readonlyDemoForbidden();
   if (blocked) return blocked;
@@ -90,6 +112,7 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
       chapterId?: string;
       chapterIds?: string[];
       exerciseBatchSize?: number;
+      exerciseSolveMode?: ExerciseSolveMode;
       useMock?: boolean;
       mockVlm?: boolean;
       updates?: Array<{
@@ -146,12 +169,32 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
       );
     }
     if (b.action === 'build') {
+      const exerciseSolveMode = b.exerciseSolveMode
+        ? ExerciseSolveModeSchema.parse(b.exerciseSolveMode)
+        : undefined;
+      const chapterIds =
+        b.chapterIds !== undefined
+          ? Array.isArray(b.chapterIds)
+            ? b.chapterIds.map((c) => String(c).trim()).filter(Boolean)
+            : (() => {
+                throw new Error('chapterIds 必须为章节 ID 字符串数组');
+              })()
+          : undefined;
       const job = await svc.startBuildJob(id, {
         mode: b.mode ?? 'full',
         maxChapters: b.maxChapters,
         maxPages: b.maxPages,
-        chapterIds: b.chapterIds,
+        chapterIds: chapterIds?.length ? chapterIds : undefined,
         exerciseBatchSize: b.exerciseBatchSize,
+        exerciseSolveMode,
+        useMock: b.useMock,
+        mockVlm: b.mockVlm,
+        awaitCompletion: false,
+      });
+      return NextResponse.json({ job }, { status: 202 });
+    }
+    if (b.action === 'backfill_answers') {
+      const job = await svc.startBackfillAnswersJob(id, {
         useMock: b.useMock,
         mockVlm: b.mockVlm,
         awaitCompletion: false,
@@ -161,8 +204,12 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
     if (b.action === 'regenerate_chapter') {
       const chId = b.chapterId?.trim();
       if (!chId) return NextResponse.json({ error: '缺少 chapterId' }, { status: 400 });
+      const exerciseSolveMode = b.exerciseSolveMode
+        ? ExerciseSolveModeSchema.parse(b.exerciseSolveMode)
+        : undefined;
       const job = await svc.regenerateChapter(id, chId, {
         exerciseBatchSize: b.exerciseBatchSize,
+        exerciseSolveMode,
         useMock: b.useMock,
         mockVlm: b.mockVlm,
         awaitCompletion: false,

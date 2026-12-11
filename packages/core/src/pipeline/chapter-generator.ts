@@ -1,4 +1,9 @@
-import { PROMPT_VERSION, SCAN_PAGE_WARNING_TEXT, SCHEMA_VERSION } from '../types/constants.js';
+import {
+  DIAGRAM_PROMPT_GUIDANCE,
+  PROMPT_VERSION,
+  SCAN_PAGE_WARNING_TEXT,
+  SCHEMA_VERSION,
+} from '../types/constants.js';
 import {
   ChapterNotesJSONSchema,
   ChapterQuestionsArtifactSchema,
@@ -102,11 +107,13 @@ export function materializeChapterOutput(params: {
       concepts: parsed.full.concepts.map((c) => ({
         title: c.title,
         explanation: c.explanation,
+        ...(c.diagram ? { diagram: c.diagram } : {}),
         ...cite(c.refs),
       })),
       derivations: parsed.full.derivations.map((d) => ({
         title: d.title,
         steps: d.steps,
+        ...(d.diagram ? { diagram: d.diagram } : {}),
         ...cite(d.refs),
       })),
       examples: parsed.full.examples.map((e) => ({
@@ -127,6 +134,8 @@ export function materializeChapterOutput(params: {
     chapterId: chapter.id,
     sourceNumber: q.sourceNumber?.trim() || undefined,
     answerInferred: q.answerInferred,
+    answerStatus: q.answerInferred ? 'inferred' : q.answer.trim() ? 'official' : 'pending',
+    ...(q.diagram ? { diagram: q.diagram } : {}),
     type: q.type,
     difficulty: q.difficulty,
     stem: q.stem,
@@ -159,8 +168,9 @@ const SYSTEM_PROMPT = [
   '2. 每条内容必须填 refs 数组，且只能引用输入给定短号（如 ["P3"],["T002"],["§5"]），严禁编造编号。',
   '3. supplements（老师口头补充）：仅当提供了对齐逐字稿且确为讲义所无的额外解释时输出，refs 只能引逐字稿短号；无对齐或无新增时必须返回 []。',
   '4. 上限：keyTakeaways≤6, examFocus≤4, formulas≤8, concepts≤6, derivations≤3, examples≤3, pitfalls≤5, supplements≤4；questions 按用户提示中的建议题量输出（choice 题必须含至少 2 个 options）。',
-  '5. JSON 键：summary{overview,keyTakeaways[{text,refs}],examFocus[{text,refs}]}, formulas[{name,latex,variables,conditions,refs}], full{concepts[{title,explanation,refs}],derivations[{title,steps:["步骤1","步骤2"],refs}],examples[{title,problem,solution,refs}],pitfalls[{text,refs}]}, supplements[{title,content,refs}], questions[{type,difficulty,stem,options,answer,explanation,refs}]。',
+  '5. JSON 键：summary{overview,keyTakeaways[{text,refs}],examFocus[{text,refs}]}, formulas[{name,latex,variables,conditions,refs}], full{concepts[{title,explanation,diagram?,refs}],derivations[{title,steps:["步骤1","步骤2"],diagram?,refs}],examples[{title,problem,solution,refs}],pitfalls[{text,refs}]}, supplements[{title,content,refs}], questions[{type,difficulty,stem,options,answer,explanation,diagram?,refs}]。',
   '6. 枚举与类型严格约束：questions[].type 仅限 "choice" | "fill_blank" | "short_answer" | "calculation"；questions[].difficulty 仅限 "easy" | "medium" | "hard"；steps/options/refs 均为字符串数组；即使无内容也保留完整 full 对象（空数组用 []）。',
+  `7. ${DIAGRAM_PROMPT_GUIDANCE}`,
 ].join('\n');
 
 function buildUserPrompt(
