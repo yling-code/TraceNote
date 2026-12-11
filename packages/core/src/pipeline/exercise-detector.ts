@@ -18,7 +18,7 @@ const TOC_DOTTED_LINE_RE = /[.·…]{4,}\s*\d+\s*$/;
 const REF_HEADING_RE = /(?:^|\n)\s*(?:参考文献|References|Bibliography)\s*(?:$|\n)/i;
 
 const EXERCISE_HEADING_LINE_RE =
-  /^\s*[◆◇■□●○★☆▪▫•·\-#*]?\s*(?:第?[一二三四五六七八九十百0-9]*[章节]?\s*)?(?:基础|强化|提高|综合|冲刺|专题|章节)?(?:课后习题|同步练习|总复习题|复习题|自测题|思考题|练习题?|习题册?|真题|模拟题|Exercises?|Problems?)(?![a-zA-Z])[^\n]{0,36}$/i;
+  /^\s*[◆◇■□●○★☆▪▫•·\-#*]?\s*(?:第?[一二三四五六七八九十百0-9]*[章节]?\s*)?(?:基础|强化|提高|综合|冲刺|专题|章节|经典)?(?:课后习题|同步练习|总复习题|复习题|自测题|思考题|练习题?|习题册?|真题|模拟题|Exercises?|Problems?)(?![a-zA-Z])[^\n]{0,36}$/i;
 const ANSWER_HEADING_LINE_RE =
   /^\s*[◆◇■□●○★☆▪▫•·\-#*]?\s*(?:第?[一二三四五六七八九十百0-9]*[章节]?\s*)?(?:部分)?(?:习题)?(?:参考答案|答案与提示|习题解答|答案解析|Answer\s*Key|Solutions?)(?![a-zA-Z])[^\n]{0,36}$/i;
 const CHAPTER_HEADING_LINE_RE =
@@ -28,13 +28,14 @@ const EXPLICIT_PROB_LINE_RE =
   /^\s*(?:习题|练习题?|思考题|自测题|题)\s*\d+(?:[-–—.]\d+)?(?:\s*[.、．:：)）(（【[]|\s|$)/i;
 const EXAMPLE_PROB_LINE_RE = /^\s*例\s*\d+[-–—.]\d+(?:\s|[.、．:：]|$)/;
 const ARABIC_PROB_LINE_RE = /^\s*\d{1,3}\s*[.、．)）](?!\d)/;
+const SHORT_SECTION_HEADING_RE = /^\s*\d{1,2}\s*、\s*[^?？()（）=＝$]{1,20}$/;
+const PROBLEM_VERB_OR_CUE_RE =
+  /(?:[?？]|求|计算|证明|判断|试|已知|设|绘制|画出|写出|简述|说明|讨论|确定|选择|填空|下列|若|当.*时|____|（\s*）|\(\s*\))/;
 const COMPOUND_PROB_LINE_RE = /^\s*\d{1,2}[-–—]\d{1,3}\s*[.、．:：)）\s]/;
-const SUB_PROB_LINE_RE = /^\s*[（(]\s*\d{1,2}\s*[）)]/;
-const CIRCLE_PROB_LINE_RE = /^\s*[①②③④⑤⑥⑦⑧⑨⑩]/;
 const SOLUTION_CUE_LINE_RE =
   /^\s*(?:【?\s*(?:解|答|答案|参考答案|解析|证明|证|提示|分析)\s*】?\s*[:：]|Solution\s*[:.]|Answer\s*[:.]|Proof\s*[:.])/i;
 const ANSWER_KEY_PAIR_LINE_RE =
-  /^\s*(?:(?:习题)?\d+(?:[-–—.]\d+)?|[（(]\d+[）)])\s*[.、．:：)）]\s*\S.{0,56}$/;
+  /^\s*(?:(?:习题)?\d+(?:[-–—.]\d+)?|[（(]\d+[）)])\s*[.．:：)）]\s*\S.{0,56}$/;
 
 const OUTLINE_EXERCISE_RE =
   /(?:课后习题|同步练习|总复习题|复习题|自测题|思考题|练习题?|习题|真题|模拟题|题解|参考答案|Exercises?|Problems?|Answer\s*Key)/i;
@@ -82,6 +83,7 @@ export function analyzeExercisePage(
   let extractedHeading: string | undefined;
   let anchorCount = 0;
   let explicitProblemCount = 0;
+  let exampleCount = 0;
   let solutionCueCount = 0;
   let answerKeyPairCount = 0;
   const optionLetters = new Set<string>();
@@ -111,19 +113,20 @@ export function analyzeExercisePage(
     if (EXPLICIT_PROB_LINE_RE.test(line)) {
       explicitProblemCount++;
       anchorCount++;
-    } else if (
-      EXAMPLE_PROB_LINE_RE.test(line) ||
-      ARABIC_PROB_LINE_RE.test(line) ||
-      COMPOUND_PROB_LINE_RE.test(line) ||
-      SUB_PROB_LINE_RE.test(line) ||
-      CIRCLE_PROB_LINE_RE.test(line)
-    ) {
+    } else if (EXAMPLE_PROB_LINE_RE.test(line)) {
+      // Worked examples ("例 2-1") belong to lecture notes, not exercise workbooks
+      exampleCount++;
+    } else if (COMPOUND_PROB_LINE_RE.test(line)) {
       anchorCount++;
+    } else if (ARABIC_PROB_LINE_RE.test(line)) {
+      if (!SHORT_SECTION_HEADING_RE.test(line) || PROBLEM_VERB_OR_CUE_RE.test(line)) {
+        anchorCount++;
+      }
     }
     if (SOLUTION_CUE_LINE_RE.test(line)) {
       solutionCueCount++;
     }
-    if (ANSWER_KEY_PAIR_LINE_RE.test(line)) {
+    if (ANSWER_KEY_PAIR_LINE_RE.test(line) && !SHORT_SECTION_HEADING_RE.test(line)) {
       answerKeyPairCount++;
     }
     for (const m of line.matchAll(/(?:^|\s)([A-D])\s*[.、．)）]/g)) {
@@ -136,7 +139,7 @@ export function analyzeExercisePage(
 
   const isAnswerPage =
     (hasAnswerHeading && (answerKeyPairCount >= 2 || anchorCount >= 2 || solutionCueCount >= 1)) ||
-    (!hasExerciseHeading && answerKeyPairCount >= 4 && avgLineLen <= 46);
+    (!hasExerciseHeading && exampleCount === 0 && answerKeyPairCount >= 4 && avgLineLen <= 46);
 
   const score = Number(
     (
@@ -152,8 +155,9 @@ export function analyzeExercisePage(
   const isExercisePage =
     isAnswerPage ||
     explicitProblemCount >= 2 ||
-    (hasExerciseHeading && anchorCount >= 2) ||
-    (anchorCount >= 3 && (solutionCueCount >= 1 || hasOptionCluster || anchorCount >= 5));
+    (hasExerciseHeading && (explicitProblemCount >= 1 || anchorCount >= 2)) ||
+    (hasOptionCluster && anchorCount >= 2 && exampleCount === 0) ||
+    (anchorCount >= 4 && exampleCount === 0 && (solutionCueCount >= 1 || anchorCount >= 5));
 
   return {
     isExercisePage,
@@ -231,7 +235,12 @@ export function classifySourceExercisePages(
     if (!rawText) continue;
     const firstLine = rawText.split(/\r?\n/)[0]?.trim() ?? '';
     if (CHAPTER_HEADING_LINE_RE.test(firstLine)) continue;
-    if (sig.anchorCount >= 2 || (sig.anchorCount >= 1 && sig.solutionCueCount >= 1)) {
+    if (
+      sig.explicitProblemCount >= 1 ||
+      sig.hasExerciseHeading ||
+      sig.anchorCount >= 2 ||
+      (sig.anchorCount >= 1 && sig.solutionCueCount >= 1)
+    ) {
       cur.ex = true;
       cur.score = Math.max(cur.score, 2.8);
     }

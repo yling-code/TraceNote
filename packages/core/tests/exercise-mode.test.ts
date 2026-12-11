@@ -1086,6 +1086,35 @@ describe('Exercise Workbook Mode: Auto-Detection, Manual Override, 2-Page Batchi
     expect(sig.explicitProblemCount).toBe(2);
     expect(sig.isExercisePage).toBe(true);
 
+    // Single-problem dense workbook page under ◆ 基础习题册 must also be detected
+    const singleBigProblemPage = [
+      '◆ 基础习题册',
+      '习题6-14（华中科技大学 2025）已知某最小相位系统开环对数幅频特性渐近线如图所示，设计串联滞后-超前校正装置。',
+      '[插图：对数幅频特性渐近线图]',
+    ].join('\n');
+    expect(analyzeExercisePage(singleBigProblemPage).isExercisePage).toBe(true);
+
+    // Lecture pages with worked examples ("例 2-1", "解：①") or outline sub-lists ("1、", "（1）（2）（3）（4）") must NOT trigger exercise mode
+    const workedExampleLecture = [
+      '2.2 课程内容',
+      "例 2-1 求解线性定常微分方程 y''+3y'+2y=2e^{-3t}。",
+      '解：① 特征方程 \\lambda^2+3\\lambda+2=0',
+      '例 2-2 已知传递函数求单位阶跃响应。',
+      '解：利用拉氏变换求解。',
+    ].join('\n');
+    const outlineSublistLecture = [
+      '2、常见函数的拉氏变换',
+      '（1）单位阶跃函数',
+      '（2）单位斜坡函数',
+      '（3）单位加速度函数',
+      '（4）单位脉冲函数',
+      '课堂小结',
+      '1、一阶系统的数学模型',
+      '2、一阶系统的单位阶跃响应',
+    ].join('\n');
+    expect(analyzeExercisePage(workedExampleLecture).isExercisePage).toBe(false);
+    expect(analyzeExercisePage(outlineSublistLecture).isExercisePage).toBe(false);
+
     // Scanned PDF with empty text layer under an exercise bookmark must still be boosted
     const emptyScannedSegs: Segment[] = [
       {

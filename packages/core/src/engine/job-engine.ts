@@ -621,14 +621,15 @@ export class JobEngine {
           );
         }
       } else {
-        const hashFor = (t: (typeof vlmTargets)[number]) => {
-          const srcMeta = sourcesClone.find((s) => s.id === t.sourceId);
-          const pageMeta = srcMeta?.pages?.find((p) => p.page === t.page);
-          const promptTag = pageMeta?.isExercisePage ? 'ex' : 'lec';
-          return sha256Hex(
+        const hashForTag = (t: (typeof vlmTargets)[number], promptTag: 'ex' | 'lec') =>
+          sha256Hex(
             `${t.sha256}:p${t.page}:${providers.vlm!.modelName}:${SCHEMA_VERSION}:${VLM_OCR_PROMPT_VERSION}:${promptTag}`,
             16,
           );
+        const hashFor = (t: (typeof vlmTargets)[number]) => {
+          const srcMeta = sourcesClone.find((s) => s.id === t.sourceId);
+          const pageMeta = srcMeta?.pages?.find((p) => p.page === t.page);
+          return hashForTag(t, pageMeta?.isExercisePage ? 'ex' : 'lec');
         };
 
         let cachedCount = 0;
@@ -638,7 +639,11 @@ export class JobEngine {
           const srcMeta = sourcesClone.find((s) => s.id === t.sourceId);
           const pageMeta = srcMeta?.pages?.find((p) => p.page === t.page);
           const cached = await this.store.loadVlmPage(courseId, t.sourceId, t.page);
-          if (cached?.inputHash === hashFor(t)) {
+          // Reuse clean v2-strict-ocr cache even after a page is later promoted lec -> ex
+          const cacheHit =
+            cached &&
+            (cached.inputHash === hashFor(t) || cached.inputHash === hashForTag(t, 'lec'));
+          if (cacheHit) {
             cachedCount++;
             vlmArtifactByKey.set(pageKey, cached);
             vlmVerifiedPages.add(pageKey);
