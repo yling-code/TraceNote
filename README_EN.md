@@ -12,7 +12,7 @@
 - **Built for Real Textbooks, Answer Books & Scanned PDFs**: Stream 200 MB+ textbooks via HTTP Range chunks, preview **source figures & companion answer-book pages inline** inside quiz cards with zoomable Lightbox, backfill official answers by problem number, or solve single questions with vision AI & `Ctrl+V` image paste
 - **Traceable Review & Local Privacy**: Every formula, takeaway, and quiz item links back to exact pages (`pdf:p2` / `答案册·p12` / `transcript:03:46`), with adaptive Mermaid/SVG diagrams, 3D flashcards, Anki (CSV) / Excel (`.xlsx`) / Markdown exports, and clean exam print layouts
 
-[Screenshots](#screenshots) · [Quick Start](#quick-start) · [What's New in v0.3.0](#whats-new-in-v030) · [Key Features](#key-features) · [Providers](#provider-configuration-works-with-text-only-deepseek) · [Architecture](#architecture) · [CLI](#cli-commands) · [FAQ](#faq)
+[Screenshots](#screenshots) · [Quick Start](#quick-start) · [What's New in v0.3](#whats-new-in-v03) · [Changelog](CHANGELOG.md) · [Key Features](#key-features) · [Providers](#provider-configuration-works-with-text-only-deepseek) · [Architecture](#architecture) · [CLI](#cli-commands) · [FAQ](#faq)
 
 ---
 
@@ -53,13 +53,13 @@
 
 ---
 
-## What's New in v0.3.0
+## What's New in v0.3 (Full history in [CHANGELOG.md](CHANGELOG.md))
 
-- **Inline Source & Answer-Book PDF Previews + 200 MB+ Byte-Range Streaming**: All-discipline figure questions (Math, CS, Control/EE, Physics, Economics) automatically render high-DPI inline previews of the original PDF page right under the stem (with one-click inline expansion for any non-figure question and companion answer-book pages `答案册·pN`), complete with a zoomable fullscreen Lightbox and 256 KB HTTP Range streaming.
-- **Companion Answer-Key Mode & One-Click Answer Backfill**: Adds a 4th **Companion Answer Book (`answer_key`)** source mode alongside an **Extract-Only (Zero Blind Solving)** speed option — extract problems fast, then import an independent solution manual to stitch multi-page proofs, match by problem number, inject `答案册·pN` page citations, and preserve user-edited or official answers.
-- **Universal `<DiagramBlock />` Engine (Mermaid + Sanitized SVG)**: Concepts, derivations, and question explanations render adaptive Pine-Teal / Graphite Mermaid diagrams (`securityLevel: 'strict'`) and whitelist-sanitized geometric SVGs (`sanitizeDiagramSvg`), failing silently without error boxes and clearly labeled as auxiliary study diagrams.
-- **On-Demand Single-Question AI / Vision Solve + Inline Editing & `Ctrl+V` Image Paste**: Solve pending problems or re-solve existing ones per card (with automatic text-mode fallback when VLM is unconfigured); edit reference answers, explanations, and personal notes inline, paste clipboard screenshots directly via **`Ctrl+V`**, and restore originals anytime via `question-overrides.json`.
-- **Selective Chapter/PDF Build, Instant Search, Connection Testing & Exam Print**: Expandable chapter checklist supports per-chapter or per-PDF (`chapterIds`) builds; instant search & multi-filters across quiz problem numbers, statuses (`Pending / Official / AI / Edited / Figure`), and TOC formula names; inline course rename; one-click LLM/VLM connection testing in `/settings`; plus Markdown (`notes_md` / `mistakes_md`) export and `@media print` white-paper exam sheets.
+- **On-Demand Inline Source & Answer-Book PDF Previews + 200 MB+ Byte-Range Streaming**: Original textbook and answer-book page previews stay collapsed by default (preventing spoiler walls on lecture practice questions) and expand inline on click with a zoomable fullscreen Lightbox and 256 KB HTTP Range streaming.
+- **Companion Answer-Key Mode & One-Click Answer Backfill**: Adds a 4th **Companion Answer Book (`answer_key`)** source mode alongside an **Extract-Only (Zero Blind Solving)** speed option — extract problems fast, then import an independent solution manual to stitch multi-page proofs, strip leading difficulty/tag metadata lines from brief answers, match by problem number, inject `答案册·pN` citations, and preserve user-edited or official answers.
+- **Universal `<DiagramBlock />` Engine + One-Click "Draw Diagram Only"**: Renders adaptive Mermaid diagrams (`securityLevel: 'strict'`) and whitelist-sanitized geometric SVGs (`sanitizeDiagramSvg`), plus a dedicated `diagram_only` button on every quiz card that draws a problem-specific visual diagram while keeping existing official or hand-edited answers untouched.
+- **Book Exercises vs. AI Practice Separation + On-Demand Solve & `Ctrl+V` Image Paste**: Top-level quiz switcher separates **Original Book Exercises** from **AI Practice Questions** with honest badges; solve pending problems or re-solve via Vision/Text LLM, edit answers/notes inline, and paste clipboard screenshots via **`Ctrl+V`** into `question-overrides.json`.
+- **Selective Chapter/PDF Build, Instant Search, Connection Testing & Exam Print**: Per-chapter/per-PDF (`chapterIds`) checklist builds, instant quiz/TOC search & filters, inline course rename, one-click LLM/VLM connection testing (using a 32×32 PNG compatible with Qwen-VL minimum dimension checks), plus Markdown export and `@media print` exam sheets.
 - **Built on the Complete v0.2 Foundation**: Zero-black-window silent Windows launcher (`启动溯记.vbs`), custom `.ico` desktop shortcut, zero-rerun incremental source appending, strict anti-solving VLM OCR + manual scan paste, 3-state `mastery.jsonl` mistake queue, and 3D flashcards with Anki CSV & native `.xlsx` export.
 
 ---

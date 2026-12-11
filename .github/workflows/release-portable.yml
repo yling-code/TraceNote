@@ -238,6 +238,31 @@ jobs:
           }
 
           Remove-Item -Recurse -Force $smokeExtractRoot
+
+          # Extract version-specific release notes from CHANGELOG.md if present
+          $notesBody = @()
+          if (Test-Path 'CHANGELOG.md') {
+            $clText = Get-Content -Path 'CHANGELOG.md' -Raw -Encoding utf8
+            $escapedVer = [regex]::Escape($ver)
+            $m = [regex]::Match($clText, "(?ms)^##\s+$escapedVer\b[^\r\n]*\r?\n(.*?)(?=^##\s+|\z)")
+            if ($m.Success -and $m.Groups[1].Value.Trim()) {
+              $notesBody += "## 本版更新内容 ($ver)"
+              $notesBody += ""
+              $notesBody += $m.Groups[1].Value.Trim()
+              $notesBody += ""
+              $notesBody += "---"
+              $notesBody += ""
+            }
+          }
+          $notesBody += "### 溯记 · TraceNote Windows 免安装便携版（内置 Node 22 + Poppler）"
+          $notesBody += ""
+          $notesBody += "- **零环境依赖 & 零黑框启动**：下载 ``$zipName``，完整解压到较短的本地目录（如 ``D:\TraceNote\``，支持中文与带空格路径），双击 **``启动溯记.vbs``**（或 **``启动溯记.bat``**）后台静默启动并自动以 Chrome/Edge 独立应用窗口打开 ``http://localhost:3000``。"
+          $notesBody += "- **桌面快捷方式 & 优雅停服**：双击 **``创建桌面快捷方式.vbs``** 可生成带定制图标的桌面快捷方式；可在设置页点击「停止本地服务」或双击 **``停止溯记.bat``** 安全退出。"
+          $notesBody += "- **开箱体验**：内置高等数学示例课免 API Key 直接阅读、刷题、3D 翻卡与原生带排版 ``.xlsx`` 导出；内置 Poppler（``pdftoppm``）开箱支持扫描页识图渲染。"
+          $notesBody += "- **升级不丢数据**：所有课程与错题记录均存于解压目录下的 ``data/`` 文件夹，升级新版只需将旧版 ``data/`` 复制过来即可无损继承。"
+          $notesPath = Join-Path $releaseOut 'release-notes.md'
+          [System.IO.File]::WriteAllText($notesPath, ($notesBody -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+
           "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Upload portable archive as workflow artifact
@@ -257,10 +282,4 @@ jobs:
             release-artifacts/*.zip
             release-artifacts/*.sha256
           generate_release_notes: true
-          body: |
-            ### 溯记 · TraceNote Windows 免安装便携版（内置 Node 22 + Poppler）
-
-            - **零环境依赖 & 零黑框启动**：下载 `${{ steps.package.outputs.ZIP_NAME }}`，完整解压到较短的本地目录（如 `D:\TraceNote\`，支持中文与带空格路径），双击 **`启动溯记.vbs`**（或 **`启动溯记.bat`**）后台静默启动并自动以 Chrome/Edge 独立应用窗口打开 `http://localhost:3000`。
-            - **桌面快捷方式 & 优雅停服**：双击 **`创建桌面快捷方式.vbs`** 可生成带定制图标的桌面快捷方式；可在设置页点击「停止本地服务」或双击 **`停止溯记.bat`** 安全退出。
-            - **开箱体验**：内置高等数学示例课免 API Key 直接阅读、刷题、3D 翻卡与原生带排版 `.xlsx` 导出；内置 Poppler（`pdftoppm`）开箱支持扫描页识图渲染。
-            - **升级不丢数据**：所有课程与错题记录均存于解压目录下的 `data/` 文件夹，升级新版只需将旧版 `data/` 复制过来即可无损继承。
+          body_path: release-artifacts/release-notes.md
