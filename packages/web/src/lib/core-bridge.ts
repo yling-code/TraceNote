@@ -1,7 +1,13 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { NextResponse } from 'next/server';
-import { CourseNotesError, CourseNotesService, resolveDefaultDataDir } from '@course-notes/core';
+import {
+  CourseNotesError,
+  CourseNotesService,
+  resolveDefaultDataDir,
+  type AppRuntimeMode,
+} from '@course-notes/core';
 import { cleanupStaleUploadTempFiles } from './course-upload';
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
@@ -205,6 +211,17 @@ export function isLocalShutdownEnabled(): boolean {
   const portable = process.env.TRACENOTE_PORTABLE?.trim() === '1';
   const localManaged = process.env.TRACENOTE_LOCAL_LAUNCHER?.trim() === '1';
   return (portable || localManaged) && Boolean(getShutdownToken());
+}
+
+export function detectRuntimeMode(): AppRuntimeMode {
+  if (process.env.TRACENOTE_PORTABLE?.trim() === '1') return 'portable';
+  if (process.env.TRACENOTE_DOCKER?.trim() === '1') return 'docker';
+  try {
+    if (process.platform !== 'win32' && fs.existsSync('/.dockerenv')) return 'docker';
+  } catch {
+    /* ignore */
+  }
+  return 'source';
 }
 
 export function resolveWebDataDir(): string {

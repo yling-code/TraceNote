@@ -81,6 +81,20 @@ docker compose up -d --build
 # Binds 127.0.0.1:3000 only; data persists under ./data
 ```
 
+### Upgrading Without Data Loss
+
+Open **Settings (`/settings`) → Version & Updates** and click **Check for Updates** anytime to compare against the latest GitHub Release and read release notes (100% manual on click — zero background network calls):
+
+- **Windows Portable ZIP**: Extract the newer `TraceNote-windows-portable-v*.zip` to a new folder and copy your existing **`data/`** folder into it to keep 100% of courses, caches, mastery history, and config;
+- **Source / AI Agent**: On Windows, double-click **`更新溯记.bat`** at the repo root (gracefully stops server → `git pull --ff-only` → `pnpm install` → `pnpm build` → restarts silently, leaving `data/` untouched). On macOS / Linux or via an AI Agent:
+  ```bash
+  git pull --ff-only && pnpm install && pnpm build
+  ```
+- **Docker Compose**:
+  ```bash
+  git pull --ff-only && docker compose up -d --build
+  ```
+
 ---
 
 ## Key Features

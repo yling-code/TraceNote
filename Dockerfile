@@ -16,7 +16,7 @@ FROM node:22-slim AS runner
 WORKDIR /app
 # 仅预装轻量 poppler-utils / poppler-data 与基础中文字体用于 PDF 转图，严禁安装 ffmpeg
 RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils poppler-data fonts-wqy-zenhei ca-certificates curl && rm -rf /var/lib/apt/lists/*
-ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 HOSTNAME=0.0.0.0 PORT=3000 COURSE_NOTES_DATA_DIR=/app/data
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 HOSTNAME=0.0.0.0 PORT=3000 COURSE_NOTES_DATA_DIR=/app/data TRACENOTE_DOCKER=1
 COPY --from=builder --chown=node:node /app/packages/web/.next/standalone ./
 COPY --from=builder --chown=node:node /app/packages/web/.next/static ./packages/web/.next/static
 COPY --from=builder --chown=node:node /app/packages/web/public ./packages/web/public

@@ -12,4 +12,5 @@ export * from './utils/json-repair.js';
 export * from './utils/markdown-export.js';
 export * from './utils/quiz-utils.js';
 export * from './utils/text-utils.js';
+export * from './utils/update-checker.js';
 export * from './utils/xlsx.js';

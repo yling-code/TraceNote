@@ -3,8 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { buildSyntheticPdf, MINIMAL_1X1_PNG_BASE64, sha256Hex } from '@course-notes/core';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  APP_VERSION,
+  buildSyntheticPdf,
+  MINIMAL_1X1_PNG_BASE64,
+  sha256Hex,
+} from '@course-notes/core';
 import {
   DEMO_COURSE_ID,
   EXCEL_CSV_HEADERS,
@@ -52,6 +57,7 @@ import { POST as postQuestionImage } from '@/app/api/courses/[id]/questions/[que
 import { GET as getQuestionImage } from '@/app/api/courses/[id]/question-images/[imageId]/route';
 import { GET as getJob } from '@/app/api/jobs/[jobId]/route';
 import { POST as postServerShutdown } from '@/app/api/server/shutdown/route';
+import { POST as postServerUpdateCheck } from '@/app/api/server/update-check/route';
 
 async function findAllApiRouteFiles(dir: string): Promise<string[]> {
   const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -1582,5 +1588,108 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
     events.push('next-render-start');
     expect(events).toEqual(['cancel-called', 'prev-settled', 'next-render-start']);
     expect(taskRef.current).toBeNull();
+  });
+
+  it('exposes app version/runtimeMode in /api/health and guards /api/server/update-check', async () => {
+    const healthRes = await getHealth();
+    expect(healthRes.status).toBe(200);
+    const healthBody = (await healthRes.json()) as {
+      ok: boolean;
+      version: string;
+      runtimeMode: string;
+    };
+    expect(healthBody.ok).toBe(true);
+    expect(healthBody.version).toBe(APP_VERSION);
+    expect(['portable', 'source', 'docker']).toContain(healthBody.runtimeMode);
+
+    // 1. Read-only demo blocks outbound update probe with 403 READONLY_DEMO
+    const prevRo = process.env.COURSE_NOTES_READONLY_DEMO;
+    process.env.COURSE_NOTES_READONLY_DEMO = '1';
+    try {
+      const roRes = await postServerUpdateCheck(
+        new Request('http://localhost:3000/api/server/update-check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        }),
+      );
+      expect(roRes.status).toBe(403);
+      expect(((await roRes.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+    } finally {
+      if (prevRo === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
+      else process.env.COURSE_NOTES_READONLY_DEMO = prevRo;
+    }
+
+    // 2. Cross-site Origin is rejected with 403 FORBIDDEN_ORIGIN
+    const crossSiteRes = await postServerUpdateCheck(
+      new Request('http://localhost:3000/api/server/update-check', {
+        method: 'POST',
+        headers: {
+          Host: 'localhost:3000',
+          Origin: 'https://evil.example',
+          'Sec-Fetch-Site': 'cross-site',
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      }),
+    );
+    expect(crossSiteRes.status).toBe(403);
+
+    // 3. Same-origin manual check queries GitHub Latest Release cleanly and detects portable mode
+    const prevPortable = process.env.TRACENOTE_PORTABLE;
+    process.env.TRACENOTE_PORTABLE = '1';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          tag_name: 'v9.9.9',
+          name: 'v9.9.9',
+          html_url: 'https://github.com/yling-code/TraceNote/releases/tag/v9.9.9',
+          published_at: '2026-12-31T00:00:00Z',
+          body: '- 新版本功能亮点',
+          assets: [
+            {
+              name: 'TraceNote-windows-portable-v9.9.9.zip',
+              browser_download_url:
+                'https://github.com/yling-code/TraceNote/releases/download/v9.9.9/TraceNote-windows-portable-v9.9.9.zip',
+              size: 105 * 1024 * 1024,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    try {
+      const okRes = await postServerUpdateCheck(
+        new Request('http://localhost:3000/api/server/update-check', {
+          method: 'POST',
+          headers: {
+            Host: 'localhost:3000',
+            Origin: 'http://localhost:3000',
+            'Sec-Fetch-Site': 'same-origin',
+            'Content-Type': 'application/json',
+          },
+          body: '{}',
+        }),
+      );
+      expect(okRes.status).toBe(200);
+      const okBody = (await okRes.json()) as {
+        ok: boolean;
+        hasUpdate: boolean;
+        currentVersion: string;
+        latestVersion?: string;
+        runtimeMode: string;
+        portableAsset?: { name: string };
+      };
+      expect(okBody.ok).toBe(true);
+      expect(okBody.hasUpdate).toBe(true);
+      expect(okBody.currentVersion).toBe(APP_VERSION);
+      expect(okBody.latestVersion).toBe('9.9.9');
+      expect(okBody.runtimeMode).toBe('portable');
+      expect(okBody.portableAsset?.name).toBe('TraceNote-windows-portable-v9.9.9.zip');
+    } finally {
+      fetchSpy.mockRestore();
+      if (prevPortable === undefined) delete process.env.TRACENOTE_PORTABLE;
+      else process.env.TRACENOTE_PORTABLE = prevPortable;
+    }
   });
 });

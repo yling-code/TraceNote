@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
-import { DEMO_COURSE_ID } from '@course-notes/core/shared';
+import { APP_VERSION, DEMO_COURSE_ID } from '@course-notes/core/shared';
 import {
+  detectRuntimeMode,
   ensureBootstrapped,
   isLocalShutdownEnabled,
   isReadOnlyDemoMode,
@@ -16,6 +17,8 @@ export async function GET(): Promise<NextResponse> {
     const canShutdown = isLocalShutdownEnabled();
     return NextResponse.json({
       ok: true,
+      version: APP_VERSION,
+      runtimeMode: detectRuntimeMode(),
       demoCourseId: DEMO_COURSE_ID,
       readOnlyDemo: isReadOnlyDemoMode(),
       ...(canShutdown ? { serverPid: process.pid, canShutdown: true } : {}),

@@ -1,7 +1,8 @@
 import Link from 'next/link';
-import { DEMO_COURSE_ID } from '@course-notes/core/shared';
+import { APP_VERSION, DEMO_COURSE_ID } from '@course-notes/core/shared';
 import { SettingsClient } from '@/components/SettingsClient';
 import {
+  detectRuntimeMode,
   ensureBootstrapped,
   getShutdownToken,
   isLocalShutdownEnabled,
@@ -46,6 +47,7 @@ export default async function SettingsPage() {
   ]);
   const canShutdown = isLocalShutdownEnabled();
   const shutdownToken = canShutdown ? (getShutdownToken() ?? undefined) : undefined;
+  const runtimeMode = detectRuntimeMode();
   return (
     <SettingsClient
       initialConfig={config}
@@ -53,6 +55,8 @@ export default async function SettingsPage() {
       readOnlyDemo={false}
       canShutdown={canShutdown}
       shutdownToken={shutdownToken}
+      appVersion={APP_VERSION}
+      runtimeMode={runtimeMode}
     />
   );
 }

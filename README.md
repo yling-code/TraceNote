@@ -81,6 +81,20 @@ docker compose up -d --build
 # 仅绑定本机 127.0.0.1:3000，数据持久化至 ./data
 ```
 
+### 如何无损更新到最新版本（保留全部课程与错题）
+
+在网页右上角 **「设置」→「版本与更新」** 点击 **「检查更新」**，即可一键对比 GitHub 最新版本并查看本次更新内容（平时完全离线，不点不联网）：
+
+- **Windows 便携版**：下载新版 `TraceNote-windows-portable-v*.zip` 解压到新目录，把旧目录下的 **`data/`** 文件夹整体复制进去即可 100% 继承全部课程、错题与模型配置；
+- **源码 / AI Agent 版**：Windows 直接双击仓库根目录 **`更新溯记.bat`**（自动停服 → 拉取最新代码 → 安装依赖重编 → 静默重启，绝不碰 `data/`）；macOS / Linux 或交给 AI Agent 执行：
+  ```bash
+  git pull --ff-only && pnpm install && pnpm build
+  ```
+- **Docker 版**：
+  ```bash
+  git pull --ff-only && docker compose up -d --build
+  ```
+
 ---
 
 ## 核心功能

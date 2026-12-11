@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import {
+  APP_VERSION,
   CourseNotesService,
   parsePageRanges,
   type CreateSourceFileInput,
@@ -19,7 +20,7 @@ import {
   formatJobDetail,
 } from './formatters.js';
 
-const USAGE = `溯记 / 课程笔记工厂 (course-notes) CLI v0.3.2
+const USAGE = `溯记 / 课程笔记工厂 (course-notes) CLI v${APP_VERSION}
 用法：
   course-notes build       --title <名> [--pdf <f>] [--transcript <f>] [--course <id>] [--content-mode auto|lecture|exercise|answer_key] [--exercise-pages "12-24,30-35"] [--exercise-batch-pages 2] [--chapter <chId>] [--trial] [--max-chapters N] [--max-pages N] [--estimate-only] [--resume <jobId>] [--retry <jobId>] [--mock] [--data-dir <dir>]
   course-notes status      [courseId] [--job <jobId>] [--cancel <jobId>] [--seed-demo] [--json] [--data-dir <dir>]
