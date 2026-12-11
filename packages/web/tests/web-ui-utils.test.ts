@@ -607,6 +607,54 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
       }).map((q) => q.id),
     ).toEqual(['q_edited']);
 
+    // Origin filter separates book exercises from AI-generated lecture questions and keeps official filter pure
+    const aiLectureQ: Question = {
+      ...sampleQuestions[0]!,
+      id: 'q_ai_lec',
+      chapterId: 'ch_lec',
+      sourceNumber: undefined,
+      answerStatus: 'official',
+      answerInferred: false,
+      stem: '简述闭环系统稳定性的充要条件。',
+      answer: '闭环极点全部位于 s 左半平面。',
+    };
+    const kindMap = new Map<string, 'lecture' | 'exercise'>([
+      ['ch_01', 'exercise'],
+      ['ch_lec', 'lecture'],
+    ]);
+    expect(
+      filterQuestionsForQuizView({
+        questions: [...sampleQuestions, aiLectureQ],
+        masteryMap: {},
+        masteryFilter: 'all',
+        sourceFilter: 'all',
+        searchQuery: '',
+        originFilter: 'book',
+        chapterKindById: kindMap,
+      }).map((q) => q.id),
+    ).toEqual(['q_pending_fig', 'q_edited']);
+    expect(
+      filterQuestionsForQuizView({
+        questions: [...sampleQuestions, aiLectureQ],
+        masteryMap: {},
+        masteryFilter: 'all',
+        sourceFilter: 'all',
+        searchQuery: '',
+        originFilter: 'ai_generated',
+        chapterKindById: kindMap,
+      }).map((q) => q.id),
+    ).toEqual(['q_ai_lec']);
+    expect(
+      filterQuestionsForQuizView({
+        questions: [...sampleQuestions, aiLectureQ],
+        masteryMap: {},
+        masteryFilter: 'all',
+        sourceFilter: 'official',
+        searchQuery: '',
+        chapterKindById: kindMap,
+      }).map((q) => q.id),
+    ).toEqual([]);
+
     // TOC formula search extraction & filtering
     const formulaIdx = extractFormulaIndexFromAnkiCards([
       {

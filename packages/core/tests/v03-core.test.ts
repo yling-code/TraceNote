@@ -26,10 +26,12 @@ import {
   parseProblemNumber,
   resolveEffectiveExerciseSolveMode,
   resolveQuestionAnswerStatus,
+  resolveQuestionOrigin,
   sanitizeDiagramSvg,
   sanitizeRawFilename,
   sha256Hex,
   solveSingleQuestion,
+  splitAnswerAndExplanation,
   splitExercisePagesIntoBatches,
   testModelConnection,
   type Chapter,
@@ -1744,5 +1746,20 @@ describe('v0.3.0 Core Engine: Diagrams, Solve Modes, Answer Key Backfill, Overri
     expect(diagRes.question.answerInferred).toBe(false);
     expect(diagRes.question.diagram?.kind).toBe('mermaid');
     expect(diagRes.question.diagram?.code).toContain('flowchart');
+
+    // splitAnswerAndExplanation skips leading metadata lines ("难度：★★☆", "考点：...")
+    const metaSplit = splitAnswerAndExplanation(
+      '难度：★★☆\n考点：180° 和 0° 根轨迹绘制\n解：（1）开环极点 p1=0, p2=-2，零点 z=-4。\n（2）正反馈无稳定正 K。',
+    );
+    expect(metaSplit.answer).not.toContain('难度');
+    expect(metaSplit.answer).not.toContain('考点');
+    expect(metaSplit.answer).toContain('开环极点 p1=0');
+    expect(metaSplit.explanation).toContain('难度：★★☆');
+
+    // resolveQuestionOrigin separates book exercises from AI-generated lecture questions
+    expect(resolveQuestionOrigin({ sourceNumber: '习题4-20' }, 'exercise')).toBe('book');
+    expect(resolveQuestionOrigin({ sourceNumber: undefined }, 'exercise')).toBe('book');
+    expect(resolveQuestionOrigin({ sourceNumber: '习题1-1' }, 'lecture')).toBe('book');
+    expect(resolveQuestionOrigin({ sourceNumber: undefined }, 'lecture')).toBe('ai_generated');
   });
 });

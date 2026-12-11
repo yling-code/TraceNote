@@ -495,6 +495,22 @@ const ALL_DISCIPLINE_FIGURE_RE =
  * All-discipline figure-dependent question detector shared by core & web
  * (covers Math, CS/408, Physics, EE/Control, Economics/Management diagrams & figures).
  */
+export type QuestionOriginKind = 'book' | 'ai_generated';
+
+/**
+ * Distinguishes original textbook/workbook exercises from AI-generated lecture review questions.
+ * Book exercises come from `kind === 'exercise'` chapters or carry an explicit `sourceNumber`.
+ */
+export function resolveQuestionOrigin(
+  q: Pick<Question, 'sourceNumber'>,
+  chapterKind?: 'lecture' | 'exercise',
+): QuestionOriginKind {
+  if (chapterKind === 'exercise' || Boolean(q.sourceNumber?.trim())) {
+    return 'book';
+  }
+  return 'ai_generated';
+}
+
 export function detectFigureQuestion(q: Pick<Question, 'stem' | 'citations'>): {
   hasFigure: boolean;
   pdfCitation: Citation | null;

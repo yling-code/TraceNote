@@ -410,10 +410,17 @@ export function splitAnswerAndExplanation(rawBody: string): {
     return { answer: lastLine, explanation: body };
   }
 
-  // Fallback: concise summary in answer, full text in explanation
-  const firstClean = lines[0]!
-    .replace(/^(?:【?\s*(?:解|解答|证明|证|解析)\s*】?\s*[:：]\s*)/, '')
-    .trim();
+  // Fallback: concise summary in answer, full text in explanation.
+  // Skip leading metadata lines like "难度：★★☆" / "考点：..." so the brief answer shows real math/conclusion.
+  const META_HEADER_LINE_RE =
+    /^(?:【?\s*(?:难度|考点|知识点|核心考点|考查点|题型|出处|来源|标签|星级|提示标签)\s*】?\s*[:：])/;
+  const LEADING_SOLVE_PREFIX_RE = /^(?:【?\s*(?:解|解答|证明|证|解析|分析)\s*】?\s*[:：]\s*)/;
+  const contentLine =
+    lines.find(
+      (ln) =>
+        !META_HEADER_LINE_RE.test(ln) && ln.replace(LEADING_SOLVE_PREFIX_RE, '').trim().length > 0,
+    ) ?? lines[0]!;
+  const firstClean = contentLine.replace(LEADING_SOLVE_PREFIX_RE, '').trim();
   const concise = firstClean.length <= 180 ? firstClean : `${firstClean.slice(0, 177).trimEnd()}…`;
   return {
     answer: concise || body.slice(0, 180),

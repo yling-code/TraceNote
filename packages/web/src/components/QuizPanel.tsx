@@ -15,6 +15,7 @@ import {
   resolveChapterIdsForScope,
   resolveQuestionAnswerStatus,
   resolveQuestionMastery,
+  resolveQuestionOrigin,
   summarizeMastery,
   type Chapter,
   type Citation,
@@ -23,6 +24,7 @@ import {
   type Question,
   type QuestionAnswerStatus,
   type QuestionMasteryEntry,
+  type QuestionOriginKind,
   type Source,
 } from '@course-notes/core/shared';
 import {
@@ -142,6 +144,8 @@ function normalizeSearchProblemToken(text: string): string {
     .replace(/\s+/g, '');
 }
 
+export type QuizOriginFilter = 'all' | QuestionOriginKind;
+
 export function filterQuestionsForQuizView(params: {
   questions: Question[];
   masteryMap: Record<string, QuestionMasteryEntry>;
@@ -149,9 +153,20 @@ export function filterQuestionsForQuizView(params: {
   sourceFilter: QuizSourceFilter;
   searchQuery: string;
   chapterTitleById?: Map<string, string>;
+  originFilter?: QuizOriginFilter;
+  chapterKindById?: Map<string, 'lecture' | 'exercise'>;
 }): Question[] {
+  const afterOrigin =
+    !params.originFilter || params.originFilter === 'all'
+      ? params.questions
+      : params.questions.filter(
+          (q) =>
+            resolveQuestionOrigin(q, params.chapterKindById?.get(q.chapterId)) ===
+            params.originFilter,
+        );
+
   const afterMastery = filterQuestionsByMastery(
-    params.questions,
+    afterOrigin,
     params.masteryMap,
     params.masteryFilter,
   );
@@ -161,7 +176,15 @@ export function filterQuestionsForQuizView(params: {
       ? afterMastery
       : afterMastery.filter((q) => {
           if (params.sourceFilter === 'figure') {
+            const chKind = params.chapterKindById?.get(q.chapterId);
+            if (chKind && chKind !== 'exercise') return false;
             return detectFigureQuestion(q).hasFigure;
+          }
+          if (params.sourceFilter === 'official') {
+            const chKind = params.chapterKindById?.get(q.chapterId);
+            if (chKind && resolveQuestionOrigin(q, chKind) === 'ai_generated') {
+              return false;
+            }
           }
           return resolveQuestionAnswerStatus(q) === params.sourceFilter;
         });
@@ -240,6 +263,7 @@ export function QuizPanel({
   const [masteryFilter, setMasteryFilter] = useState<
     'all' | 'needs_review' | 'unmarked' | 'mastered'
   >('all');
+  const [originFilter, setOriginFilter] = useState<QuizOriginFilter>('all');
   const [sourceFilter, setSourceFilter] = useState<QuizSourceFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -380,12 +404,48 @@ export function QuizPanel({
     }
   }, [parsedScope.chapterId, parsedScope.parentTitle, chapters, moreTargetChapterId]);
 
+  const chapterKindById = useMemo(
+    () => new Map(chapters.map((c) => [c.id, c.kind ?? ('lecture' as const)])),
+    [chapters],
+  );
+
+  const originCounts = useMemo(() => {
+    let book = 0;
+    let ai_generated = 0;
+    for (const q of questions) {
+      if (resolveQuestionOrigin(q, chapterKindById.get(q.chapterId)) === 'book') book++;
+      else ai_generated++;
+    }
+    return { all: questions.length, book, ai_generated };
+  }, [questions, chapterKindById]);
+
+  const effectiveOriginFilter: QuizOriginFilter =
+    originFilter === 'book' && originCounts.book === 0
+      ? 'all'
+      : originFilter === 'ai_generated' && originCounts.ai_generated === 0
+        ? 'all'
+        : originFilter;
+
+  const originFilteredQuestions = useMemo(
+    () =>
+      effectiveOriginFilter === 'all'
+        ? questions
+        : questions.filter(
+            (q) =>
+              resolveQuestionOrigin(q, chapterKindById.get(q.chapterId)) === effectiveOriginFilter,
+          ),
+    [questions, chapterKindById, effectiveOriginFilter],
+  );
+
   const hashIndex = useMemo(() => buildMasteryHashIndex(masteryMap), [masteryMap]);
-  const summary = useMemo(() => summarizeMastery(questions, masteryMap), [questions, masteryMap]);
+  const summary = useMemo(
+    () => summarizeMastery(originFilteredQuestions, masteryMap),
+    [originFilteredQuestions, masteryMap],
+  );
 
   const masteryFilteredQuestions = useMemo(
-    () => filterQuestionsByMastery(questions, masteryMap, masteryFilter),
-    [questions, masteryMap, masteryFilter],
+    () => filterQuestionsByMastery(originFilteredQuestions, masteryMap, masteryFilter),
+    [originFilteredQuestions, masteryMap, masteryFilter],
   );
 
   const sourceCounts = useMemo(() => {
@@ -398,12 +458,18 @@ export function QuizPanel({
       figure: 0,
     };
     for (const q of masteryFilteredQuestions) {
+      const chKind = chapterKindById.get(q.chapterId);
+      const origin = resolveQuestionOrigin(q, chKind);
       const st = resolveQuestionAnswerStatus(q);
-      counts[st]++;
-      if (detectFigureQuestion(q).hasFigure) counts.figure++;
+      if (st === 'official') {
+        if (origin === 'book') counts.official++;
+      } else {
+        counts[st]++;
+      }
+      if (chKind === 'exercise' && detectFigureQuestion(q).hasFigure) counts.figure++;
     }
     return counts;
-  }, [masteryFilteredQuestions]);
+  }, [masteryFilteredQuestions, chapterKindById]);
 
   const visibleQuestions = useMemo(
     () =>
@@ -414,8 +480,19 @@ export function QuizPanel({
         sourceFilter,
         searchQuery,
         chapterTitleById: chapterBreadcrumbById,
+        originFilter: effectiveOriginFilter,
+        chapterKindById,
       }),
-    [questions, masteryMap, masteryFilter, sourceFilter, searchQuery, chapterBreadcrumbById],
+    [
+      questions,
+      masteryMap,
+      masteryFilter,
+      sourceFilter,
+      searchQuery,
+      chapterBreadcrumbById,
+      effectiveOriginFilter,
+      chapterKindById,
+    ],
   );
 
   const isRight = (q: Question, picked?: string) => gradeChoiceAnswer(q, picked);
@@ -804,26 +881,37 @@ export function QuizPanel({
   }, [courseId, parsedScope.chapterId, parsedScope.parentTitle]);
 
   const handleClientMistakesMdExport = (e: React.MouseEvent) => {
-    if (!readOnlyDemo && !localFallbackActive) return; // let native server attachment download proceed
+    if (!readOnlyDemo && !localFallbackActive && effectiveOriginFilter === 'all') return; // let native server attachment download proceed
     e.preventDefault();
     const fakeCourse: Pick<Course, 'title' | 'description'> = {
-      title: courseTitle || '溯记课程',
+      title:
+        effectiveOriginFilter === 'book'
+          ? `${courseTitle || '溯记课程'}（原书习题）`
+          : effectiveOriginFilter === 'ai_generated'
+            ? `${courseTitle || '溯记课程'}（AI 巩固题）`
+            : courseTitle || '溯记课程',
     };
     const allowed = resolveChapterIdsForScope(chapters, parsedScope, sources);
     const scopedChapters = allowed ? chapters.filter((c) => allowed.has(c.id)) : chapters;
     const md = exportMistakeBookToMarkdown({
       course: fakeCourse,
       chapters: scopedChapters,
-      questions,
+      questions: originFilteredQuestions,
       masteryMap,
     });
     const safeName =
       (courseTitle || courseId).replace(/[^\w\u4e00-\u9fff-]+/g, '_').slice(0, 40) || courseId;
+    const suffix =
+      effectiveOriginFilter === 'book'
+        ? '_原书错题本.md'
+        : effectiveOriginFilter === 'ai_generated'
+          ? '_AI巩固错题本.md'
+          : '_错题本.md';
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${safeName}_错题本.md`;
+    a.download = `${safeName}${suffix}`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -890,6 +978,51 @@ export function QuizPanel({
               ),
             )}
           </select>
+
+          {originCounts.book > 0 && originCounts.ai_generated > 0 && (
+            <div
+              className="segmented"
+              role="tablist"
+              aria-label="题目来源分类"
+              data-testid="quiz-origin-filter"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveOriginFilter === 'all'}
+                className={`seg-btn${effectiveOriginFilter === 'all' ? ' active' : ''}`}
+                onClick={() => setOriginFilter('all')}
+                data-testid="quiz-origin-all"
+              >
+                <span>全部题目</span>
+                <span className="seg-count">{originCounts.all}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveOriginFilter === 'book'}
+                className={`seg-btn${effectiveOriginFilter === 'book' ? ' active' : ''}`}
+                onClick={() => setOriginFilter('book')}
+                title="仅显示从原书习题册/习题页无损提取的题目"
+                data-testid="quiz-origin-book"
+              >
+                <span>原书习题</span>
+                <span className="seg-count">{originCounts.book}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveOriginFilter === 'ai_generated'}
+                className={`seg-btn${effectiveOriginFilter === 'ai_generated' ? ' active' : ''}`}
+                onClick={() => setOriginFilter('ai_generated')}
+                title="仅显示根据讲义章节由 AI 生成的巩固练习题"
+                data-testid="quiz-origin-ai"
+              >
+                <span>AI 巩固题</span>
+                <span className="seg-count">{originCounts.ai_generated}</span>
+              </button>
+            </div>
+          )}
 
           <div
             className="segmented"
@@ -1198,10 +1331,17 @@ export function QuizPanel({
                   {q.sourceNumber && <span className="tag mono">{q.sourceNumber}</span>}
                   <span className="tag tag-brand">{TYPE_LABEL[q.type]}</span>
                   <span className="tag">{DIFF_LABEL[q.difficulty]}</span>
-                  <span className={ANSWER_STATUS_BADGE[ansStatus].cls}>
-                    {ANSWER_STATUS_BADGE[ansStatus].label}
-                    {ansStatus === 'inferred' && q.solvedBy === 'vision' ? ' · 看图' : ''}
-                  </span>
+                  {resolveQuestionOrigin(q, chObj?.kind) === 'ai_generated' &&
+                  ansStatus === 'official' ? (
+                    <span className="tag" title="根据讲义章节由 AI 生成的巩固练习题">
+                      AI 巩固题
+                    </span>
+                  ) : (
+                    <span className={ANSWER_STATUS_BADGE[ansStatus].cls}>
+                      {ANSWER_STATUS_BADGE[ansStatus].label}
+                      {ansStatus === 'inferred' && q.solvedBy === 'vision' ? ' · 看图' : ''}
+                    </span>
+                  )}
                   {figInfo.hasFigure && (
                     <span className="tag tag-amber">
                       带图题
