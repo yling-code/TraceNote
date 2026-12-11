@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   CourseNotesService,
   LLMExerciseBatchOutputSchema,
+  OpenAICompatProvider,
+  analyzeExercisePage,
   buildSyntheticPdf,
+  classifySourceExercisePages,
   computeQuestionDedupeHash,
   deduplicateQuestions,
   extractExerciseBatch,
@@ -1069,5 +1072,136 @@ describe('Exercise Workbook Mode: Auto-Detection, Manual Override, 2-Page Batchi
     expect(emptyJob.status).toBe('completed');
     const genStage = emptyJob.stages.find((s) => s.stage === 'generate_chapters')!;
     expect(genStage.completedUnits).toBe(genStage.totalUnits);
+  });
+
+  it('v0.2.2: detects bulleted Chinese workbook headings, boosts scanned exercise outlines, supports hydrated post-OCR detection, and rejects length-truncated VLM OCR', async () => {
+    const samplePage = [
+      '◆ 基础习题册',
+      '习题2-26（上海交通大学 2013）由信号流图写出传递函数。',
+      '习题2-27（上海交通大学 2012）由信号流图写出传递函数。',
+    ].join('\n');
+    const sig = analyzeExercisePage(samplePage);
+    expect(sig.hasExerciseHeading).toBe(true);
+    expect(sig.explicitProblemCount).toBe(2);
+    expect(sig.isExercisePage).toBe(true);
+
+    // Scanned PDF with empty text layer under an exercise bookmark must still be boosted
+    const emptyScannedSegs: Segment[] = [
+      {
+        id: 's1',
+        sourceId: 'src_scan',
+        kind: 'pdf_page',
+        index: 0,
+        page: 1,
+        pageKind: 'scanned',
+        text: '',
+        originalText: '',
+      },
+      {
+        id: 's2',
+        sourceId: 'src_scan',
+        kind: 'pdf_page',
+        index: 1,
+        page: 2,
+        pageKind: 'scanned',
+        text: '',
+        originalText: '',
+      },
+    ];
+    const scanPages = [
+      {
+        page: 1,
+        charCount: 0,
+        imageOpCount: 1,
+        mathSymbolCount: 0,
+        garbledCount: 0,
+        kind: 'scanned' as const,
+        ocrStatus: 'pending' as const,
+      },
+      {
+        page: 2,
+        charCount: 0,
+        imageOpCount: 1,
+        mathSymbolCount: 0,
+        garbledCount: 0,
+        kind: 'scanned' as const,
+        ocrStatus: 'pending' as const,
+      },
+    ];
+    const outlineBoosted = classifySourceExercisePages(
+      {
+        contentMode: 'auto',
+        outline: [
+          { title: '第一章 概述', page: 1, level: 0 },
+          { title: '课后习题', page: 2, level: 0 },
+        ],
+        pageCount: 2,
+        pages: scanPages,
+      },
+      emptyScannedSegs,
+    );
+    expect(outlineBoosted.pages[0]?.isExercisePage).toBe(false);
+    expect(outlineBoosted.pages[1]?.isExercisePage).toBe(true);
+
+    // Bookmark-less scanned PDF hydrated by VLM OCR: useHydratedText=true reads `seg.text` even when `originalText` is empty
+    const hydratedSegs: Segment[] = [
+      { ...emptyScannedSegs[0]!, text: '本章介绍传递函数基本定义与典型环节。', originalText: '' },
+      { ...emptyScannedSegs[1]!, text: samplePage, originalText: '' },
+    ];
+    const rawOnly = classifySourceExercisePages(
+      { contentMode: 'auto', outline: [], pageCount: 2, pages: scanPages },
+      hydratedSegs,
+    );
+    expect(rawOnly.pages[1]?.isExercisePage).toBe(false);
+    const postOcr = classifySourceExercisePages(
+      { contentMode: 'auto', outline: [], pageCount: 2, pages: scanPages },
+      hydratedSegs,
+      { useHydratedText: true },
+    );
+    expect(postOcr.pages[0]?.isExercisePage).toBe(false);
+    expect(postOcr.pages[1]?.isExercisePage).toBe(true);
+
+    // OpenAICompatProvider.ocrPage uses strict anti-solving transcription prompt and rejects finish_reason='length'
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      capturedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          model: 'test-vlm',
+          choices: [{ message: { content: 'half-page...' }, finish_reason: 'length' }],
+          usage: { prompt_tokens: 500, completion_tokens: 4096 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+    try {
+      const vlm = new OpenAICompatProvider({
+        preset: 'qwen',
+        baseUrl: 'http://127.0.0.1:9999/v1',
+        apiKey: 'sk-test',
+        model: 'test-vlm',
+        supportsVision: true,
+        jsonMode: 'json_object',
+        maxOutputTokens: 6144,
+        timeoutMs: 10_000,
+        concurrency: 1,
+        pricing: {
+          inputPerMTok: 3,
+          outputPerMTok: 9,
+          imagePerPage: 0.015,
+          currency: 'CNY',
+          charsPerToken: 1.6,
+        },
+      });
+      await expect(
+        vlm.ocrPage({ pngBuffer: Buffer.from('fake-png'), page: 57, sourceId: 'src_scan' }),
+      ).rejects.toThrow(/finish_reason=length/);
+      const sentText = JSON.stringify(capturedBodies[0] ?? {});
+      expect(sentText).toContain('严禁解答题目');
+      expect(sentText).toContain('____');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

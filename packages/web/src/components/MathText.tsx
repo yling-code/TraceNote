@@ -48,8 +48,24 @@ const MATH_FN_WORDS = new Set([
   'mod',
 ]);
 
+/**
+ * Replace standalone blank-underscore runs (`__`, `___`, `____`) inside TeX math with visual
+ * fill-in-the-blank underlines so KaTeX never throws "Double subscript" parse errors, while
+ * leaving legitimate subscripts (`x_{12}`, `a_b`) and escaped underscores (`\_`) untouched.
+ */
+export function sanitizeTexBlanks(tex: string): string {
+  return tex.replace(/(?<![\w\\}])_{2,}(?![\w{])/g, (m) => {
+    const widthEm = Math.min(4.5, Math.max(1.6, Number((m.length * 0.4).toFixed(2))));
+    return `\\underline{\\hspace{${widthEm}em}}`;
+  });
+}
+
 const renderTex = (s: string, displayMode: boolean) =>
-  katex.renderToString(s.trim(), { displayMode, throwOnError: false, strict: 'ignore' });
+  katex.renderToString(sanitizeTexBlanks(s.trim()), {
+    displayMode,
+    throwOnError: false,
+    strict: 'ignore',
+  });
 
 export function normalizeMalformedDisplayBlocks(input: string): string {
   return input.replace(/\$\$([\s\S]+?)\$\$/g, (full, inner: string) => {

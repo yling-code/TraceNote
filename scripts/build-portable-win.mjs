@@ -225,7 +225,7 @@ function main() {
       'node-dir': { type: 'string' },
       'poppler-dir': { type: 'string' },
       'out-dir': { type: 'string' },
-      version: { type: 'string', default: 'v0.2.1' },
+      version: { type: 'string', default: 'v0.2.2' },
     },
   });
 

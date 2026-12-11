@@ -18,14 +18,14 @@ const TOC_DOTTED_LINE_RE = /[.·…]{4,}\s*\d+\s*$/;
 const REF_HEADING_RE = /(?:^|\n)\s*(?:参考文献|References|Bibliography)\s*(?:$|\n)/i;
 
 const EXERCISE_HEADING_LINE_RE =
-  /^\s*(?:第?[一二三四五六七八九十百0-9]*[章节]?\s*)?(?:课后习题|同步练习|总复习题|复习题|自测题|思考题|练习题?|习题|真题|模拟题|Exercises?|Problems?)\b[^\n]{0,36}$/i;
+  /^\s*[◆◇■□●○★☆▪▫•·\-#*]?\s*(?:第?[一二三四五六七八九十百0-9]*[章节]?\s*)?(?:基础|强化|提高|综合|冲刺|专题|章节)?(?:课后习题|同步练习|总复习题|复习题|自测题|思考题|练习题?|习题册?|真题|模拟题|Exercises?|Problems?)(?![a-zA-Z])[^\n]{0,36}$/i;
 const ANSWER_HEADING_LINE_RE =
-  /^\s*(?:第?[一二三四五六七八九十百0-9]*[章节]?\s*)?(?:部分)?(?:习题)?(?:参考答案|答案与提示|习题解答|答案解析|Answer\s*Key|Solutions?)\b[^\n]{0,36}$/i;
+  /^\s*[◆◇■□●○★☆▪▫•·\-#*]?\s*(?:第?[一二三四五六七八九十百0-9]*[章节]?\s*)?(?:部分)?(?:习题)?(?:参考答案|答案与提示|习题解答|答案解析|Answer\s*Key|Solutions?)(?![a-zA-Z])[^\n]{0,36}$/i;
 const CHAPTER_HEADING_LINE_RE =
   /^\s*(?:第[一二三四五六七八九十百0-9]+[章讲回篇]|Chapter\s+\d+|Lecture\s+\d+)/i;
 
 const EXPLICIT_PROB_LINE_RE =
-  /^\s*(?:习题|练习题?|思考题|自测题|题)\s*\d+(?:[-–—.]\d+)?(?:\s*[.、．:：)）]|\s|$)/i;
+  /^\s*(?:习题|练习题?|思考题|自测题|题)\s*\d+(?:[-–—.]\d+)?(?:\s*[.、．:：)）(（【[]|\s|$)/i;
 const EXAMPLE_PROB_LINE_RE = /^\s*例\s*\d+[-–—.]\d+(?:\s|[.、．:：]|$)/;
 const ARABIC_PROB_LINE_RE = /^\s*\d{1,3}\s*[.、．)）](?!\d)/;
 const COMPOUND_PROB_LINE_RE = /^\s*\d{1,2}[-–—]\d{1,3}\s*[.、．:：)）\s]/;
@@ -189,12 +189,17 @@ function outlineExercisePages(outline: PdfOutlineItem[], pageCount: number): Set
 export function classifySourceExercisePages(
   source: Pick<Source, 'contentMode' | 'exercisePageRanges' | 'outline' | 'pageCount' | 'pages'>,
   segments: Segment[],
+  options?: { useHydratedText?: boolean },
 ): { pages: PdfPageMeta[]; signalsByPage: Map<number, PageExerciseSignal> } {
   const basePages = source.pages ?? [];
   const segByPage = new Map<number, Segment>();
   for (const s of segments) {
     if (s.page !== undefined) segByPage.set(s.page, s);
   }
+  const readSegText = (seg?: Segment) =>
+    options?.useHydratedText
+      ? seg?.text || seg?.originalText || ''
+      : (seg?.originalText ?? seg?.text ?? '');
 
   const pageCount = source.pageCount ?? basePages.length;
   const outlineExPages = outlineExercisePages(source.outline ?? [], pageCount);
@@ -203,10 +208,11 @@ export function classifySourceExercisePages(
 
   for (const meta of basePages) {
     const seg = segByPage.get(meta.page);
-    const rawText = seg?.originalText ?? seg?.text ?? '';
+    const rawText = readSegText(seg);
     const sig = analyzeExercisePage(rawText, seg?.headingCandidates);
     signalsByPage.set(meta.page, sig);
-    const boosted = outlineExPages.has(meta.page) && rawText.trim().length > 0;
+    // Boost scanned pages under an exercise bookmark even before VLM populates raw text
+    const boosted = outlineExPages.has(meta.page);
     autoFlags.set(meta.page, {
       ex: sig.isExercisePage || boosted,
       ans: sig.isAnswerPage,
@@ -221,7 +227,7 @@ export function classifySourceExercisePages(
     const sig = signalsByPage.get(p);
     if (!cur || cur.ex || !prev?.ex || !sig) continue;
     const seg = segByPage.get(p);
-    const rawText = (seg?.originalText ?? seg?.text ?? '').trim();
+    const rawText = readSegText(seg).trim();
     if (!rawText) continue;
     const firstLine = rawText.split(/\r?\n/)[0]?.trim() ?? '';
     if (CHAPTER_HEADING_LINE_RE.test(firstLine)) continue;
@@ -238,7 +244,7 @@ export function classifySourceExercisePages(
     const next = autoFlags.get(p + 1);
     if (!cur || cur.ex || !prev?.ex || !next?.ex) continue;
     const seg = segByPage.get(p);
-    const rawText = (seg?.originalText ?? seg?.text ?? '').trim();
+    const rawText = readSegText(seg).trim();
     if (!rawText) continue;
     const firstLine = rawText.split(/\r?\n/)[0]?.trim() ?? '';
     if (CHAPTER_HEADING_LINE_RE.test(firstLine)) continue;

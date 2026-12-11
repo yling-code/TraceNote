@@ -45,6 +45,19 @@ const MASTERY_BADGE: Record<MasteryStatus, { label: string; cls: string }> = {
   wrong: { label: '错题', cls: 'tag tag-danger' },
 };
 
+const FIGURE_STEM_RE =
+  /(?:如图|下图|上图|图中|图示|所示|见图|附图|信号流图|方框图|结构图|电路图|根轨迹|伯德图|奈奎斯特图|对数频率特性|波形图|曲线图|示意图|坐标图|相平面|\[插图|Figure\s*\d|Fig\.\s*\d)/i;
+
+export function detectFigureQuestion(q: Pick<Question, 'stem' | 'citations'>): {
+  hasFigure: boolean;
+  pdfCitation: Citation | null;
+} {
+  const hasFigure = FIGURE_STEM_RE.test(q.stem);
+  const pdfCitation =
+    q.citations.find((c) => c.kind === 'pdf' && typeof c.page === 'number') ?? null;
+  return { hasFigure, pdfCitation };
+}
+
 function parseScopeValue(scope: string): { chapterId?: string; parentTitle?: string } {
   if (scope.startsWith('ch:')) return { chapterId: scope.slice(3) };
   if (scope.startsWith('parent:')) return { parentTitle: scope.slice(7) };
@@ -585,6 +598,7 @@ export function QuizPanel({
           const masteryEntry = resolveQuestionMastery(q, masteryMap, hashIndex);
           const currentStatus = masteryEntry?.status;
           const choiceAnsweredWrong = q.type === 'choice' && Boolean(picked) && !isRight(q, picked);
+          const figInfo = detectFigureQuestion(q);
 
           return (
             <article
@@ -601,6 +615,15 @@ export function QuizPanel({
                   {q.sourceNumber && <span className="tag mono">{q.sourceNumber}</span>}
                   <span className="tag tag-brand">{TYPE_LABEL[q.type]}</span>
                   <span className="tag">{DIFF_LABEL[q.difficulty]}</span>
+                  {figInfo.hasFigure && (
+                    <span
+                      className="tag tag-amber"
+                      title="本题涉及图示，可点击下方「查看原题图」跳转至原书页面"
+                    >
+                      带图题
+                      {figInfo.pdfCitation?.page ? ` · 原书 p.${figInfo.pdfCitation.page}` : ''}
+                    </span>
+                  )}
                   {currentStatus && (
                     <span className={MASTERY_BADGE[currentStatus].cls}>
                       {MASTERY_BADGE[currentStatus].label}
@@ -624,6 +647,22 @@ export function QuizPanel({
               <div style={{ fontSize: 15.5, fontWeight: 550, lineHeight: 1.72 }}>
                 <MathText text={q.stem} />
               </div>
+
+              {figInfo.hasFigure && figInfo.pdfCitation && (
+                <div className="row" style={{ gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onJump(figInfo.pdfCitation!)}
+                    data-testid="quiz-view-figure-btn"
+                  >
+                    查看原题图（原书 p.{figInfo.pdfCitation.page}）
+                  </button>
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    点击跳至阅读器查看原书插图后作答
+                  </span>
+                </div>
+              )}
 
               {q.type === 'choice' && q.options?.length ? (
                 <div className="stack" style={{ gap: 7 }}>
@@ -674,6 +713,17 @@ export function QuizPanel({
 
               {open && (
                 <div className="quiz-answer-sheet stack" style={{ gap: 6 }}>
+                  {q.answerInferred && (
+                    <div
+                      className="notice-strip notice-amber"
+                      style={{ padding: '6px 10px', fontSize: 12.5 }}
+                      data-testid="quiz-inferred-answer-warning"
+                    >
+                      <span>
+                        原书未附标准答案，以下为模型推导解答，仅供参考，请结合原书与课堂笔记核对。
+                      </span>
+                    </div>
+                  )}
                   <div className="row" style={{ gap: 8, alignItems: 'baseline' }}>
                     <div>
                       <strong style={{ color: 'var(--ink)' }}>答案：</strong>
@@ -681,7 +731,7 @@ export function QuizPanel({
                     </div>
                     {q.answerInferred && (
                       <span className="tag tag-amber" title="原书未附答案，由模型推导求解">
-                        模型解答
+                        模型解答 · 仅供参考
                       </span>
                     )}
                   </div>

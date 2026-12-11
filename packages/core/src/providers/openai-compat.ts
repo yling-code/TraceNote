@@ -1,3 +1,4 @@
+import { VLM_OCR_DEFAULT_PROMPT } from '../types/constants.js';
 import type { ProviderConfig } from '../types/schemas.js';
 import type {
   LLMProvider,
@@ -145,16 +146,14 @@ export class OpenAICompatProvider implements LLMProvider, VLMProvider {
       {
         model: this.config.model,
         temperature: 0.1,
-        max_tokens: Math.min(4096, this.config.maxOutputTokens),
+        max_tokens: Math.min(6144, this.config.maxOutputTokens),
         messages: [
           {
             role: 'user',
             content: [
               {
                 type: 'text',
-                text:
-                  req.prompt ??
-                  '请精确识别本页讲义全部文字与数学公式，公式使用标准 LaTeX（$...$ / $$...$$），按原顺序输出纯文本，严禁编造。',
+                text: req.prompt ?? VLM_OCR_DEFAULT_PROMPT,
               },
               {
                 type: 'image_url',
@@ -166,10 +165,18 @@ export class OpenAICompatProvider implements LLMProvider, VLMProvider {
       },
       req.signal,
     );
+    const finishReason = data.choices?.[0]?.finish_reason ?? 'stop';
+    if (finishReason === 'length') {
+      throw new ProviderRequestError(
+        `VLM 识图输出触发长度截断 (finish_reason=length，模型 ${this.config.model}，第 ${req.page} 页)，已拒绝落盘半截文本`,
+        false,
+      );
+    }
     const text = readMsg(data.choices?.[0]?.message?.content).trim();
     return {
       text,
       model: data.model || this.config.model,
+      finishReason,
       inputTokens: data.usage?.prompt_tokens ?? 1200,
       outputTokens: data.usage?.completion_tokens ?? Math.ceil(text.length / 1.6),
     };

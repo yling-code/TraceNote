@@ -46,6 +46,7 @@ export interface VisionOcrRequest {
 export interface VisionOcrResponse {
   text: string;
   model: string;
+  finishReason?: string;
   inputTokens: number;
   outputTokens: number;
 }

@@ -13,8 +13,10 @@ import {
   MathFormula,
   MathText,
   normalizeMalformedDisplayBlocks,
+  sanitizeTexBlanks,
   upgradeBareMath,
 } from '@/components/MathText';
+import { detectFigureQuestion } from '@/components/QuizPanel';
 import {
   clearLocalMasteryScope,
   getLocalMasteryStorageKey,
@@ -86,6 +88,36 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
     const cardHtml = renderToStaticMarkup(React.createElement(MathText, { text: doubleWrapped }));
     expect(cardHtml).toContain('katex');
     expect(cardHtml).not.toContain('katex-error');
+
+    // v0.2.2: fill-in-the-blank underscores inside TeX must render clean underlines without KaTeX double-subscript errors
+    const blankFormula1 =
+      '特征式的符号交替形式为 Δ=1-\\sum_i L_i+____-\\sum_{i<j<k}L_iL_jL_k+\\cdots，其中乘积项只取互不接触回路。';
+    const blankFormula2 = '习题2-26中共有____条前向通路，其中 P_1=____。';
+    const explicitBlank = '$P_1 = ____ + x_{12}$';
+    for (const sample of [blankFormula1, blankFormula2, explicitBlank]) {
+      const rendered = stripAnnotations(
+        renderToStaticMarkup(React.createElement(MathText, { text: sample })),
+      );
+      expect(rendered).toContain('katex');
+      expect(rendered).not.toContain('katex-error');
+    }
+    expect(sanitizeTexBlanks('P_1=____ + x_{12} + \\_\\_')).toContain('\\underline{\\hspace{');
+    expect(sanitizeTexBlanks('P_1=____ + x_{12} + \\_\\_')).toContain('x_{12}');
+    expect(sanitizeTexBlanks('P_1=____ + x_{12} + \\_\\_')).toContain('\\_\\_');
+
+    // v0.2.2: detect figure-dependent engineering questions and extract PDF page jump citation
+    const figRes = detectFigureQuestion({
+      stem: '习题2-26（上海交通大学 2013）由信号流图写出传递函数。',
+      citations: [{ kind: 'pdf', label: '02_控制系统的·p57', page: 57, confidence: 'high' }],
+    });
+    expect(figRes.hasFigure).toBe(true);
+    expect(figRes.pdfCitation?.page).toBe(57);
+    expect(
+      detectFigureQuestion({
+        stem: '简述闭环系统负反馈调节的基本原理。',
+        citations: [{ kind: 'pdf', label: 'pdf:p2', page: 2, confidence: 'high' }],
+      }).hasFigure,
+    ).toBe(false);
   });
 
   it('strips noisy bracket prefixes and parses formula/question/exercise Anki cards for clean tactile rendering', () => {

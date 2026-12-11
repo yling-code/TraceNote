@@ -1,9 +1,16 @@
 export const SCHEMA_VERSION = '1.0' as const;
 export const PROMPT_VERSION = 'v1.0' as const;
 export const EXERCISE_PROMPT_VERSION = 'v0.2-ex1' as const;
+export const VLM_OCR_PROMPT_VERSION = 'v2-strict-ocr' as const;
 export const CURRENT_CHAPTERIZER_VERSION = 2 as const;
 export const DEMO_SEED_VERSION = 2 as const;
 export const MANUAL_OVERRIDE_MAX_CHARS = 20_000 as const;
+
+export const VLM_OCR_DEFAULT_PROMPT =
+  '请以纯 OCR 转录模式精确识别本页实际存在的印刷或手写文字与数学公式，公式使用标准 LaTeX（$...$ / $$...$$），按原排版顺序输出纯文本。严格遵守三禁一标：1) 严禁解答题目；2) 严禁推导或补全原页未写出的步骤；3) 严禁编造或补写空白答案；4) 留白、答题区与空白横线一律输出 ____；若含信号流图、方框图、电路图、坐标系等插图，仅标注 [插图：图名]，绝不编造图外结论。';
+
+export const VLM_OCR_EXERCISE_PROMPT =
+  '本页为习题/练习页，请以严格 OCR 转录模式逐字识别本页已印刷或手写的题号、题干、选项、公式与原页已有答案（公式用标准 LaTeX $...$ / $$...$$）。严禁求解题目、严禁补全空白答题区、严禁编造原页不存在的解答步骤！空白横线与留白一律输出 ____，插图仅标注 [插图：图名]。';
 
 export const SCAN_PAGE_WARNING_TEXT = '该页为扫描页，配置视觉模型（VLM）后可解析';
 export const FORMULA_DENSE_WARNING_TEXT =

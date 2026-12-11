@@ -6,6 +6,7 @@ import {
   generateChapterArtifacts,
 } from '../pipeline/chapter-generator.js';
 import { selectTrialChapters } from '../pipeline/estimator.js';
+import { classifySourceExercisePages } from '../pipeline/exercise-detector.js';
 import {
   assembleExerciseChapter,
   computeExerciseBatchInputHash,
@@ -30,7 +31,14 @@ import {
   newId,
   sha256Hex,
 } from '../storage/fs-store.js';
-import { SCAN_PAGE_WARNING_TEXT, SCHEMA_VERSION } from '../types/constants.js';
+import {
+  CURRENT_CHAPTERIZER_VERSION,
+  SCAN_PAGE_WARNING_TEXT,
+  SCHEMA_VERSION,
+  VLM_OCR_DEFAULT_PROMPT,
+  VLM_OCR_EXERCISE_PROMPT,
+  VLM_OCR_PROMPT_VERSION,
+} from '../types/constants.js';
 import type {
   BuildMode,
   Chapter,
@@ -47,6 +55,24 @@ import type {
   Segment,
   VlmPageArtifact,
 } from '../types/schemas.js';
+
+function detectSuspiciousVlmSolving(text: string, isExerciseHint: boolean): string | null {
+  const trimmed = text.trim();
+  if (trimmed.length < 900) return null;
+  const hasProblemCue = isExerciseHint || /(?:习题|练习题?)\s*\d+(?:[-–—.]\d+)?/.test(trimmed);
+  if (!hasProblemCue) return null;
+  if (/(?:参考答案|答案解析|习题解答|答案与提示|【解】|【解析】)/.test(trimmed)) return null;
+  const solvingSignals = [
+    /(?:^|\n)\s*(?:解|解答|证明)\s*[:：]/m,
+    /(?:前向通路|单独回路|互不接触回路|梅森增益公式|由梅森)/,
+    /(?:代入得|整理得|解得|综上所述|因此可得)/,
+    /\\begin\{aligned\}/,
+  ].filter((re) => re.test(trimmed)).length;
+  if (solvingSignals >= 2) {
+    return '疑似视觉模型在习题留白区自行补写了解答，请核对原书该页内容';
+  }
+  return null;
+}
 
 export interface StartBuildOptions {
   mode?: BuildMode;
@@ -595,8 +621,15 @@ export class JobEngine {
           );
         }
       } else {
-        const hashFor = (t: (typeof vlmTargets)[number]) =>
-          sha256Hex(`${t.sha256}:p${t.page}:${providers.vlm!.modelName}:${SCHEMA_VERSION}`, 16);
+        const hashFor = (t: (typeof vlmTargets)[number]) => {
+          const srcMeta = sourcesClone.find((s) => s.id === t.sourceId);
+          const pageMeta = srcMeta?.pages?.find((p) => p.page === t.page);
+          const promptTag = pageMeta?.isExercisePage ? 'ex' : 'lec';
+          return sha256Hex(
+            `${t.sha256}:p${t.page}:${providers.vlm!.modelName}:${SCHEMA_VERSION}:${VLM_OCR_PROMPT_VERSION}:${promptTag}`,
+            16,
+          );
+        };
 
         let cachedCount = 0;
         for (const t of vlmTargets) {
@@ -637,8 +670,14 @@ export class JobEngine {
               pngBuffer: png,
               page: t.page,
               sourceId: t.sourceId,
+              prompt: pageMeta?.isExercisePage ? VLM_OCR_EXERCISE_PROMPT : VLM_OCR_DEFAULT_PROMPT,
               signal: ctrl.signal,
             });
+            if (ocr.finishReason === 'length') {
+              throw new Error(
+                `VLM 识图输出触发长度截断 (finish_reason=length，第 ${t.page} 页)，已拒绝落盘半截文本`,
+              );
+            }
             const savedArt: VlmPageArtifact = {
               schemaVersion: SCHEMA_VERSION,
               inputHash: hashFor(t),
@@ -651,9 +690,16 @@ export class JobEngine {
             await this.store.saveVlmPage(courseId, savedArt);
             vlmArtifactByKey.set(pageKey, savedArt);
             vlmVerifiedPages.add(pageKey);
+            const solveWarn = detectSuspiciousVlmSolving(
+              ocr.text,
+              Boolean(pageMeta?.isExercisePage),
+            );
             if (pageMeta) {
               pageMeta.ocrStatus = 'vlm_done';
-              pageMeta.warning = undefined;
+              pageMeta.warning = solveWarn ?? undefined;
+            }
+            if (solveWarn) {
+              await log('warn', `VLM 质检提示 ${unitKey}：${solveWarn}`, 'vlm_ocr');
             }
             vlmSt.completedUnits++;
           } catch (err) {
@@ -737,6 +783,68 @@ export class JobEngine {
           vlmVerifiedPages.add(pageKey);
         }
       }
+
+      // Post-OCR secondary exercise detection for scanned PDFs whose text layer was empty at ingest
+      let newlyDetectedExPages = 0;
+      const promotedExerciseChapterIds: string[] = [];
+      for (const src of effectiveSources) {
+        if (src.kind !== 'pdf' || src.contentMode === 'lecture' || !src.pages?.length) continue;
+        const allowPostOcrDetect =
+          (course.chapterizerVersion ?? 1) >= CURRENT_CHAPTERIZER_VERSION ||
+          src.contentMode === 'auto';
+        if (!allowPostOcrDetect) continue;
+        const hasHydratedScan = src.pages.some(
+          (p) => p.kind !== 'text' && vlmVerifiedPages.has(`${src.id}:${p.page}`),
+        );
+        if (!hasHydratedScan) continue;
+
+        const srcSegs: Segment[] = [];
+        for (const seg of segMap.values()) {
+          if (seg.sourceId === src.id && seg.kind === 'pdf_page') srcSegs.push(seg);
+        }
+        const reClassified = classifySourceExercisePages(src, srcSegs, { useHydratedText: true });
+        const byPage = new Map(reClassified.pages.map((p) => [p.page, p]));
+        let sourceChanged = false;
+        for (const p of src.pages) {
+          const next = byPage.get(p.page);
+          if (!next) continue;
+          if (Boolean(next.isExercisePage) && !p.isExercisePage) {
+            newlyDetectedExPages++;
+            sourceChanged = true;
+          } else if (Boolean(next.isAnswerPage) !== Boolean(p.isAnswerPage)) {
+            sourceChanged = true;
+          }
+          p.isExercisePage = next.isExercisePage;
+          p.isAnswerPage = next.isAnswerPage;
+          p.exerciseSignalScore = next.exerciseSignalScore;
+        }
+        if (sourceChanged) {
+          updatedSources = effectiveSources;
+        }
+
+        for (const ch of targetChapters) {
+          if (ch.pdfSourceId !== src.id || !ch.pageStart || !ch.pageEnd) continue;
+          if ((ch.kind ?? 'lecture') === 'exercise') continue;
+          const chPages = src.pages.filter((p) => p.page >= ch.pageStart! && p.page <= ch.pageEnd!);
+          const exCount = chPages.filter((p) => p.isExercisePage).length;
+          if (chPages.length > 0 && (exCount >= 2 || exCount * 2 >= chPages.length)) {
+            const ansPages = chPages.filter((p) => p.isAnswerPage).map((p) => p.page);
+            ch.kind = 'exercise';
+            ch.answerPageNumbers = ansPages.length ? ansPages : undefined;
+            promotedExerciseChapterIds.push(ch.id);
+          }
+        }
+      }
+      if (newlyDetectedExPages > 0 || promotedExerciseChapterIds.length > 0) {
+        updatedSources = effectiveSources;
+        await this.store.saveChapters(courseId, allChapters);
+        await log(
+          'info',
+          `OCR 后二次探测新增识别 ${newlyDetectedExPages} 页习题页${promotedExerciseChapterIds.length ? `，自动切换 ${promotedExerciseChapterIds.length} 个章节（${promotedExerciseChapterIds.join(', ')}）为习题册无损拆题模式` : ''}。`,
+          'vlm_ocr',
+        );
+      }
+
       await save();
 
       // Stage 2: Lecture single-call OR Exercise 2-page batching (product-as-truth resume)

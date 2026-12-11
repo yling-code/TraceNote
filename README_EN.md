@@ -8,11 +8,11 @@
 
 **PDF Handouts / Problem Books + Transcripts → Source-Linked 3-Layer Notes + Full Exercise Extraction & Mistake Queue + 3D Flashcards (Local-First)**
 
-- Zero audio/video, no `ffmpeg`, no native C++ compilation — all data stays locally in `./data`, with a zero-install Windows Portable ZIP bundling Node 22 + Poppler
-- Built-in zero-API-key Calculus demo course; a single text-only LLM key (e.g., DeepSeek) runs the complete text & exercise pipeline
-- Every formula, takeaway, and quiz problem links back to exact source locations (`pdf:p2` / `transcript:03:46`), with incremental source appending (zero re-runs on finished chapters), 2-page lossless exercise batching, separated mistake queues, 3D flashcards, and Anki (CSV) / native formatted Excel (`.xlsx`) exports
+- **Ready in One Double-Click**: [**Download Windows Zero-Install Portable ZIP (GitHub Releases)**](https://github.com/yling-code/TraceNote/releases) — runs silently with zero console windows and includes a built-in zero-API-key Calculus demo course
+- **Built for Real Textbooks & Scanned Problem Books**: Append new PDFs to existing courses without re-running finished chapters; post-OCR exercise detection automatically switches scanned problem pages into 2-page lossless extraction; jump straight from quiz cards to source figures
+- **Traceable Review & Local Privacy**: Every formula, takeaway, and quiz item links back to exact pages (`pdf:p2` / `transcript:03:46`); all data stays in `./data`, with built-in 3D flashcards plus Anki (CSV) & Excel (`.xlsx`) exports
 
-[Screenshots](#screenshots) · [Key Features](#key-features) · [What's New in v0.2.1](#whats-new-in-v021) · [Quick Start](#quick-start) · [Providers](#provider-configuration-works-with-text-only-deepseek) · [Architecture](#architecture) · [CLI](#cli-commands) · [FAQ](#faq)
+[Screenshots](#screenshots) · [Quick Start](#quick-start) · [What's New in v0.2.2](#whats-new-in-v022) · [Key Features](#key-features) · [Providers](#provider-configuration-works-with-text-only-deepseek) · [Architecture](#architecture) · [CLI](#cli-commands) · [FAQ](#faq)
 
 ---
 
@@ -53,8 +53,11 @@
 
 ---
 
-## What's New in v0.2.1
+## What's New in v0.2.2
 
+- **Strict Anti-Solving VLM OCR, Truncation Guard & Post-OCR Exercise Detection**: Upgrades VLM OCR prompts with strict transcription rules (never solve blanks, never hallucinate answers, preserve blanks as `____`, mark diagrams as `[插图]`) split by lecture vs. exercise pages; rejects `finish_reason === 'length'` truncated OCR outputs instead of caching half-pages; enables exercise outline boosting on empty scanned pages and automatically re-detects scanned exercise chapters right after VLM OCR.
+- **Blank-Safe KaTeX Rendering & Figure Question Jump**: Sanitizes standalone `____` blanks inside TeX expressions into clean `\underline{\hspace{...}}` lines so fill-in-the-blank formulas never trigger KaTeX double-subscript errors; adds **Figure Question** badges and one-click **View Source Figure (p.N)** buttons plus prominent disclaimers on model-inferred answers (`answerInferred`).
+- **Zero-Flash `pdftoppm` & Resilient LLM Schema/Prompts**: Adds `windowsHide: true` to all `pdftoppm` subprocess calls for flicker-free silent Windows builds; declares exact question enums in all 3 prompts and normalizes common Chinese/shorthand enum aliases, multi-line string `steps`, and omitted `full` objects.
 - **Append New PDFs / Transcripts to Existing Courses (Zero Re-Runs)**: `/import` adds a **Create New Course / Append to Existing Course** switcher, and the Course **Build** tab adds a **+ Append Handouts / Exercises** entry. Only newly added sources are parsed and appended after existing chapters — preserving prior PDFs, VLM caches, notes, quizzes, and `mastery.jsonl` with zero duplicate API billing (even for legacy v0.1 courses), while new PDFs enjoy full v0.2 Exercise Mode.
 - **Automatic Multi-PDF Filename Grouping & Accurate Section Copy**: Multiple PDFs or bookmark-less chunked PDFs automatically collapse under their PDF filename (`.pdf` stripped) in the Reader TOC and filters; home cards display accurate section/handout counts (`X/Y 节` or `N 份讲义 · X/Y 节`).
 - **Strict Separation of Mistakes/Review vs. Unmarked Questions**: Quiz filters split into 4 crisp tabs (`All | Mistakes & Review | Unmarked | Mastered`), and Flashcards offer **Mistakes & Review Only** (strictly `wrong` + `review`, wrong-first, never mixing in unmarked new problems).
