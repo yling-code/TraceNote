@@ -19,7 +19,7 @@ export class PdftoppmMissingError extends Error {
 
 export async function checkPdftoppmAvailable(binaryPath = 'pdftoppm'): Promise<boolean> {
   try {
-    await execFileAsync(binaryPath, ['-v'], { timeout: 5_000 });
+    await execFileAsync(binaryPath, ['-v'], { timeout: 5_000, windowsHide: true });
     return true;
   } catch (err) {
     // pdftoppm -v prints version to stderr and exits 0 on poppler; ENOENT means missing
@@ -86,7 +86,7 @@ export async function renderPdfPageToPng(
         targetPdf,
         prefix,
       ],
-      { timeout: 30_000, signal: options?.signal },
+      { timeout: 30_000, signal: options?.signal, windowsHide: true },
     );
     return await fs.readFile(`${prefix}.png`);
   } catch (err) {

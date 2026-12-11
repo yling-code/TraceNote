@@ -732,5 +732,18 @@ describe('v0.2.1 Upgrades: Append Sources, Multi-PDF Parent Grouping, Separated 
         `${rel} must be strictly pure ASCII`,
       ).toBe(true);
     }
+
+    // Verify all pdftoppm subprocess invocations hide console windows on Windows
+    const pdfVlmSrc = await fs.readFile(
+      path.join(repoRoot, 'packages', 'core', 'src', 'parsers', 'pdf-vlm.ts'),
+      'utf8',
+    );
+    const execCalls = pdfVlmSrc.match(/execFileAsync\([\s\S]*?\);/g) ?? [];
+    expect(execCalls.length).toBeGreaterThanOrEqual(2);
+    for (const call of execCalls) {
+      expect(call, 'every pdftoppm execFileAsync call must pass windowsHide: true').toContain(
+        'windowsHide: true',
+      );
+    }
   });
 });
