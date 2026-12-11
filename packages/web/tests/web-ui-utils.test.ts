@@ -160,16 +160,18 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
         {
           page: 1,
           charCount: 100,
-          imageOps: 0,
-          mathDensity: 0,
+          imageOpCount: 0,
+          mathSymbolCount: 0,
+          garbledCount: 0,
           kind: 'text',
           ocrStatus: 'not_needed',
         },
         {
           page: 2,
           charCount: 100,
-          imageOps: 0,
-          mathDensity: 0,
+          imageOpCount: 0,
+          mathSymbolCount: 0,
+          garbledCount: 0,
           kind: 'text',
           ocrStatus: 'not_needed',
           isExercisePage: true,
@@ -177,8 +179,9 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
         {
           page: 3,
           charCount: 100,
-          imageOps: 0,
-          mathDensity: 0,
+          imageOpCount: 0,
+          mathSymbolCount: 0,
+          garbledCount: 0,
           kind: 'text',
           ocrStatus: 'not_needed',
           isExercisePage: true,
@@ -186,8 +189,9 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
         {
           page: 4,
           charCount: 80,
-          imageOps: 0,
-          mathDensity: 0,
+          imageOpCount: 0,
+          mathSymbolCount: 0,
+          garbledCount: 0,
           kind: 'text',
           ocrStatus: 'not_needed',
           isAnswerPage: true,
@@ -341,5 +345,55 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
       },
     });
     expect(sortedReview.map((c) => c.questionId)).toEqual(['q3', 'q2']);
+
+    // v0.2.1: needs_review mode strictly excludes unmarked cards (q4) while unmastered includes them
+    const withUnmarked: AnkiCard[] = [
+      ...sampleCards,
+      {
+        id: 'c_q4',
+        courseId: 'crs_1',
+        chapterId: 'ch_01',
+        questionId: 'q4',
+        kind: 'question',
+        front: 'Q4',
+        back: 'A4',
+        tags: [],
+        citations: [],
+        dedupeHash: 'hq4',
+      },
+    ];
+    const masteryFixture = {
+      q1: {
+        questionId: 'q1',
+        chapterId: 'ch_01',
+        status: 'mastered' as const,
+        attempts: 1,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+      q2: {
+        questionId: 'q2',
+        chapterId: 'ch_01',
+        status: 'review' as const,
+        attempts: 1,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+      q3: {
+        questionId: 'q3',
+        chapterId: 'ch_01',
+        status: 'wrong' as const,
+        attempts: 1,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    };
+    expect(
+      filterAndSortFlashcardsForReview(withUnmarked, masteryFixture, undefined, 'needs_review').map(
+        (c) => c.questionId,
+      ),
+    ).toEqual(['q3', 'q2']);
+    expect(
+      filterAndSortFlashcardsForReview(withUnmarked, masteryFixture, undefined, 'unmastered').map(
+        (c) => c.questionId,
+      ),
+    ).toEqual(['q3', 'q2', 'q4']);
   });
 });

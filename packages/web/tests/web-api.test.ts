@@ -7,6 +7,7 @@ import { buildSyntheticPdf } from '@course-notes/core';
 import {
   DEMO_COURSE_ID,
   EXCEL_CSV_HEADERS,
+  EXCEL_XLSX_MIME,
   parseAnkiCsv,
   parseExcelCsv,
 } from '@course-notes/core/shared';
@@ -19,6 +20,7 @@ import {
   POST as postCourseAction,
   DELETE as deleteCourse,
 } from '@/app/api/courses/[id]/route';
+import { POST as appendCourseSources } from '@/app/api/courses/[id]/sources/route';
 import { GET as getCourseFile } from '@/app/api/courses/[id]/files/[sourceId]/route';
 import { GET as getAnkiExport } from '@/app/api/courses/[id]/export/route';
 import {
@@ -28,6 +30,7 @@ import {
 } from '@/app/api/courses/[id]/mastery/route';
 import { GET as getPages, PUT as putPages } from '@/app/api/courses/[id]/pages/route';
 import { GET as getJob } from '@/app/api/jobs/[jobId]/route';
+import { POST as postServerShutdown } from '@/app/api/server/shutdown/route';
 
 async function findAllApiRouteFiles(dir: string): Promise<string[]> {
   const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -499,7 +502,7 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
       // Dynamic filesystem scan of every route.ts under src/app/api
       const apiRoot = path.resolve(import.meta.dirname, '../src/app/api');
       const routeFiles = await findAllApiRouteFiles(apiRoot);
-      expect(routeFiles.length).toBeGreaterThanOrEqual(8);
+      expect(routeFiles.length).toBeGreaterThanOrEqual(10);
 
       const mutatingMethods = ['POST', 'PUT', 'PATCH', 'DELETE'] as const;
       let checkedMutatingHandlers = 0;
@@ -535,8 +538,8 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
         }
       }
 
-      // Verify we scanned all expected mutating handlers across config, courses, [id], mastery, pages, jobs
-      expect(checkedMutatingHandlers).toBeGreaterThanOrEqual(8);
+      // Verify we scanned all expected mutating handlers across config, courses, [id], sources, mastery, pages, jobs, server/shutdown
+      expect(checkedMutatingHandlers).toBeGreaterThanOrEqual(10);
     } finally {
       if (prevFlag === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
       else process.env.COURSE_NOTES_READONLY_DEMO = prevFlag;
@@ -545,5 +548,283 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
         { params: Promise.resolve({ id: privCid }) },
       ).catch(() => undefined);
     }
+  });
+
+  it('covers v0.2.1 Web APIs: append sources without invalidating old chapters, native .xlsx export + needs_review separation, and local server shutdown + pid cleanup', async () => {
+    // 1. Create a course with PDF #1 and build it completely
+    const pdf1 = buildSyntheticPdf({
+      pages: [
+        { lines: [{ text: '第一讲：控制系统基本概念与反馈原理。', size: 12 }] },
+        { lines: [{ text: '第一讲第2页：开环控制与闭环控制性能对比。', size: 12 }] },
+      ],
+    });
+    const pdf2 = buildSyntheticPdf({
+      pages: [
+        {
+          lines: [
+            { text: '习题2-1 求传递函数 G(s)=1/(s+2) 的单位冲激响应。', size: 11 },
+            { text: '答：e^{-2t}', size: 11 },
+            { text: '习题2-2 求一阶系统时间常数 T 对调节时间的影响。', size: 11 },
+            { text: '答：调节时间约为 3T 或 4T。', size: 11 },
+          ],
+        },
+      ],
+    });
+
+    const createRes = await createCourse(
+      new Request('http://localhost/api/courses', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'v0.2.1 追加与导出回归课',
+          files: [{ name: '01_讲义一.pdf', kind: 'pdf', base64: pdf1.toString('base64') }],
+        }),
+      }),
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      course: { id: string };
+      chapters: Array<{ id: string }>;
+    };
+    const cid = created.course.id;
+
+    const b1Res = await postCourseAction(
+      new Request(`http://localhost/api/courses/${cid}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'build', mode: 'full', useMock: true }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(b1Res.status).toBe(202);
+    expect(
+      await waitForJobCompletion(((await b1Res.json()) as { job: { id: string } }).job.id),
+    ).toBe('completed');
+
+    // 2. Append PDF #2 (exercise mode) via POST /api/courses/[id]/sources
+    const appendRes = await appendCourseSources(
+      new Request(`http://localhost/api/courses/${cid}/sources`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contentMode: 'exercise',
+          files: [{ name: '02_讲义二习题.pdf', kind: 'pdf', base64: pdf2.toString('base64') }],
+        }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(appendRes.status).toBe(200);
+    const appended = (await appendRes.json()) as {
+      chapters: Array<{
+        id: string;
+        sourceGroupTitle?: string;
+        parentTitle?: string;
+        kind: string;
+      }>;
+      addedChapters: Array<{ id: string; kind: string }>;
+    };
+    expect(appended.addedChapters).toHaveLength(1);
+    expect(appended.addedChapters[0]!.kind).toBe('exercise');
+    expect(appended.chapters.map((c) => c.sourceGroupTitle)).toEqual([
+      '01_讲义一',
+      '02_讲义二习题',
+    ]);
+
+    // Old chapter MUST remain 'ready' after append!
+    const ovAfterAppend = (await (
+      await getCourse(new Request(`http://localhost/api/courses/${cid}`), {
+        params: Promise.resolve({ id: cid }),
+      })
+    ).json()) as { chapters: Array<{ id: string; notesStatus: string }> };
+    expect(ovAfterAppend.chapters[0]!.notesStatus).toBe('ready');
+    expect(ovAfterAppend.chapters[1]!.notesStatus).toBe('pending');
+
+    // 3. Mark only 1 question 'wrong' & 1 'review' -> reviewMode=needs_review strictly excludes unmarked,
+    //    and reviewMode=unmarked strictly includes ONLY unmarked!
+    const qsRes = (await (
+      await getCourse(new Request(`http://localhost/api/courses/${cid}?view=questions`), {
+        params: Promise.resolve({ id: cid }),
+      })
+    ).json()) as { questions: Array<{ id: string }> };
+    expect(qsRes.questions.length).toBeGreaterThanOrEqual(4);
+    await putMastery(
+      new Request(`http://localhost/api/courses/${cid}/mastery`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ questionId: qsRes.questions[0]!.id, status: 'review' }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    await putMastery(
+      new Request(`http://localhost/api/courses/${cid}/mastery`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ questionId: qsRes.questions[1]!.id, status: 'wrong' }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+
+    const reviewPreviewRes = await getAnkiExport(
+      new Request(
+        `http://localhost/api/courses/${cid}/export?format=anki-csv&reviewMode=needs_review&preview=1`,
+      ),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(reviewPreviewRes.status).toBe(200);
+    const reviewPreview = (await reviewPreviewRes.json()) as {
+      cardCount: number;
+      cards: Array<{ questionId?: string }>;
+    };
+    expect(reviewPreview.cardCount).toBe(2);
+    // wrong MUST come before review, and unmarked questions MUST NOT appear
+    expect(reviewPreview.cards.map((c) => c.questionId)).toEqual([
+      qsRes.questions[1]!.id,
+      qsRes.questions[0]!.id,
+    ]);
+
+    const unmarkedPreviewRes = await getAnkiExport(
+      new Request(
+        `http://localhost/api/courses/${cid}/export?format=anki-csv&reviewMode=unmarked&preview=1`,
+      ),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(unmarkedPreviewRes.status).toBe(200);
+    const unmarkedPreview = (await unmarkedPreviewRes.json()) as {
+      cardCount: number;
+      cards: Array<{ questionId?: string }>;
+    };
+    expect(unmarkedPreview.cardCount).toBe(qsRes.questions.length - 2);
+    expect(unmarkedPreview.cards.some((c) => c.questionId === qsRes.questions[0]!.id)).toBe(false);
+    expect(unmarkedPreview.cards.some((c) => c.questionId === qsRes.questions[1]!.id)).toBe(false);
+
+    // 4. Native Excel .xlsx export returns valid PK\x03\x04 binary with correct MIME & .xlsx filename
+    const xlsxRes = await getAnkiExport(
+      new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/export?format=excel-xlsx`),
+      { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+    );
+    expect(xlsxRes.status).toBe(200);
+    expect(xlsxRes.headers.get('content-type')).toBe(EXCEL_XLSX_MIME);
+    expect(xlsxRes.headers.get('content-disposition')).toContain('.xlsx');
+    const xlsxBytes = new Uint8Array(await xlsxRes.arrayBuffer());
+    expect(Array.from(xlsxBytes.slice(0, 4))).toEqual([0x50, 0x4b, 0x03, 0x04]);
+
+    // 5. Hardened /api/server/shutdown security + active-job guard (Audit P1 #2)
+    // 5a. Disabled by default when NOT started by portable/local launcher (e.g. Docker / plain next start)
+    delete process.env.TRACENOTE_PORTABLE;
+    delete process.env.TRACENOTE_LOCAL_LAUNCHER;
+    delete process.env.TRACENOTE_SHUTDOWN_TOKEN;
+    const disabledStop = await postServerShutdown(
+      new Request('http://localhost:3000/api/server/shutdown', {
+        method: 'POST',
+        headers: { Host: 'localhost:3000', 'Sec-Fetch-Site': 'same-origin' },
+      }),
+    );
+    expect(disabledStop.status).toBe(403);
+    expect(((await disabledStop.json()) as { code: string }).code).toBe('SHUTDOWN_DISABLED');
+
+    // 5b. Enable launcher mode with per-boot token and verify origin, host, token, and active-lock checks
+    const bootToken = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    process.env.TRACENOTE_PORTABLE = '1';
+    process.env.TRACENOTE_SHUTDOWN_TOKEN = bootToken;
+    try {
+      const badHost = await postServerShutdown(
+        new Request('http://evil.example:3000/api/server/shutdown', {
+          method: 'POST',
+          headers: {
+            Host: 'evil.example:3000',
+            'X-TraceNote-Shutdown-Token': bootToken,
+          },
+        }),
+      );
+      expect(badHost.status).toBe(403);
+      expect(((await badHost.json()) as { code: string }).code).toBe('FORBIDDEN_HOST');
+
+      const crossSite = await postServerShutdown(
+        new Request('http://localhost:3000/api/server/shutdown', {
+          method: 'POST',
+          headers: {
+            Host: 'localhost:3000',
+            Origin: 'https://evil.example',
+            'Sec-Fetch-Site': 'cross-site',
+            'X-TraceNote-Shutdown-Token': bootToken,
+          },
+        }),
+      );
+      expect(crossSite.status).toBe(403);
+      expect(((await crossSite.json()) as { code: string }).code).toBe('FORBIDDEN_ORIGIN');
+
+      const badToken = await postServerShutdown(
+        new Request('http://localhost:3000/api/server/shutdown', {
+          method: 'POST',
+          headers: {
+            Host: 'localhost:3000',
+            Origin: 'http://localhost:3000',
+            'Sec-Fetch-Site': 'same-origin',
+            'X-TraceNote-Shutdown-Token': 'wrong-token-value-1234',
+          },
+        }),
+      );
+      expect(badToken.status).toBe(403);
+      expect(((await badToken.json()) as { code: string }).code).toBe('INVALID_SHUTDOWN_TOKEN');
+
+      // Active course .lock MUST block shutdown with 409 ACTIVE_JOB_RUNNING
+      const courseLockPath = path.join(tmpDir, 'courses', cid, '.lock');
+      const nowIso = new Date().toISOString();
+      await fs.writeFile(
+        courseLockPath,
+        JSON.stringify({
+          bootId: 'active-test-boot',
+          pid: process.pid,
+          jobId: 'job_busy_test',
+          acquiredAt: nowIso,
+          heartbeatAt: nowIso,
+        }),
+        'utf8',
+      );
+      try {
+        const busyRes = await postServerShutdown(
+          new Request('http://localhost:3000/api/server/shutdown', {
+            method: 'POST',
+            headers: {
+              Host: 'localhost:3000',
+              Origin: 'http://localhost:3000',
+              'Sec-Fetch-Site': 'same-origin',
+              'X-TraceNote-Shutdown-Token': bootToken,
+            },
+          }),
+        );
+        expect(busyRes.status).toBe(409);
+        expect(((await busyRes.json()) as { code: string }).code).toBe('ACTIVE_JOB_RUNNING');
+      } finally {
+        await fs.rm(courseLockPath, { force: true });
+      }
+
+      // Valid localhost + same-origin + exact token + idle -> 200 and cleans ONLY own PID file!
+      const pidFile = path.join(tmpDir, 'server.pid');
+      await fs.writeFile(pidFile, JSON.stringify({ pid: process.pid, token: bootToken }), 'utf8');
+      const stopRes = await postServerShutdown(
+        new Request('http://localhost:3000/api/server/shutdown', {
+          method: 'POST',
+          headers: {
+            Host: 'localhost:3000',
+            Origin: 'http://localhost:3000',
+            'Sec-Fetch-Site': 'same-origin',
+            'X-TraceNote-Shutdown-Token': bootToken,
+          },
+        }),
+      );
+      expect(stopRes.status).toBe(200);
+      const stopBody = (await stopRes.json()) as { ok: boolean; stopping: boolean };
+      expect(stopBody.ok).toBe(true);
+      expect(stopBody.stopping).toBe(true);
+      await expect(fs.access(pidFile)).rejects.toThrow();
+    } finally {
+      delete process.env.TRACENOTE_PORTABLE;
+      delete process.env.TRACENOTE_SHUTDOWN_TOKEN;
+    }
+
+    await deleteCourse(new Request(`http://localhost/api/courses/${cid}`, { method: 'DELETE' }), {
+      params: Promise.resolve({ id: cid }),
+    });
   });
 });

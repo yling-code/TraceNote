@@ -3,6 +3,8 @@ export {
   CourseNotesService,
   type AnkiExportResult,
   type AnkiFilterOptions,
+  type AppendSourcesInput,
+  type AppendSourcesResult,
   type ChapterDetail,
   type ChapterSummary,
   type CourseNotesServiceOptions,
@@ -90,6 +92,7 @@ export {
   buildAnkiCards,
   exportCardsToAnkiCsv,
   exportCardsToExcelCsv,
+  exportCardsToExcelXlsx,
   type BuildAnkiCardsParams,
 } from './pipeline/anki-builder.js';
 export { OpenAICompatProvider } from './providers/openai-compat.js';

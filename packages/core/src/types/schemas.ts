@@ -17,7 +17,7 @@ export const SourceKindSchema = z.enum(['pdf', 'srt', 'vtt', 'md', 'txt', 'paste
 export const SourceContentModeSchema = z.enum(['auto', 'lecture', 'exercise']);
 export const ChapterKindSchema = z.enum(['lecture', 'exercise']);
 export const MasteryStatusSchema = z.enum(['mastered', 'review', 'wrong']);
-export const ExportFormatSchema = z.enum(['anki-csv', 'excel-csv']);
+export const ExportFormatSchema = z.enum(['anki-csv', 'excel-csv', 'excel-xlsx']);
 export const PageRangeSchema = z
   .object({
     start: z.number().int().positive(),
@@ -240,6 +240,8 @@ export const ChapterSchema = z.object({
   index: z.number().int().positive(),
   title: z.string(),
   parentTitle: z.string().optional(),
+  /** Outer PDF/handout group title when a course spans multiple PDFs or a chunked bookmark-less PDF (never overwrites `parentTitle`). */
+  sourceGroupTitle: z.string().optional(),
   level: z.number().int().nonnegative().default(0),
   kind: ChapterKindSchema.default('lecture'),
   origin: z.enum(['pdf_outline', 'pdf_heading', 'semantic_chunk']),
@@ -431,6 +433,8 @@ export const MasteryLogRecordSchema = z.object({
   questionId: z.string().optional(),
   chapterId: z.string().optional(),
   parentTitle: z.string().optional(),
+  /** Snapshot of chapter IDs matched when `reset_scope` was recorded, immune to later regrouping. */
+  chapterIds: z.array(z.string()).optional(),
   entry: QuestionMasteryEntrySchema.optional(),
   at: z.string(),
 });

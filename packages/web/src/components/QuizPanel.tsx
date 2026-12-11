@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   buildMasteryHashIndex,
   filterQuestionsByMastery,
+  getChapterGroupTitle,
+  getChapterParentLabels,
   gradeChoiceAnswer,
   groupChaptersByParent,
   resolveChapterIdsForScope,
@@ -14,6 +16,7 @@ import {
   type MasteryStatus,
   type Question,
   type QuestionMasteryEntry,
+  type Source,
 } from '@course-notes/core/shared';
 import {
   clearLocalMasteryScopeWithStatus,
@@ -51,6 +54,7 @@ function parseScopeValue(scope: string): { chapterId?: string; parentTitle?: str
 export function QuizPanel({
   courseId,
   chapters,
+  sources,
   isDemo = false,
   readOnlyDemo = false,
   useMock = false,
@@ -61,6 +65,7 @@ export function QuizPanel({
 }: {
   courseId: string;
   chapters: Chapter[];
+  sources?: Source[];
   isDemo?: boolean;
   readOnlyDemo?: boolean;
   useMock?: boolean;
@@ -72,7 +77,9 @@ export function QuizPanel({
   const [scope, setScope] = useState<string>(() =>
     initialChapterId ? `ch:${initialChapterId}` : 'all',
   );
-  const [masteryFilter, setMasteryFilter] = useState<'all' | 'unmastered' | 'mastered'>('all');
+  const [masteryFilter, setMasteryFilter] = useState<
+    'all' | 'needs_review' | 'unmarked' | 'mastered'
+  >('all');
   const [questions, setQuestions] = useState<Question[]>([]);
   const [masteryMap, setMasteryMap] = useState<Record<string, QuestionMasteryEntry>>({});
   const [loading, setLoading] = useState(true);
@@ -94,8 +101,21 @@ export function QuizPanel({
     }
   }, [initialChapterId]);
 
-  const chapterGroups = useMemo(() => groupChaptersByParent(chapters), [chapters]);
+  const chapterGroups = useMemo(
+    () => groupChaptersByParent(chapters, sources),
+    [chapters, sources],
+  );
   const parsedScope = useMemo(() => parseScopeValue(scope), [scope]);
+  const unitLabel = useMemo(() => {
+    const pdfCount = (sources ?? []).filter((s) => s.kind === 'pdf').length;
+    if (
+      pdfCount >= 2 ||
+      chapters.some((c) => c.origin === 'semantic_chunk' || Boolean(getChapterGroupTitle(c)))
+    ) {
+      return '节';
+    }
+    return '章';
+  }, [sources, chapters]);
 
   const loadQuestions = useCallback(async () => {
     setLoading(true);
@@ -141,7 +161,9 @@ export function QuizPanel({
       setMoreTargetChapterId(parsedScope.chapterId);
       setShowMorePicker(false);
     } else if (parsedScope.parentTitle) {
-      const firstInParent = chapters.find((c) => c.parentTitle === parsedScope.parentTitle);
+      const firstInParent = chapters.find((c) =>
+        getChapterParentLabels(c).has(parsedScope.parentTitle!),
+      );
       if (firstInParent) setMoreTargetChapterId(firstInParent.id);
     } else if (chapters[0] && !chapters.some((c) => c.id === moreTargetChapterId)) {
       setMoreTargetChapterId(chapters[0].id);
@@ -258,7 +280,7 @@ export function QuizPanel({
     if (!hasMarks) return;
 
     if (readOnlyDemo || localFallbackActive) {
-      const allowed = resolveChapterIdsForScope(chapters, parsedScope);
+      const allowed = resolveChapterIdsForScope(chapters, parsedScope, sources);
       const { items, persisted } = clearLocalMasteryScopeWithStatus(courseId, allowed);
       setMasteryMap(items);
       if (!persisted) {
@@ -278,7 +300,7 @@ export function QuizPanel({
       const errBody = (await res.json().catch(() => ({}))) as { code?: string };
       if (errBody.code === 'READONLY_DEMO') {
         setLocalFallbackActive(true);
-        const allowed = resolveChapterIdsForScope(chapters, parsedScope);
+        const allowed = resolveChapterIdsForScope(chapters, parsedScope, sources);
         const { items, persisted } = clearLocalMasteryScopeWithStatus(courseId, allowed);
         setMasteryMap(items);
         setMasteryNotice(
@@ -365,10 +387,12 @@ export function QuizPanel({
             aria-label="筛选章节或父章"
             data-testid="quiz-scope-select"
           >
-            <option value="all">全部章节（{chapters.length} 章）</option>
+            <option value="all">
+              全部范围（共 {chapters.length} {unitLabel}）
+            </option>
             {chapterGroups.map((node) =>
               node.isGroup ? (
-                <optgroup key={node.key} label={`父章：${node.title}`}>
+                <optgroup key={node.key} label={node.title}>
                   <option value={`parent:${node.title}`}>
                     {node.title}（全部 {node.chapters.length} 节）
                   </option>
@@ -398,6 +422,7 @@ export function QuizPanel({
               aria-selected={masteryFilter === 'all'}
               className={`seg-btn${masteryFilter === 'all' ? ' active' : ''}`}
               onClick={() => setMasteryFilter('all')}
+              data-testid="quiz-filter-all"
             >
               <span>全部</span>
               <span className="seg-count">{summary.total}</span>
@@ -405,12 +430,26 @@ export function QuizPanel({
             <button
               type="button"
               role="tab"
-              aria-selected={masteryFilter === 'unmastered'}
-              className={`seg-btn${masteryFilter === 'unmastered' ? ' active' : ''}`}
-              onClick={() => setMasteryFilter('unmastered')}
+              aria-selected={masteryFilter === 'needs_review'}
+              className={`seg-btn${masteryFilter === 'needs_review' ? ' active' : ''}`}
+              onClick={() => setMasteryFilter('needs_review')}
+              title="严格仅含标记为「不会（错题）」与「再看一遍」的题目，绝不混入未做新题"
+              data-testid="quiz-filter-needs-review"
             >
-              <span>错题与未掌握</span>
-              <span className="seg-count">{summary.unmastered}</span>
+              <span>错题与待复习</span>
+              <span className="seg-count">{summary.needsReview}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={masteryFilter === 'unmarked'}
+              className={`seg-btn${masteryFilter === 'unmarked' ? ' active' : ''}`}
+              onClick={() => setMasteryFilter('unmarked')}
+              title="仅显示尚未标记状态的未做新题"
+              data-testid="quiz-filter-unmarked"
+            >
+              <span>未做</span>
+              <span className="seg-count">{summary.unmarked}</span>
             </button>
             <button
               type="button"
@@ -418,6 +457,7 @@ export function QuizPanel({
               aria-selected={masteryFilter === 'mastered'}
               className={`seg-btn${masteryFilter === 'mastered' ? ' active' : ''}`}
               onClick={() => setMasteryFilter('mastered')}
+              data-testid="quiz-filter-mastered"
             >
               <span>已掌握</span>
               <span className="seg-count">{summary.mastered}</span>
@@ -527,9 +567,11 @@ export function QuizPanel({
       ) : !visibleQuestions.length ? (
         <div className="surface-sheet row-between">
           <span className="muted">
-            {masteryFilter === 'unmastered'
-              ? '当前范围内全部题目均已标记为「已掌握」。'
-              : '当前范围内暂无标记为「已掌握」的题目。'}
+            {masteryFilter === 'needs_review'
+              ? '当前范围内暂无标记为「不会（错题）」或「再看一遍」的题目。'
+              : masteryFilter === 'unmarked'
+                ? '当前范围内全部题目均已标记状态，没有剩余未做新题。'
+                : '当前范围内暂无标记为「已掌握」的题目。'}
           </span>
           <button type="button" className="btn btn-sm" onClick={() => setMasteryFilter('all')}>
             查看全部题目

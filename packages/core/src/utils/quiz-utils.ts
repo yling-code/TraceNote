@@ -129,11 +129,16 @@ export interface MasterySummary {
   mastered: number;
   review: number;
   wrong: number;
+  /** Strictly `wrong + review` (never mixes in unmarked new questions). */
+  needsReview: number;
   unmarked: number;
   unmastered: number;
 }
 
-export type MasteryFilterMode = 'all' | 'unmastered' | 'mastered' | 'wrong' | 'review';
+export type MasteryFilterMode =
+  'all' | 'needs_review' | 'unmarked' | 'unmastered' | 'mastered' | 'wrong' | 'review';
+
+export type FlashcardReviewMode = 'all' | 'needs_review' | 'unmarked' | 'unmastered';
 
 export function buildMasteryHashIndex(
   masteryMap: Record<string, QuestionMasteryEntry>,
@@ -183,7 +188,15 @@ export function summarizeMastery(
     else unmarked++;
   }
   const total = questions.length;
-  return { total, mastered, review, wrong, unmarked, unmastered: total - mastered };
+  return {
+    total,
+    mastered,
+    review,
+    wrong,
+    needsReview: wrong + review,
+    unmarked,
+    unmastered: total - mastered,
+  };
 }
 
 export function filterQuestionsByMastery<T extends Pick<Question, 'id' | 'dedupeHash'>>(
@@ -193,8 +206,24 @@ export function filterQuestionsByMastery<T extends Pick<Question, 'id' | 'dedupe
 ): T[] {
   if (filter === 'all') return questions;
   const hashIndex = buildMasteryHashIndex(masteryMap);
+  if (filter === 'needs_review') {
+    return questions
+      .map((q, idx) => ({
+        q,
+        idx,
+        status: resolveQuestionMastery(q, masteryMap, hashIndex)?.status,
+      }))
+      .filter((x) => x.status === 'wrong' || x.status === 'review')
+      .sort(
+        (a, b) =>
+          masteryReviewPriorityRank(a.status) - masteryReviewPriorityRank(b.status) ||
+          a.idx - b.idx,
+      )
+      .map((x) => x.q);
+  }
   return questions.filter((q) => {
     const status = resolveQuestionMastery(q, masteryMap, hashIndex)?.status;
+    if (filter === 'unmarked') return status === undefined;
     if (filter === 'mastered') return status === 'mastered';
     if (filter === 'unmastered') return status !== 'mastered';
     if (filter === 'wrong') return status === 'wrong';
@@ -209,19 +238,24 @@ export function masteryReviewPriorityRank(status?: MasteryStatus): number {
 }
 
 /**
- * Single source of truth for filtering & ordering unmastered questions for flashcard review.
- * Excludes `mastered` and any explicit `excludeIds`; orders wrong -> review -> unmarked stably.
+ * Single source of truth for filtering & ordering questions for flashcard review.
+ * - `mode='needs_review'`: strictly `wrong` + `review` only (never mixes in unmarked new questions), ordered wrong -> review.
+ * - `mode='unmarked'`: strictly unmarked new questions only (`status === undefined`).
+ * - `mode='unmastered'` (default): all non-mastered questions, ordered wrong -> review -> unmarked stably.
  */
 export function filterAndSortQuestionsForReview<T extends Pick<Question, 'id' | 'dedupeHash'>>(
   questions: T[],
   masteryMap: Record<string, QuestionMasteryEntry>,
   excludeIds?: Set<string>,
+  mode: 'needs_review' | 'unmarked' | 'unmastered' = 'unmastered',
 ): T[] {
   const hashIndex = buildMasteryHashIndex(masteryMap);
   return questions
     .filter((q) => {
       if (excludeIds?.has(q.id)) return false;
       const st = resolveQuestionMastery(q, masteryMap, hashIndex)?.status;
+      if (mode === 'needs_review') return st === 'wrong' || st === 'review';
+      if (mode === 'unmarked') return st === undefined;
       return st !== 'mastered';
     })
     .map((q, idx) => ({
@@ -234,13 +268,14 @@ export function filterAndSortQuestionsForReview<T extends Pick<Question, 'id' | 
 }
 
 /**
- * Single source of truth for filtering & ordering already-built flashcards for unmastered review
+ * Single source of truth for filtering & ordering already-built flashcards for review
  * (used by browser readonly demo localStorage fallback so web never duplicates core sorting rules).
  */
 export function filterAndSortFlashcardsForReview(
   cards: AnkiCard[],
   masteryMap: Record<string, QuestionMasteryEntry>,
   excludeIds?: Set<string>,
+  mode: 'needs_review' | 'unmarked' | 'unmastered' = 'unmastered',
 ): AnkiCard[] {
   const hashIndex = buildMasteryHashIndex(masteryMap);
   const resolveCardStatus = (c: AnkiCard): MasteryStatus | undefined => {
@@ -253,7 +288,10 @@ export function filterAndSortFlashcardsForReview(
     .filter((c) => {
       if (c.kind !== 'question') return false;
       if (c.questionId && excludeIds?.has(c.questionId)) return false;
-      return resolveCardStatus(c) !== 'mastered';
+      const st = resolveCardStatus(c);
+      if (mode === 'needs_review') return st === 'wrong' || st === 'review';
+      if (mode === 'unmarked') return st === undefined;
+      return st !== 'mastered';
     })
     .map((c, idx) => ({ c, idx, rank: masteryReviewPriorityRank(resolveCardStatus(c)) }))
     .sort((a, b) => a.rank - b.rank || a.idx - b.idx)

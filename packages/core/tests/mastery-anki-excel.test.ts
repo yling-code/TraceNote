@@ -67,6 +67,7 @@ describe('Mastery Persistence (mastery.jsonl), Purified Flashcards, Dual CSV Exp
       mastered: 1,
       review: 1,
       wrong: 1,
+      needsReview: 2,
       unmarked: 9,
       unmastered: 11,
     });
@@ -149,7 +150,7 @@ describe('Mastery Persistence (mastery.jsonl), Purified Flashcards, Dual CSV Exp
     expect(parsedEmptyExcel.rows).toHaveLength(0);
   });
 
-  it('exports valid UTF-8 BOM excel-csv (Chinese 3-col headers, zero HTML tags, formula-injection safe, preserves -1/2, separate file from anki.csv)', async () => {
+  it('exports valid UTF-8 BOM excel-csv (Chinese 3-col headers, zero HTML tags, strict CSV formula-injection guard, separate file from anki.csv)', async () => {
     const cards: AnkiCard[] = [
       {
         id: 'c1',
@@ -199,8 +200,8 @@ describe('Mastery Persistence (mastery.jsonl), Purified Flashcards, Dual CSV Exp
     expect(parsed.rows[0]!.front).toBe('写出 罗尔定理\n条件 & 结论');
     expect(parsed.rows[0]!.back).toContain('来源：pdf:p1');
     expect(parsed.rows[1]!.front.startsWith("'=HYPERLINK")).toBe(true);
-    // Numeric negative answer "-1/2" MUST NOT be prefixed with apostrophe
-    expect(parsed.rows[1]!.back).toBe('-1/2');
+    // Strict CSV formula/DDE guard neutralizes leading -, +, =, @, TAB, CR
+    expect(parsed.rows[1]!.back).toBe("'-1/2");
     // Formula-like "-SUM(...)" and "@CMD(...)" MUST be prefixed
     expect(parsed.rows[2]!.front.startsWith("'-SUM")).toBe(true);
     expect(parsed.rows[2]!.back.startsWith("'@CMD")).toBe(true);
@@ -375,8 +376,8 @@ describe('Mastery Persistence (mastery.jsonl), Purified Flashcards, Dual CSV Exp
     expect(parsedExcel.rows[0]!.front).toBe(
       '当 x<0 时函数单调递减，若 y>1 则级数收敛；矩阵 a & b；字面量 &lt;div&gt; 与 &amp;',
     );
-    // "+1/2" stays clean without apostrophe
-    expect(parsedExcel.rows[0]!.back).toBe('+1/2');
+    // CSV formula guard strictly neutralizes leading +, -, =, @, TAB, CR
+    expect(parsedExcel.rows[0]!.back).toBe("'+1/2");
 
     // Currency "$5 ... $10" must NOT become inline MathJax while "$x < 0$" and "$y > 1$" DO
     const ankiCsv = formatAnkiCsv(cards, '高等数学::第一章');

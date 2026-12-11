@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  formatCourseUnitSummary,
   groupChaptersByParent,
   type Capabilities,
   type Citation,
@@ -78,7 +79,11 @@ export function CourseWorkspace({
   const [buildErr, setBuildErr] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
 
-  const tocGroups = useMemo(() => groupChaptersByParent(chapters), [chapters]);
+  const tocGroups = useMemo(
+    () => groupChaptersByParent(chapters, course.sources),
+    [chapters, course.sources],
+  );
+  const unitSummary = useMemo(() => formatCourseUnitSummary(course, chapters), [course, chapters]);
   const chapterIndexMap = useMemo(
     () => new Map(chapters.map((c, idx) => [c.id, idx + 1])),
     [chapters],
@@ -488,9 +493,15 @@ export function CourseWorkspace({
                         <div className="toc-group-children">
                           {group.chapters.map((ch) => {
                             const prefix = `${group.title} — `;
-                            const subTitle = ch.title.startsWith(prefix)
+                            const baseTitle = ch.title.startsWith(prefix)
                               ? ch.title.slice(prefix.length)
                               : ch.title;
+                            const subTitle =
+                              ch.parentTitle &&
+                              ch.parentTitle !== group.title &&
+                              !baseTitle.includes(ch.parentTitle)
+                                ? `${ch.parentTitle} · ${baseTitle}`
+                                : baseTitle;
                             return renderTocChapterButton(ch, subTitle);
                           })}
                         </div>
@@ -502,7 +513,10 @@ export function CourseWorkspace({
 
               <div className="toc-foot">
                 <span>点击笔记引用直达原文</span>
-                <span className="mono">{chapters.length} 章</span>
+                <span className="mono num">
+                  {unitSummary.pdfCount >= 2 ? `${unitSummary.pdfCount} 份讲义 · ` : ''}
+                  {chapters.length} {unitSummary.unitLabel}
+                </span>
               </div>
             </aside>
           )}
@@ -612,6 +626,7 @@ export function CourseWorkspace({
         <QuizPanel
           courseId={course.id}
           chapters={chapters}
+          sources={course.sources}
           isDemo={course.isDemo}
           readOnlyDemo={readOnlyDemo}
           useMock={useMock}
@@ -627,6 +642,7 @@ export function CourseWorkspace({
           courseId={course.id}
           courseTitle={course.title}
           chapters={chapters}
+          sources={course.sources}
           readOnlyDemo={readOnlyDemo}
           onJump={jump}
           onTotalCountChange={syncAnkiCount}
@@ -634,7 +650,23 @@ export function CourseWorkspace({
       )}
 
       {tab === 'build' && !course.isDemo && !readOnlyDemo && (
-        <div className="page-wrap stack" style={{ maxWidth: 920 }}>
+        <div className="page-wrap stack" style={{ maxWidth: 920, gap: 16 }}>
+          <div className="surface-sheet row-between" style={{ padding: '14px 18px', gap: 12 }}>
+            <div>
+              <strong style={{ fontSize: 14.5 }}>课程讲义与资料管理</strong>
+              <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+                当前已导入 {course.sources.length} 份资料（{unitSummary.cardSummary}
+                ）；追加新讲义或习题册时，已完成章节严格跳过、零重复计费。
+              </div>
+            </div>
+            <Link
+              href={`/import?mode=append&courseId=${encodeURIComponent(course.id)}`}
+              className="btn btn-primary btn-sm"
+              data-testid="build-append-sources-btn"
+            >
+              + 追加新讲义 / 习题
+            </Link>
+          </div>
           {course.estimate && (
             <EstimateCard
               estimate={course.estimate}

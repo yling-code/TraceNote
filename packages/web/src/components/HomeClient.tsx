@@ -2,14 +2,14 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
-import type { Capabilities, Course } from '@course-notes/core/shared';
+import { formatCourseUnitSummary, type Capabilities, type Course } from '@course-notes/core/shared';
 
 const STATUS_TAG: Record<Course['status'], { label: string; cls: string } | null> = {
   draft: { label: '草稿', cls: 'tag' },
   ingesting: { label: '解析中', cls: 'tag tag-brand' },
   estimated: { label: '待构建', cls: 'tag tag-amber' },
   building: { label: '构建中', cls: 'tag tag-brand' },
-  partial: { label: '试跑完成', cls: 'tag tag-amber' },
+  partial: { label: '部分完成', cls: 'tag tag-amber' },
   ready: null,
   failed: { label: '需重试', cls: 'tag tag-danger' },
 };
@@ -94,8 +94,9 @@ export function HomeClient({
 
       <section className="course-grid" aria-label="课程列表">
         {ordered.map((c) => {
-          const totalCh = Math.max(c.stats.chapterCount, 0);
-          const doneCh = Math.min(c.stats.completedChapterCount, totalCh);
+          const unit = formatCourseUnitSummary(c);
+          const totalCh = unit.totalCount;
+          const doneCh = unit.completedCount;
           const pct = totalCh > 0 ? Math.round((doneCh / totalCh) * 100) : 0;
           const st = STATUS_TAG[c.status];
           const needsBuild =
@@ -119,12 +120,20 @@ export function HomeClient({
                   ) : null}
                 </div>
 
-                <div className="course-metrics">
+                <div className="course-metrics" data-testid="course-card-metrics">
+                  {unit.pdfCount >= 2 && (
+                    <>
+                      <span className="course-metric-item num">
+                        <strong>{unit.pdfCount}</strong> 份讲义
+                      </span>
+                      <span aria-hidden="true">·</span>
+                    </>
+                  )}
                   <span className="course-metric-item num">
                     <strong>
                       {doneCh}/{totalCh}
                     </strong>{' '}
-                    章
+                    {unit.unitLabel}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="course-metric-item num">

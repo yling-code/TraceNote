@@ -486,14 +486,22 @@ export class FSStore {
     ((await readJsonIfExists<AnkiCard[]>(this.artifactPath(cid, 'anki-cards.json'))) ?? []).map(
       (c) => AnkiCardSchema.parse(c),
     );
-  async saveExportCsv(cid: string, format: ExportFormat, csv: string): Promise<string> {
-    const filename = format === 'excel-csv' ? 'excel.csv' : 'anki.csv';
+  async saveExportFile(
+    cid: string,
+    format: ExportFormat,
+    content: string | Buffer,
+  ): Promise<string> {
+    const filename =
+      format === 'excel-xlsx' ? 'excel.xlsx' : format === 'excel-csv' ? 'excel.csv' : 'anki.csv';
     const p = path.join(this.courseDir(cid), 'exports', filename);
-    await writeFileAtomic(p, csv);
+    await writeFileAtomic(p, content);
     return p;
   }
+  async saveExportCsv(cid: string, format: ExportFormat, csv: string): Promise<string> {
+    return this.saveExportFile(cid, format, csv);
+  }
   saveAnkiCsv = (cid: string, csv: string): Promise<string> =>
-    this.saveExportCsv(cid, 'anki-csv', csv);
+    this.saveExportFile(cid, 'anki-csv', csv);
 
   masteryPath = (cid: string) => path.join(this.courseDir(cid), 'mastery.jsonl');
 
@@ -504,26 +512,31 @@ export class FSStore {
 
   async loadCourseMasteryMap(
     cid: string,
-    chapterParentMap?: Map<string, string | undefined>,
+    chapterParentMap?: Map<string, string | Set<string> | undefined>,
   ): Promise<{ items: Record<string, QuestionMasteryEntry>; recordCount: number }> {
     const records = await readJsonl(this.masteryPath(cid), MasteryLogRecordSchema);
     const items: Record<string, QuestionMasteryEntry> = {};
+    const matchesParent = (chapterId: string, targetParent: string): boolean => {
+      const val = chapterParentMap?.get(chapterId);
+      if (!val) return false;
+      return typeof val === 'string' ? val === targetParent : val.has(targetParent);
+    };
     for (const rec of records) {
       if (rec.op === 'set' && rec.entry) {
         items[rec.entry.questionId] = rec.entry;
       } else if (rec.op === 'delete' && rec.questionId) {
         delete items[rec.questionId];
       } else if (rec.op === 'reset_scope') {
-        if (!rec.chapterId && !rec.parentTitle) {
+        const snapshotIds = rec.chapterIds?.length ? new Set(rec.chapterIds) : null;
+        if (!rec.chapterId && !rec.parentTitle && !snapshotIds) {
           for (const k of Object.keys(items)) delete items[k];
         } else {
           for (const [qid, entry] of Object.entries(items)) {
             if (rec.chapterId && entry.chapterId === rec.chapterId) {
               delete items[qid];
-            } else if (
-              rec.parentTitle &&
-              chapterParentMap?.get(entry.chapterId) === rec.parentTitle
-            ) {
+            } else if (snapshotIds?.has(entry.chapterId)) {
+              delete items[qid];
+            } else if (rec.parentTitle && matchesParent(entry.chapterId, rec.parentTitle)) {
               delete items[qid];
             }
           }
@@ -536,7 +549,7 @@ export class FSStore {
   async mutateCourseMastery<T>(
     cid: string,
     fn: (ctx: {
-      readRawMap: (chapterParentMap?: Map<string, string | undefined>) => Promise<{
+      readRawMap: (chapterParentMap?: Map<string, string | Set<string> | undefined>) => Promise<{
         items: Record<string, QuestionMasteryEntry>;
         recordCount: number;
       }>;
@@ -545,7 +558,7 @@ export class FSStore {
     }) => Promise<T>,
   ): Promise<T> {
     return this.enqueueWrite(`mastery:${cid}`, async () => {
-      const readRawMap = (chapterParentMap?: Map<string, string | undefined>) =>
+      const readRawMap = (chapterParentMap?: Map<string, string | Set<string> | undefined>) =>
         this.loadCourseMasteryMap(cid, chapterParentMap);
       const appendRecord = (record: MasteryLogRecord) =>
         appendJsonl(this.masteryPath(cid), MasteryLogRecordSchema.parse(record));

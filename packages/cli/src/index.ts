@@ -7,6 +7,7 @@ import {
   parsePageRanges,
   type CreateSourceFileInput,
   type ExportFormat,
+  type FlashcardReviewMode,
   type MasteryStatus,
   type MoreQuestionsFocus,
   type SourceContentMode,
@@ -18,11 +19,11 @@ import {
   formatJobDetail,
 } from './formatters.js';
 
-const USAGE = `溯记 / 课程笔记工厂 (course-notes) CLI v0.2.0
+const USAGE = `溯记 / 课程笔记工厂 (course-notes) CLI v0.2.1
 用法：
   course-notes build       --title <名> [--pdf <f>] [--transcript <f>] [--course <id>] [--content-mode auto|lecture|exercise] [--exercise-pages "12-24,30-35"] [--exercise-batch-pages 2] [--chapter <chId>] [--trial] [--max-chapters N] [--max-pages N] [--estimate-only] [--resume <jobId>] [--retry <jobId>] [--mock] [--data-dir <dir>]
   course-notes status      [courseId] [--job <jobId>] [--cancel <jobId>] [--seed-demo] [--json] [--data-dir <dir>]
-  course-notes export      --course <id> [--format anki-csv|excel-csv] [--chapter <chId>] [--parent <title>] [--include-concepts] [--only-unmastered] [--out <path|->] [--data-dir <dir>]
+  course-notes export      --course <id> [--format anki-csv|excel-csv|excel-xlsx] [--chapter <chId>] [--parent <title>] [--include-concepts] [--only-needs-review] [--only-unmastered] [--out <path|->] [--data-dir <dir>]
   course-notes questions   --course <id> --chapter <chId> [--count 5] [--focus mixed|choice|calculation|weak_points] [--mock] [--json] [--data-dir <dir>]
   course-notes mastery     --course <id> [--chapter <chId>] [--parent <title>] [--set <qId>:<mastered|review|wrong|clear>] [--reset] [--json] [--data-dir <dir>]
   course-notes manual-page --course <id> --source <srcId> --page <N> [--text <str> | --file <path> | --clear] [--regenerate] [--mock] [--json] [--data-dir <dir>]`;
@@ -105,10 +106,15 @@ async function handleBuild(args: string[]): Promise<number> {
     ? parsePageRanges(str(v['exercise-pages'])!)
     : undefined;
 
+  const maxChapters = v['max-chapters'] ? Number(v['max-chapters']) : undefined;
+  const maxPages = v['max-pages'] ? Number(v['max-pages']) : undefined;
+  const chapterIds = arr(v.chapter);
+  const pdfs = arr(v.pdf);
+  const trs = arr(v.transcript);
   let courseId = str(v.course);
+  let ing;
+
   if (!courseId) {
-    const pdfs = arr(v.pdf);
-    const trs = arr(v.transcript);
     if (!pdfs.length && !trs.length) {
       console.error('参数错误：请传 --pdf / --transcript 或 --course <id>');
       return 2;
@@ -132,34 +138,58 @@ async function handleBuild(args: string[]): Promise<number> {
         files,
       })
     ).id;
-  } else if (contentMode || exercisePageRanges) {
-    const existing = await svc.getCourse(courseId);
-    if (!existing) {
-      console.error(`未找到课程：${courseId}`);
-      return 1;
+    ing = await svc.ingestCourse(courseId, {
+      trialMaxChapters: maxChapters,
+      trialMaxPages: maxPages,
+      exerciseBatchSize,
+    });
+  } else if (pdfs.length || trs.length) {
+    const files: CreateSourceFileInput[] = [
+      ...pdfs.map((p) => ({
+        name: path.basename(p),
+        filePath: path.resolve(p),
+        contentMode,
+        exercisePageRanges,
+      })),
+      ...trs.map((p) => ({
+        name: path.basename(p),
+        filePath: path.resolve(p),
+      })),
+    ];
+    ing = await svc.appendSourcesToCourse(courseId, {
+      files,
+      estimateOptions: {
+        trialMaxChapters: maxChapters,
+        trialMaxPages: maxPages,
+        exerciseBatchSize,
+      },
+    });
+  } else {
+    if (contentMode || exercisePageRanges) {
+      const existing = await svc.getCourse(courseId);
+      if (!existing) {
+        console.error(`未找到课程：${courseId}`);
+        return 1;
+      }
+      const pdfSources = existing.sources.filter((s) => s.kind === 'pdf');
+      if (pdfSources.length) {
+        await svc.updateCourseSourceModes(
+          courseId,
+          pdfSources.map((s) => ({
+            sourceId: s.id,
+            contentMode,
+            exercisePageRanges,
+          })),
+          { resetDerivedArtifacts: Boolean(v['reset-derived']) },
+        );
+      }
     }
-    const pdfSources = existing.sources.filter((s) => s.kind === 'pdf');
-    if (pdfSources.length) {
-      await svc.updateCourseSourceModes(
-        courseId,
-        pdfSources.map((s) => ({
-          sourceId: s.id,
-          contentMode,
-          exercisePageRanges,
-        })),
-        { resetDerivedArtifacts: Boolean(v['reset-derived']) },
-      );
-    }
+    ing = await svc.ingestCourse(courseId, {
+      trialMaxChapters: maxChapters,
+      trialMaxPages: maxPages,
+      exerciseBatchSize,
+    });
   }
-
-  const maxChapters = v['max-chapters'] ? Number(v['max-chapters']) : undefined;
-  const maxPages = v['max-pages'] ? Number(v['max-pages']) : undefined;
-  const chapterIds = arr(v.chapter);
-  const ing = await svc.ingestCourse(courseId, {
-    trialMaxChapters: maxChapters,
-    trialMaxPages: maxPages,
-    exerciseBatchSize,
-  });
   if (!v.json) console.log(formatEstimate(ing.course, ing.estimate));
   if (v['estimate-only']) {
     if (v.json) console.log(JSON.stringify(ing, null, 2));
@@ -267,6 +297,7 @@ async function handleExport(args: string[]): Promise<number> {
       chapter: { type: 'string' },
       parent: { type: 'string' },
       'include-concepts': { type: 'boolean', default: false },
+      'only-needs-review': { type: 'boolean', default: false },
       'only-unmastered': { type: 'boolean', default: false },
       out: { type: 'string' },
       'data-dir': { type: 'string' },
@@ -279,10 +310,18 @@ async function handleExport(args: string[]): Promise<number> {
   }
   const cid = str(v.course);
   const fmt = str(v.format) as ExportFormat | undefined;
-  if (!cid || (fmt !== 'anki-csv' && fmt !== 'excel-csv')) {
-    console.error('参数错误：需指定 --course <id> 且 --format 为 anki-csv 或 excel-csv');
+  if (!cid || (fmt !== 'anki-csv' && fmt !== 'excel-csv' && fmt !== 'excel-xlsx')) {
+    console.error(
+      '参数错误：需指定 --course <id> 且 --format 为 anki-csv、excel-csv 或 excel-xlsx',
+    );
     return 2;
   }
+
+  const reviewMode: FlashcardReviewMode = v['only-needs-review']
+    ? 'needs_review'
+    : v['only-unmastered']
+      ? 'unmastered'
+      : 'all';
 
   const svc = new CourseNotesService({ dataDir: str(v['data-dir']) });
   const res = await svc.exportAnkiCsv(cid, {
@@ -290,19 +329,33 @@ async function handleExport(args: string[]): Promise<number> {
     chapterId: str(v.chapter),
     parentTitle: str(v.parent),
     includeConcepts: Boolean(v['include-concepts']),
-    onlyUnmastered: Boolean(v['only-unmastered']),
+    reviewMode,
+    onlyUnmastered: reviewMode === 'unmastered',
     writeFile: !v.out,
   });
   const outArg = str(v.out);
   if (outArg === '-') {
+    if (fmt === 'excel-xlsx') {
+      console.error('参数错误：excel-xlsx 为二进制工作簿，请使用 --out <文件路径.xlsx> 输出。');
+      return 2;
+    }
     process.stdout.write(res.csv);
     return 0;
   }
-  const label = fmt === 'excel-csv' ? 'Excel 可读 CSV' : 'Anki CSV';
+  const label =
+    fmt === 'excel-xlsx'
+      ? 'Excel 原生工作簿 (.xlsx)'
+      : fmt === 'excel-csv'
+        ? 'Excel 可读 CSV'
+        : 'Anki CSV';
   if (outArg) {
     const resolved = path.resolve(outArg);
     await fs.mkdir(path.dirname(resolved), { recursive: true });
-    await fs.writeFile(resolved, res.csv, 'utf8');
+    if (fmt === 'excel-xlsx' && res.buffer) {
+      await fs.writeFile(resolved, res.buffer);
+    } else {
+      await fs.writeFile(resolved, res.csv, 'utf8');
+    }
     console.log(`已导出 ${res.cardCount} 张闪卡（${label}）至：${resolved}`);
     return 0;
   }

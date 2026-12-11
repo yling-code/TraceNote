@@ -2,15 +2,21 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import {
+  EXCEL_XLSX_MIME,
   filterAndSortFlashcardsForReview,
   formatAnkiCsv,
   formatAnkiDeckName,
+  formatChapterBreadcrumb,
   formatExcelCsv,
+  formatExcelXlsx,
+  getChapterGroupTitle,
   groupChaptersByParent,
   type AnkiCard,
   type Chapter,
   type Citation,
   type ExportFormat,
+  type FlashcardReviewMode,
+  type Source,
 } from '@course-notes/core/shared';
 import { loadLocalMasteryMap } from '@/lib/local-mastery';
 import { IconDownload, IconFlip } from './BrandIcons';
@@ -207,6 +213,7 @@ export function AnkiPanel({
   courseId,
   courseTitle,
   chapters,
+  sources,
   readOnlyDemo = false,
   onJump,
   onTotalCountChange,
@@ -214,14 +221,15 @@ export function AnkiPanel({
   courseId: string;
   courseTitle?: string;
   chapters: Chapter[];
+  sources?: Source[];
   readOnlyDemo?: boolean;
   onJump: (c: Citation) => void;
   onTotalCountChange?: (total: number) => void;
 }) {
   const [scope, setScope] = useState('all');
   const [includeConcepts, setIncludeConcepts] = useState(false);
-  const [onlyUnmastered, setOnlyUnmastered] = useState(false);
-  const [previewFormat, setPreviewFormat] = useState<ExportFormat>('anki-csv');
+  const [reviewMode, setReviewMode] = useState<FlashcardReviewMode>('all');
+  const [previewFormat, setPreviewFormat] = useState<'anki-csv' | 'excel-csv'>('anki-csv');
   const [kindFilter, setKindFilter] = useState<'all' | AnkiCard['kind']>('all');
   const [viewMode, setViewMode] = useState<'focus' | 'grid'>('focus');
   const [showCsv, setShowCsv] = useState(false);
@@ -240,9 +248,29 @@ export function AnkiPanel({
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const chapterGroups = useMemo(() => groupChaptersByParent(chapters), [chapters]);
+  const chapterGroups = useMemo(
+    () => groupChaptersByParent(chapters, sources),
+    [chapters, sources],
+  );
   const chapterMap = useMemo(() => new Map(chapters.map((c) => [c.id, c.title])), [chapters]);
+  const chapterExportLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of chapters) {
+      map.set(c.id, formatChapterBreadcrumb(c));
+    }
+    return map;
+  }, [chapters]);
   const parsedScope = useMemo(() => parseScopeValue(scope), [scope]);
+  const unitLabel = useMemo(() => {
+    const pdfCount = (sources ?? []).filter((s) => s.kind === 'pdf').length;
+    if (
+      pdfCount >= 2 ||
+      chapters.some((c) => c.origin === 'semantic_chunk' || Boolean(getChapterGroupTitle(c)))
+    ) {
+      return '节';
+    }
+    return '章';
+  }, [sources, chapters]);
 
   const buildQueryParams = (format: ExportFormat, isPreview: boolean): string => {
     const sp = new URLSearchParams();
@@ -250,8 +278,16 @@ export function AnkiPanel({
     sp.set('format', format);
     if (parsedScope.chapterId) sp.set('chapterId', parsedScope.chapterId);
     if (parsedScope.parentTitle) sp.set('parentTitle', parsedScope.parentTitle);
-    if (includeConcepts) sp.set('includeConcepts', '1');
-    if (onlyUnmastered) sp.set('onlyUnmastered', '1');
+    if (readOnlyDemo && isPreview && reviewMode !== 'all') {
+      // Request unfiltered reviewMode=all with includeConcepts=0 so server-side mastery on
+      // non-demo readonly courses never pre-drops cards before localStorage filtering runs.
+      sp.set('reviewMode', 'all');
+      return `?${sp.toString()}`;
+    }
+    if (includeConcepts && reviewMode === 'all') sp.set('includeConcepts', '1');
+    if (reviewMode !== 'all') {
+      sp.set('reviewMode', reviewMode);
+    }
     return `?${sp.toString()}`;
   };
 
@@ -279,7 +315,7 @@ export function AnkiPanel({
             csv: j.csv!,
             cards,
           });
-          if (scope === 'all' && !includeConcepts && !onlyUnmastered) {
+          if (scope === 'all' && !includeConcepts && reviewMode === 'all') {
             onTotalCountChange?.(count);
           }
           setFocusIdx(0);
@@ -297,7 +333,15 @@ export function AnkiPanel({
     return () => {
       dead = true;
     };
-  }, [courseId, scope, includeConcepts, onlyUnmastered, previewFormat, onTotalCountChange]);
+  }, [
+    courseId,
+    scope,
+    includeConcepts,
+    reviewMode,
+    previewFormat,
+    readOnlyDemo,
+    onTotalCountChange,
+  ]);
 
   const deckName = useMemo(() => {
     const chapterTitle = parsedScope.chapterId ? chapterMap.get(parsedScope.chapterId) : undefined;
@@ -308,13 +352,18 @@ export function AnkiPanel({
     });
   }, [courseTitle, parsedScope.chapterId, parsedScope.parentTitle, chapterMap]);
 
-  // Apply browser-side localStorage mastery filtering via shared core helper when readOnlyDemo && onlyUnmastered
+  // Apply browser-side localStorage mastery filtering via shared core helper when readOnlyDemo && reviewMode !== 'all'
   const data = useMemo(() => {
     if (!rawServerData) return null;
-    if (!readOnlyDemo || !onlyUnmastered) return rawServerData;
+    if (!readOnlyDemo || reviewMode === 'all') return rawServerData;
 
     const localMap = loadLocalMasteryMap(courseId);
-    const cards = filterAndSortFlashcardsForReview(rawServerData.cards, localMap);
+    const cards = filterAndSortFlashcardsForReview(
+      rawServerData.cards,
+      localMap,
+      undefined,
+      reviewMode,
+    );
     const csv =
       previewFormat === 'excel-csv' ? formatExcelCsv(cards) : formatAnkiCsv(cards, deckName);
     return {
@@ -323,7 +372,7 @@ export function AnkiPanel({
       csv,
       cards,
     };
-  }, [rawServerData, readOnlyDemo, onlyUnmastered, courseId, previewFormat, deckName]);
+  }, [rawServerData, readOnlyDemo, reviewMode, courseId, previewFormat, deckName]);
 
   const kindCounts = useMemo(() => {
     const acc: Record<string, number> = {};
@@ -375,18 +424,30 @@ export function AnkiPanel({
 
   const buildDownloadFilename = (targetFormat: ExportFormat): string => {
     const base = data?.filename
-      ? data.filename.replace(/_(anki|excel)\.csv$/i, '')
+      ? data.filename.replace(/_(anki|excel)\.(csv|xlsx)$/i, '')
       : (courseTitle || courseId).replace(/[^\w\u4e00-\u9fff-]+/g, '_').slice(0, 40);
+    if (targetFormat === 'excel-xlsx') return `${base}_excel.xlsx`;
     return `${base}_${targetFormat === 'excel-csv' ? 'excel' : 'anki'}.csv`;
   };
 
   const handleClientBlobExport = (targetFormat: ExportFormat) => {
     if (!data) return;
-    const csvText =
-      targetFormat === 'excel-csv'
-        ? formatExcelCsv(data.cards)
-        : formatAnkiCsv(data.cards, deckName);
-    const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
+    let blob: Blob;
+    if (targetFormat === 'excel-xlsx') {
+      const bytes = formatExcelXlsx(data.cards, {
+        sheetName: '溯记闪卡',
+        chapterTitleMap: chapterExportLabelMap,
+      });
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      blob = new Blob([copy], { type: EXCEL_XLSX_MIME });
+    } else {
+      const csvText =
+        targetFormat === 'excel-csv'
+          ? formatExcelCsv(data.cards)
+          : formatAnkiCsv(data.cards, deckName);
+      blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
+    }
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -398,8 +459,8 @@ export function AnkiPanel({
   };
 
   const ankiDownloadHref = `/api/courses/${encodeURIComponent(courseId)}/export${buildQueryParams('anki-csv', false)}`;
-  const excelDownloadHref = `/api/courses/${encodeURIComponent(courseId)}/export${buildQueryParams('excel-csv', false)}`;
-  const useBlobExport = readOnlyDemo && onlyUnmastered;
+  const excelXlsxDownloadHref = `/api/courses/${encodeURIComponent(courseId)}/export${buildQueryParams('excel-xlsx', false)}`;
+  const useBlobExport = readOnlyDemo && reviewMode !== 'all';
 
   const copyCsv = async () => {
     if (!data?.csv) return;
@@ -428,10 +489,12 @@ export function AnkiPanel({
             aria-label="选择导出章节范围"
             data-testid="anki-scope-select"
           >
-            <option value="all">全部章节（{chapters.length} 章）</option>
+            <option value="all">
+              全部范围（共 {chapters.length} {unitLabel}）
+            </option>
             {chapterGroups.map((node) =>
               node.isGroup ? (
-                <optgroup key={node.key} label={`父章：${node.title}`}>
+                <optgroup key={node.key} label={node.title}>
                   <option value={`parent:${node.title}`}>
                     {node.title}（全部 {node.chapters.length} 节）
                   </option>
@@ -494,11 +557,11 @@ export function AnkiPanel({
             data-testid="anki-download-btn"
           >
             <IconDownload />
-            <span>导出 Anki 专用 CSV</span>
+            <span>导出 Anki (CSV)</span>
           </a>
           <a
-            href={useBlobExport ? '#export-excel' : excelDownloadHref}
-            download={useBlobExport ? undefined : buildDownloadFilename('excel-csv')}
+            href={useBlobExport ? '#export-excel-xlsx' : excelXlsxDownloadHref}
+            download={useBlobExport ? undefined : buildDownloadFilename('excel-xlsx')}
             className="btn"
             style={{ height: 32 }}
             aria-disabled={useBlobExport && !data ? true : undefined}
@@ -506,45 +569,84 @@ export function AnkiPanel({
               useBlobExport
                 ? (e) => {
                     e.preventDefault();
-                    if (data) handleClientBlobExport('excel-csv');
+                    if (data) handleClientBlobExport('excel-xlsx');
                   }
                 : undefined
             }
             data-testid="excel-download-btn"
           >
             <IconDownload />
-            <span>导出 Excel 可读 CSV（带 BOM）</span>
+            <span>导出 Excel (.xlsx)</span>
           </a>
         </div>
       </div>
 
       <div className="row-between" style={{ gap: 12 }}>
         <div className="anki-filter-bar" role="group" aria-label="闪卡范围与题型筛选">
+          <div className="segmented" role="tablist" aria-label="错题与掌握筛选">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={reviewMode === 'all'}
+              className={`seg-btn${reviewMode === 'all' ? ' active' : ''}`}
+              style={{ height: 26, fontSize: 12.5, padding: '0 9px' }}
+              onClick={() => setReviewMode('all')}
+              data-testid="anki-filter-all"
+            >
+              全部高信号
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={reviewMode === 'needs_review'}
+              className={`seg-btn${reviewMode === 'needs_review' ? ' active' : ''}`}
+              style={{ height: 26, fontSize: 12.5, padding: '0 9px' }}
+              title="严格仅含标记为「不会（错题）」与「再看一遍」的习题卡，绝不混入未做新题"
+              onClick={() => setReviewMode('needs_review')}
+              data-testid="anki-filter-needs-review"
+            >
+              仅错题与待复习
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={reviewMode === 'unmarked'}
+              className={`seg-btn${reviewMode === 'unmarked' ? ' active' : ''}`}
+              style={{ height: 26, fontSize: 12.5, padding: '0 9px' }}
+              title="仅含尚未做过标记的新习题卡"
+              onClick={() => setReviewMode('unmarked')}
+              data-testid="anki-filter-unmarked"
+            >
+              未做
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={reviewMode === 'unmastered'}
+              className={`seg-btn${reviewMode === 'unmastered' ? ' active' : ''}`}
+              style={{ height: 26, fontSize: 12.5, padding: '0 9px' }}
+              title="包含错题、待复习及未做新题（排除已掌握），按错题优先排序"
+              onClick={() => setReviewMode('unmastered')}
+              data-testid="anki-filter-unmastered"
+            >
+              全部未掌握
+            </button>
+          </div>
+
           <button
             type="button"
             aria-pressed={includeConcepts}
             className={`filter-chip${includeConcepts ? ' active' : ''}`}
-            disabled={onlyUnmastered}
+            disabled={reviewMode !== 'all'}
             title={
-              onlyUnmastered
-                ? '「仅错题/未掌握」模式下仅导出习题卡'
+              reviewMode !== 'all'
+                ? '错题/未掌握复习模式下仅展示习题闪卡'
                 : '默认仅导出高信号公式、易错点、习题与口头补充；开启后纳入核心概念卡'
             }
             onClick={() => setIncludeConcepts((v) => !v)}
             data-testid="anki-toggle-concepts"
           >
             <span>{includeConcepts ? '✓ 含核心概念' : '含核心概念'}</span>
-          </button>
-
-          <button
-            type="button"
-            aria-pressed={onlyUnmastered}
-            className={`filter-chip${onlyUnmastered ? ' active' : ''}`}
-            title="仅筛选未标记为「已掌握」的习题闪卡，并按错题优先排序"
-            onClick={() => setOnlyUnmastered((v) => !v)}
-            data-testid="anki-toggle-unmastered"
-          >
-            <span>{onlyUnmastered ? '✓ 仅错题/未掌握' : '仅错题/未掌握'}</span>
           </button>
 
           {data && data.cardCount > 0 && (
@@ -576,8 +678,7 @@ export function AnkiPanel({
         </div>
 
         <span className="muted" style={{ fontSize: 12.5 }} data-testid="anki-export-hint">
-          Anki 专用版无 BOM（含牌组指令与 MathJax，直导 Anki 2.1.55+） · Excel 版带 UTF-8
-          BOM（Windows 双击零乱码）
+          闪卡已按内容自动去重 · Anki 版无 BOM（含牌组与 MathJax） · Excel 版为原生 .xlsx
         </span>
       </div>
 
@@ -644,12 +745,16 @@ export function AnkiPanel({
       {!loading && data && filteredCards.length === 0 && (
         <div className="surface-sheet row-between">
           <span className="muted">
-            {onlyUnmastered
-              ? '当前范围内全部习题均已标记为「已掌握」（0 张待复习卡）。'
-              : '当前筛选条件下暂无闪卡。'}
+            {reviewMode === 'needs_review'
+              ? '当前范围内暂无标记为「不会（错题）」或「再看一遍」的习题卡（未做新题不混入此筛选）。'
+              : reviewMode === 'unmarked'
+                ? '当前范围内所有习题均已完成标记（0 张未做新题卡）。'
+                : reviewMode === 'unmastered'
+                  ? '当前范围内全部习题均已标记为「已掌握」（0 张未掌握卡）。'
+                  : '当前筛选条件下暂无闪卡。'}
           </span>
-          {onlyUnmastered && (
-            <button type="button" className="btn btn-sm" onClick={() => setOnlyUnmastered(false)}>
+          {reviewMode !== 'all' && (
+            <button type="button" className="btn btn-sm" onClick={() => setReviewMode('all')}>
               显示全部高信号闪卡
             </button>
           )}

@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useEffect, useMemo, useState } from 'react';
 import {
+  formatCourseUnitSummary,
   formatPageRanges,
   parsePageRanges,
   type Chapter,
@@ -88,8 +89,10 @@ export function EstimateCard({
   useMock,
   busy,
   error,
+  addedChapterCount = 0,
   onToggleMock,
   onStartBuild,
+  onBuildAddedChapters,
   onReconfigureSources,
   showOpenLink,
 }: {
@@ -101,8 +104,10 @@ export function EstimateCard({
   useMock: boolean;
   busy?: boolean;
   error?: string | null;
+  addedChapterCount?: number;
   onToggleMock: (v: boolean) => void;
   onStartBuild: (mode: 'trial' | 'full') => void;
+  onBuildAddedChapters?: () => void;
   onReconfigureSources?: (
     updates: Array<{
       sourceId: string;
@@ -116,6 +121,11 @@ export function EstimateCard({
     () => (course?.sources ?? []).filter((s) => s.kind === 'pdf'),
     [course?.sources],
   );
+  const unitInfo = useMemo(
+    () => (course ? formatCourseUnitSummary(course, chapters) : null),
+    [course, chapters],
+  );
+  const unitLabel = unitInfo?.unitLabel ?? '节';
 
   const [drafts, setDrafts] = useState<Record<string, SourceModeDraft>>({});
   const [reconfiguring, setReconfiguring] = useState(false);
@@ -205,9 +215,12 @@ export function EstimateCard({
         <div className="row" style={{ gap: 8 }}>
           <h3 style={{ fontSize: 16 }}>费用预估与构建</h3>
           {chapterCount !== undefined && (
-            <span className="tag tag-brand num">{chapterCount} 章</span>
+            <span className="tag tag-brand num">
+              {pdfSources.length >= 2 ? `${pdfSources.length} 份讲义 · ` : ''}
+              {chapterCount} {unitLabel}
+            </span>
           )}
-          {exChapters > 0 && <span className="tag tag-brand num">含习题章 {exChapters}</span>}
+          {exChapters > 0 && <span className="tag tag-brand num">含习题组 {exChapters}</span>}
           <span className="tag">
             {estimate.mode === 'multimodal' ? '多模态解析' : '纯文本解析'}
           </span>
@@ -230,7 +243,7 @@ export function EstimateCard({
           <div className="stat-value">~{estimate.estimatedInputTokens.toLocaleString('en-US')}</div>
         </div>
         <div className="stat-cell">
-          <div className="stat-label">首章试跑</div>
+          <div className="stat-label">{unitLabel === '节' ? '首节试跑' : '首章试跑'}</div>
           <div className="stat-value" style={{ color: 'var(--brand)' }}>
             {estimate.currency} {estimate.trialScope.estimatedCost.toFixed(4)}
           </div>
@@ -404,17 +417,29 @@ export function EstimateCard({
         </label>
 
         <div className="row">
+          {onBuildAddedChapters && addedChapterCount > 0 ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy || reconfiguring}
+              onClick={onBuildAddedChapters}
+              data-testid="build-added-chapters-btn"
+            >
+              仅构建新增（{addedChapterCount} 节）
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn"
+              disabled={busy || reconfiguring}
+              onClick={() => onStartBuild('trial')}
+            >
+              {unitLabel === '节' ? '试跑首节' : '试跑首章'}
+            </button>
+          )}
           <button
             type="button"
-            className="btn"
-            disabled={busy || reconfiguring}
-            onClick={() => onStartBuild('trial')}
-          >
-            试跑首章
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
+            className={onBuildAddedChapters && addedChapterCount > 0 ? 'btn' : 'btn btn-primary'}
             disabled={busy || reconfiguring}
             onClick={() => onStartBuild('full')}
           >

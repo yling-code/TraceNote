@@ -10,3 +10,4 @@ export * from './utils/csv.js';
 export * from './utils/json-repair.js';
 export * from './utils/quiz-utils.js';
 export * from './utils/text-utils.js';
+export * from './utils/xlsx.js';

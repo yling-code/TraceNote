@@ -93,11 +93,18 @@ describe('Crash Recovery & Real Child-Process Kill -> Resume Verification', () =
     child.kill('SIGKILL');
     await waitFor(async () => exited, 5_000);
 
-    const preKill = (
-      await fs.readdir(path.join(dataDir, 'courses', courseId, 'artifacts', 'notes'))
-    )
-      .filter((f) => f.endsWith('.json'))
-      .map((f) => f.replace(/\.json$/, ''));
+    const preKillNotes = new Set(
+      (await fs.readdir(path.join(dataDir, 'courses', courseId, 'artifacts', 'notes')))
+        .filter((f) => f.endsWith('.json'))
+        .map((f) => f.replace(/\.json$/, '')),
+    );
+    const preKillQuestions = new Set(
+      (await fs.readdir(path.join(dataDir, 'courses', courseId, 'artifacts', 'questions')))
+        .filter((f) => f.endsWith('.json'))
+        .map((f) => f.replace(/\.json$/, '')),
+    );
+    // A chapter is only considered fully persisted pre-kill when BOTH notes and questions finished writing before SIGKILL
+    const preKill = [...preKillNotes].filter((id) => preKillQuestions.has(id));
     expect(preKill.length).toBeGreaterThanOrEqual(2);
     expect(preKill.length).toBeLessThan(6);
     expect((await reader.listJobs(courseId))[0]!.status).toBe('running');

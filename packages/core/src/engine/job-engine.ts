@@ -1048,12 +1048,20 @@ export class JobEngine {
       const now = new Date().toISOString();
       job.status = finalStatus;
       job.finishedAt = now;
-      await save(true);
       await log(
         finalStatus === 'completed' ? 'info' : 'warn',
         `构建结束（${finalStatus}）：${stats.completedCount}/${stats.chapterCount} 章，${stats.questionCount} 题，${stats.cardCount} 卡${job.failedUnits.length ? `，失败单元 ${job.failedUnits.length}` : ''}。`,
         'build_anki',
       );
+      if (hb) {
+        clearInterval(hb);
+        hb = undefined;
+      }
+      if (lockAcquired) {
+        lockAcquired = false;
+        await this.store.releaseCourseLock(courseId, this.bootId);
+      }
+      await save(true);
       return job;
     } catch (err) {
       const cancelled = err instanceof JobCancelledError || (await isCancelled());
@@ -1065,7 +1073,6 @@ export class JobEngine {
         st.status = 'failed';
         st.error = String(err);
       }
-      await save(true);
       await log(
         cancelled ? 'warn' : 'error',
         cancelled ? '任务已取消，已完成产物保留。' : `任务失败：${String(err)}`,
@@ -1076,6 +1083,15 @@ export class JobEngine {
           scanWarnings: updatedScanWarnings,
         });
       }
+      if (hb) {
+        clearInterval(hb);
+        hb = undefined;
+      }
+      if (lockAcquired) {
+        lockAcquired = false;
+        await this.store.releaseCourseLock(courseId, this.bootId);
+      }
+      await save(true);
       return job;
     } finally {
       if (hb) clearInterval(hb);

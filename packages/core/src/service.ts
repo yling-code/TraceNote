@@ -10,6 +10,7 @@ import {
   buildAnkiCards,
   exportCardsToAnkiCsv,
   exportCardsToExcelCsv,
+  exportCardsToExcelXlsx,
 } from './pipeline/anki-builder.js';
 import { computeChapterInputHash } from './pipeline/chapter-generator.js';
 import { chapterizeCourse } from './pipeline/chapterer.js';
@@ -76,14 +77,22 @@ import {
   type SourceKind,
   type UsageStats,
 } from './types/schemas.js';
-import { resolveChapterIdsForScope } from './utils/chapter-groups.js';
+import {
+  applyPdfParentGroups,
+  buildUniquePdfGroupTitles,
+  formatChapterBreadcrumb,
+  getChapterParentLabels,
+  resolveChapterIdsForScope,
+} from './utils/chapter-groups.js';
 import {
   buildMasteryHashIndex,
   formatAnkiDeckName,
   resolveQuestionMastery,
   summarizeMastery,
+  type FlashcardReviewMode,
   type MasterySummary,
 } from './utils/quiz-utils.js';
+import { EXCEL_XLSX_MIME } from './utils/xlsx.js';
 
 export interface CourseNotesServiceOptions {
   dataDir?: string;
@@ -105,6 +114,16 @@ export interface CreateCourseInput {
   files?: CreateSourceFileInput[];
   pastedText?: string;
   pastedTextName?: string;
+}
+export interface AppendSourcesInput {
+  files?: CreateSourceFileInput[];
+  pastedText?: string;
+  pastedTextName?: string;
+  estimateOptions?: EstimateOptions;
+}
+export interface AppendSourcesResult extends IngestResult {
+  addedSources: Source[];
+  addedChapters: Chapter[];
 }
 export interface SourceModeUpdateInput {
   sourceId: string;
@@ -143,6 +162,7 @@ export interface AnkiFilterOptions {
   chapterId?: string;
   parentTitle?: string;
   includeConcepts?: boolean;
+  reviewMode?: FlashcardReviewMode;
   onlyUnmastered?: boolean;
   excludeQuestionIds?: string[];
 }
@@ -154,6 +174,8 @@ export interface AnkiExportResult {
   filename: string;
   format: ExportFormat;
   csv: string;
+  buffer?: Buffer;
+  contentType: string;
   cardCount: number;
   outputPath?: string;
 }
@@ -343,6 +365,249 @@ export class CourseNotesService {
     };
     await this.store.saveCourse(course);
     return course;
+  }
+
+  /**
+   * Append new PDF / subtitle / text sources to an existing non-demo course without re-parsing
+   * or invalidating previously generated chapters, VLM caches, notes, questions, or mastery.jsonl.
+   * Newly appended PDFs always enjoy v0.2 exercise detection & chunking, even on legacy v0.1 courses.
+   */
+  async appendSourcesToCourse(
+    courseId: string,
+    input: AppendSourcesInput,
+  ): Promise<AppendSourcesResult> {
+    this.assertWritable();
+    const files = [...(input.files ?? [])];
+    if (input.pastedText?.trim()) {
+      files.push({
+        name: input.pastedTextName?.trim() || '粘贴逐字稿.txt',
+        kind: 'pasted_text',
+        content: input.pastedText,
+      });
+    }
+    if (!files.length) {
+      throw new ValidationError('请至少上传 1 份 PDF、字幕/文本文件，或粘贴逐字稿文本');
+    }
+
+    return this.store.withCourseLock(courseId, 'append_sources', async () => {
+      const course = await this.store.loadCourse(courseId);
+      if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
+      if (course.isDemo) {
+        throw new ReadOnlyCourseError('内置示例课为只读课程，不可追加新资料。');
+      }
+
+      const [existingChapters, config] = await Promise.all([
+        this.store.loadChapters(courseId),
+        this.configStore.load(),
+      ]);
+      const hasVlm = resolveEffectiveVlm(config) !== null;
+      const now = new Date().toISOString();
+      const baseOrder = course.sources.reduce((max, s) => Math.max(max, s.order), -1) + 1;
+
+      const draftNewSources: Source[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i]!;
+        const kind = inferKind(f.name, f.kind);
+        const buf =
+          f.buffer ??
+          (f.content !== undefined
+            ? Buffer.from(f.content, 'utf8')
+            : f.filePath
+              ? await fs.readFile(f.filePath)
+              : null);
+        if (!buf) throw new ValidationError(`输入文件 ${f.name} 缺少内容`);
+        const contentMode =
+          kind === 'pdf' && f.contentMode
+            ? SourceContentModeSchema.parse(f.contentMode)
+            : undefined;
+        const exercisePageRanges =
+          kind === 'pdf' && f.exercisePageRanges?.length
+            ? f.exercisePageRanges.map((r) => PageRangeSchema.parse(r))
+            : undefined;
+        const relativePath = await this.store.writeRawFile(
+          courseId,
+          `${String(baseOrder + i + 1).padStart(2, '0')}_${f.name}`,
+          buf,
+        );
+        draftNewSources.push({
+          id: newId(kind === 'pdf' ? 'src_pdf' : 'src_txt'),
+          courseId,
+          order: baseOrder + i,
+          kind,
+          name: f.name,
+          relativePath,
+          byteSize: buf.length,
+          sha256: sha256Hex(buf),
+          contentMode,
+          exercisePageRanges,
+          charCount: 0,
+          createdAt: now,
+        });
+      }
+
+      // If course was still an un-ingested draft, append sources and run standard ingest once
+      if (existingChapters.length === 0) {
+        const merged = [...course.sources, ...draftNewSources];
+        await this.store.saveCourse({
+          ...course,
+          modality: modalityOf(merged),
+          sources: merged,
+          updatedAt: now,
+        });
+        const ing = await this.ingestCourse(courseId, input.estimateOptions);
+        const addedIds = new Set(draftNewSources.map((s) => s.id));
+        return {
+          ...ing,
+          addedSources: ing.course.sources.filter((s) => addedIds.has(s.id)),
+          addedChapters: ing.chapters,
+        };
+      }
+
+      // Parse ONLY newly appended sources; keep all existing sources/VLM caches/notes/questions untouched
+      const parsedNewSources: Source[] = [];
+      const newWarnings: ScanPageWarning[] = [];
+      const newSegsBySource = new Map<string, Segment[]>();
+      for (const src of draftNewSources) {
+        const fullPath = this.store.resolveCourseSubpath(courseId, src.relativePath);
+        if (src.kind === 'pdf') {
+          const p = await parsePdfFile(fullPath, src.id, src.name, hasVlm);
+          // Newly appended PDFs ALWAYS enjoy v0.2 exercise classification, even on legacy v0.1 courses
+          const pages = classifySourceExercisePages(
+            {
+              contentMode: src.contentMode,
+              exercisePageRanges: src.exercisePageRanges,
+              outline: p.outline,
+              pageCount: p.pageCount,
+              pages: p.pages,
+            },
+            p.segments,
+          ).pages;
+          await this.store.saveParsedSegments(courseId, src.id, p.segments);
+          newSegsBySource.set(src.id, p.segments);
+          newWarnings.push(...p.warnings);
+          parsedNewSources.push({
+            ...src,
+            pageCount: p.pageCount,
+            pages,
+            outline: p.outline,
+            charCount: p.charCount,
+          });
+        } else {
+          const p = parseTextContent(await fs.readFile(fullPath, 'utf8'), src.kind, src.id);
+          await this.store.saveParsedSegments(courseId, src.id, p.segments);
+          newSegsBySource.set(src.id, p.segments);
+          parsedNewSources.push({
+            ...src,
+            hasTimestamps: p.hasTimestamps,
+            durationSec: p.durationSec,
+            paragraphCount: p.paragraphCount,
+            charCount: p.charCount,
+          });
+        }
+      }
+
+      const combinedSources = [...course.sources, ...parsedNewSources];
+      const pdfGroupTitles = buildUniquePdfGroupTitles(combinedSources);
+      const totalPdfCount = combinedSources.filter((s) => s.kind === 'pdf').length;
+
+      const maxExistingNum = existingChapters.reduce((max, c) => {
+        const m = /^ch_(\d+)$/.exec(c.id);
+        const idNum = m ? Number(m[1]) : 0;
+        return Math.max(max, Number.isFinite(idNum) ? idNum : 0, c.index);
+      }, 0);
+      let cursor = maxExistingNum + 1;
+
+      const addedPdfs = parsedNewSources.filter((s) => s.kind === 'pdf');
+      const addedTexts = parsedNewSources.filter((s) => s.kind !== 'pdf');
+
+      let addedChapters: Chapter[] = [];
+      if (addedPdfs.length > 0) {
+        const rawPdfChapters = chapterizeCourse({
+          courseId,
+          sources: addedPdfs,
+          segmentsBySource: newSegsBySource,
+          scanWarnings: newWarnings,
+          allowExerciseSplit: true,
+          startChapterIndex: cursor,
+          forcePdfParentGroup: totalPdfCount >= 2,
+          pdfGroupTitles,
+        });
+        addedChapters =
+          addedTexts.length > 0
+            ? alignChaptersWithTranscripts({
+                chapters: rawPdfChapters,
+                sources: [...addedPdfs, ...addedTexts],
+                segmentsBySource: newSegsBySource,
+              })
+            : rawPdfChapters;
+        cursor += addedChapters.length;
+      } else if (addedTexts.length > 0) {
+        for (const txtSrc of addedTexts) {
+          const cleanName =
+            txtSrc.name.replace(/\.(?:srt|vtt|md|markdown|txt)$/i, '').trim() || txtSrc.name;
+          const txtChs = chapterizeCourse({
+            courseId,
+            sources: [txtSrc],
+            segmentsBySource: newSegsBySource,
+            scanWarnings: [],
+            startChapterIndex: cursor,
+            defaultTranscriptParentTitle: cleanName,
+          });
+          addedChapters.push(...txtChs);
+          cursor += txtChs.length;
+        }
+      }
+
+      // Preserve existing chapters' IDs, titles, segment IDs, alignments & inputHash;
+      // only attach outer PDF filename parentTitle when course now spans multiple PDFs.
+      const updatedExistingChapters = applyPdfParentGroups(existingChapters, combinedSources);
+      const combinedChapters = [...updatedExistingChapters, ...addedChapters];
+      await this.store.saveChapters(courseId, combinedChapters);
+
+      let completedChapterCount = 0;
+      for (const ch of combinedChapters) {
+        if (await this.store.loadChapterNotes(courseId, ch.id)) {
+          completedChapterCount++;
+        }
+      }
+
+      const nextStatus: Course['status'] =
+        completedChapterCount > 0 && completedChapterCount < combinedChapters.length
+          ? 'partial'
+          : completedChapterCount >= combinedChapters.length && combinedChapters.length > 0
+            ? 'ready'
+            : 'estimated';
+
+      const preCourse: Course = {
+        ...course,
+        modality: modalityOf(combinedSources),
+        status: nextStatus,
+        sources: combinedSources,
+        scanWarnings: [...course.scanWarnings, ...newWarnings],
+        stats: {
+          ...course.stats,
+          chapterCount: combinedChapters.length,
+          completedChapterCount,
+        },
+        updatedAt: now,
+      };
+      const estimate = estimateCourseCost(
+        preCourse,
+        combinedChapters,
+        config,
+        input.estimateOptions,
+      );
+      const finalCourse: Course = { ...preCourse, estimate };
+      await this.store.saveCourse(finalCourse);
+
+      return {
+        course: finalCourse,
+        chapters: combinedChapters,
+        estimate,
+        addedSources: parsedNewSources,
+        addedChapters,
+      };
+    });
   }
 
   /**
@@ -785,10 +1050,11 @@ export class CourseNotesService {
   async getCourseOverview(courseId: string): Promise<CourseOverview | null> {
     const course = await this.store.loadCourse(courseId);
     if (!course) return null;
-    const [rawChapters, config] = await Promise.all([
+    const [loadedChapters, config] = await Promise.all([
       this.store.loadChapters(courseId),
       this.configStore.load(),
     ]);
+    const rawChapters = applyPdfParentGroups(loadedChapters, course.sources);
 
     const pureTextMode = resolveEffectiveVlm(config) === null;
     const { segMap, verifiedPages } = course.isDemo
@@ -946,10 +1212,14 @@ export class CourseNotesService {
     courseId: string,
     filter?: string | QuestionFilterOptions,
   ): Promise<Question[]> {
-    const allChapters = await this.store.loadChapters(courseId);
+    const [course, rawChapters] = await Promise.all([
+      this.store.loadCourse(courseId),
+      this.store.loadChapters(courseId),
+    ]);
+    const allChapters = applyPdfParentGroups(rawChapters, course?.sources);
     const scope: QuestionFilterOptions | undefined =
       typeof filter === 'string' ? { chapterId: filter } : filter;
-    const allowedIds = resolveChapterIdsForScope(allChapters, scope);
+    const allowedIds = resolveChapterIdsForScope(allChapters, scope, course?.sources);
     const chs = allowedIds ? allChapters.filter((c) => allowedIds.has(c.id)) : allChapters;
     const chapterKinds = new Map<string, ChapterKind>(chs.map((c) => [c.id, c.kind ?? 'lecture']));
 
@@ -1057,11 +1327,12 @@ export class CourseNotesService {
   ): Promise<{ items: Record<string, QuestionMasteryEntry>; summary: MasterySummary }> {
     const course = await this.store.loadCourse(courseId);
     if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
-    const [chapters, questions] = await Promise.all([
+    const [rawChapters, questions] = await Promise.all([
       this.store.loadChapters(courseId),
       this.getCourseQuestions(courseId, filter),
     ]);
-    const parentMap = new Map(chapters.map((c) => [c.id, c.parentTitle]));
+    const chapters = applyPdfParentGroups(rawChapters, course.sources);
+    const parentMap = new Map(chapters.map((c) => [c.id, getChapterParentLabels(c)]));
     const { items: rawItems } = await this.store.loadCourseMasteryMap(courseId, parentMap);
     const hashIndex = buildMasteryHashIndex(rawItems);
 
@@ -1091,14 +1362,15 @@ export class CourseNotesService {
     this.assertWritable();
     const course = await this.store.loadCourse(courseId);
     if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
-    const [chapters, questions] = await Promise.all([
+    const [rawChapters, questions] = await Promise.all([
       this.store.loadChapters(courseId),
       this.getCourseQuestions(courseId),
     ]);
+    const chapters = applyPdfParentGroups(rawChapters, course.sources);
     const question = questions.find((q) => q.id === input.questionId);
     if (!question) throw new NotFoundError(`题目不存在：${input.questionId}`);
 
-    const parentMap = new Map(chapters.map((c) => [c.id, c.parentTitle]));
+    const parentMap = new Map(chapters.map((c) => [c.id, getChapterParentLabels(c)]));
     return this.store.mutateCourseMastery(
       courseId,
       async ({ readRawMap, appendRecord, writeCompacted }) => {
@@ -1186,8 +1458,9 @@ export class CourseNotesService {
     this.assertWritable();
     const course = await this.store.loadCourse(courseId);
     if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
-    const chapters = await this.store.loadChapters(courseId);
-    const parentMap = new Map(chapters.map((c) => [c.id, c.parentTitle]));
+    const chapters = applyPdfParentGroups(await this.store.loadChapters(courseId), course.sources);
+    const parentMap = new Map(chapters.map((c) => [c.id, getChapterParentLabels(c)]));
+    const resolvedScopeIds = resolveChapterIdsForScope(chapters, scope, course.sources);
     await this.store.mutateCourseMastery(
       courseId,
       async ({ readRawMap, appendRecord, writeCompacted }) => {
@@ -1196,6 +1469,7 @@ export class CourseNotesService {
           op: 'reset_scope',
           chapterId: scope?.chapterId,
           parentTitle: scope?.parentTitle,
+          chapterIds: resolvedScopeIds ? [...resolvedScopeIds] : undefined,
           at: now,
         });
         const { items: rawItems } = await readRawMap(parentMap);
@@ -1209,11 +1483,21 @@ export class CourseNotesService {
     opts?: string | AnkiFilterOptions,
   ): Promise<AnkiCard[]> {
     const filter: AnkiFilterOptions = typeof opts === 'string' ? { chapterId: opts } : (opts ?? {});
-    const allChapters = await this.store.loadChapters(courseId);
-    const allowedIds = resolveChapterIdsForScope(allChapters, {
-      chapterId: filter.chapterId,
-      parentTitle: filter.parentTitle,
-    });
+    const effectiveReviewMode: FlashcardReviewMode =
+      filter.reviewMode ?? (filter.onlyUnmastered ? 'unmastered' : 'all');
+    const [course, rawChapters] = await Promise.all([
+      this.store.loadCourse(courseId),
+      this.store.loadChapters(courseId),
+    ]);
+    const allChapters = applyPdfParentGroups(rawChapters, course?.sources);
+    const allowedIds = resolveChapterIdsForScope(
+      allChapters,
+      {
+        chapterId: filter.chapterId,
+        parentTitle: filter.parentTitle,
+      },
+      course?.sources,
+    );
     const targetChapters = allowedIds
       ? allChapters.filter((c) => allowedIds.has(c.id))
       : allChapters;
@@ -1228,7 +1512,7 @@ export class CourseNotesService {
       parentTitle: filter.parentTitle,
     });
 
-    const parentMap = new Map(allChapters.map((c) => [c.id, c.parentTitle]));
+    const parentMap = new Map(allChapters.map((c) => [c.id, getChapterParentLabels(c)]));
     const { items: masteryMap } = await this.store.loadCourseMasteryMap(courseId, parentMap);
     const excludeSet = filter.excludeQuestionIds?.length
       ? new Set(filter.excludeQuestionIds)
@@ -1240,7 +1524,8 @@ export class CourseNotesService {
         notesList,
         questions,
         includeConcepts: Boolean(filter.includeConcepts),
-        onlyUnmastered: Boolean(filter.onlyUnmastered),
+        reviewMode: effectiveReviewMode,
+        onlyUnmastered: effectiveReviewMode === 'unmastered',
         masteryMap,
         excludeQuestionIds: excludeSet,
       });
@@ -1253,13 +1538,19 @@ export class CourseNotesService {
       if (allowedIds && !allowedIds.has(c.chapterId)) return false;
       if (c.tags.includes('summary') || c.tags.includes('exam-focus')) return false;
       if (!filter.includeConcepts && c.kind === 'concept') return false;
-      if (filter.onlyUnmastered) {
+      if (effectiveReviewMode !== 'all') {
         if (c.kind !== 'question') return false;
         if (c.questionId && excludeSet?.has(c.questionId)) return false;
         const st =
           (c.questionId ? masteryMap[c.questionId] : undefined) ??
           (c.questionDedupeHash ? hashIndex.get(c.questionDedupeHash) : undefined);
-        if (st?.status === 'mastered') return false;
+        if (effectiveReviewMode === 'needs_review') {
+          if (st?.status !== 'wrong' && st?.status !== 'review') return false;
+        } else if (effectiveReviewMode === 'unmarked') {
+          if (st?.status !== undefined) return false;
+        } else if (st?.status === 'mastered') {
+          return false;
+        }
       }
       return true;
     });
@@ -1414,6 +1705,18 @@ export class CourseNotesService {
     return job ? this.store.readJobLogs(job.courseId, job.id, limit) : [];
   };
   listJobs = (cid?: string): Promise<Job[]> => this.store.listJobs(cid);
+
+  /** Inspect currently active (running/queued) jobs and non-stale course locks before graceful shutdown. */
+  async getActiveWorkStatus(): Promise<{ activeJobs: Job[]; lockedCourseIds: string[] }> {
+    const [jobs, courses] = await Promise.all([this.store.listJobs(), this.store.listCourses()]);
+    const activeJobs = jobs.filter((j) => j.status === 'running' || j.status === 'queued');
+    const lockedCourseIds: string[] = [];
+    for (const c of courses) {
+      const lock = await this.store.getActiveCourseLock(c.id);
+      if (lock) lockedCourseIds.push(c.id);
+    }
+    return { activeJobs, lockedCourseIds };
+  }
   cancelJob = async (jid: string): Promise<Job> => {
     this.assertWritable();
     return this.jobEngine.cancelJob(jid);
@@ -1437,14 +1740,23 @@ export class CourseNotesService {
     const course = await this.store.loadCourse(courseId);
     if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
     const format: ExportFormat = opts?.format ?? 'anki-csv';
-    const cards = await this.getCourseAnkiCards(courseId, opts);
+    const effectiveReviewMode: FlashcardReviewMode =
+      opts?.reviewMode ?? (opts?.onlyUnmastered ? 'unmastered' : 'all');
+    const cards = await this.getCourseAnkiCards(courseId, {
+      ...opts,
+      reviewMode: effectiveReviewMode,
+    });
 
-    // P3-3: When filtering to unmastered cards and user mastered everything, return clean header-only CSV (0 cards)
-    if (!cards.length && !opts?.onlyUnmastered) {
+    // P3-3: When filtering by reviewMode ('needs_review' | 'unmastered') and 0 cards match,
+    // return a clean header-only CSV / XLSX workbook instead of throwing 400.
+    if (!cards.length && effectiveReviewMode === 'all') {
       throw new ValidationError(`课程 ${courseId} 尚无已生成的闪卡，请先完成构建。`);
     }
 
-    const chapters = opts?.chapterId ? await this.store.loadChapters(courseId) : [];
+    const chapters =
+      opts?.chapterId || format === 'excel-xlsx'
+        ? applyPdfParentGroups(await this.store.loadChapters(courseId), course.sources)
+        : [];
     const chapterTitle = opts?.chapterId
       ? chapters.find((c) => c.id === opts.chapterId)?.title
       : undefined;
@@ -1453,8 +1765,6 @@ export class CourseNotesService {
       chapterTitle,
       parentTitle: opts?.parentTitle,
     });
-    const csv =
-      format === 'excel-csv' ? exportCardsToExcelCsv(cards) : exportCardsToAnkiCsv(cards, deckName);
 
     const safe = course.title.replace(/[^\w\u4e00-\u9fff-]+/g, '_').slice(0, 40) || courseId;
     const scopeTag = opts?.chapterId
@@ -1462,23 +1772,56 @@ export class CourseNotesService {
       : opts?.parentTitle
         ? `_${opts.parentTitle.replace(/[^\w\u4e00-\u9fff-]+/g, '_').slice(0, 20)}`
         : '';
-    const extTag = format === 'excel-csv' ? 'excel' : 'anki';
-    const filename = `${safe}${scopeTag}_${extTag}.csv`;
 
     const isUnfilteredFull =
       !opts?.chapterId &&
       !opts?.parentTitle &&
       !opts?.includeConcepts &&
-      !opts?.onlyUnmastered &&
+      effectiveReviewMode === 'all' &&
       !opts?.excludeQuestionIds?.length;
     const shouldWrite =
       !this.readOnly &&
       (opts?.writeFile === true ||
         (opts?.writeFile !== false && format === 'anki-csv' && isUnfilteredFull));
 
+    if (format === 'excel-xlsx') {
+      const chapterTitleMap = new Map<string, string>();
+      for (const ch of chapters) {
+        chapterTitleMap.set(ch.id, formatChapterBreadcrumb(ch));
+      }
+      const buffer = exportCardsToExcelXlsx(cards, {
+        sheetName: '溯记闪卡',
+        chapterTitleMap,
+      });
+      const filename = `${safe}${scopeTag}_excel.xlsx`;
+      const outputPath = shouldWrite
+        ? await this.store.saveExportFile(courseId, format, buffer)
+        : undefined;
+      return {
+        filename,
+        format,
+        csv: '',
+        buffer,
+        contentType: EXCEL_XLSX_MIME,
+        cardCount: cards.length,
+        outputPath,
+      };
+    }
+
+    const csv =
+      format === 'excel-csv' ? exportCardsToExcelCsv(cards) : exportCardsToAnkiCsv(cards, deckName);
+    const extTag = format === 'excel-csv' ? 'excel' : 'anki';
+    const filename = `${safe}${scopeTag}_${extTag}.csv`;
     const outputPath = shouldWrite
-      ? await this.store.saveExportCsv(courseId, format, csv)
+      ? await this.store.saveExportFile(courseId, format, csv)
       : undefined;
-    return { filename, format, csv, cardCount: cards.length, outputPath };
+    return {
+      filename,
+      format,
+      csv,
+      contentType: 'text/csv; charset=utf-8',
+      cardCount: cards.length,
+      outputPath,
+    };
   }
 }

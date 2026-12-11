@@ -8,6 +8,7 @@ import type {
   Segment,
   Source,
 } from '../types/schemas.js';
+import { buildUniquePdfGroupTitles, stripPdfExtension } from '../utils/chapter-groups.js';
 import { extractTokens, jaccardSimilarity, selectDistinctKeywords } from '../utils/text-utils.js';
 import { classifySourceExercisePages, type PageExerciseSignal } from './exercise-detector.js';
 
@@ -15,6 +16,7 @@ interface DraftPdfChapter {
   sourceId: string;
   title: string;
   parentTitle?: string;
+  sourceGroupTitle?: string;
   level: number;
   kind: ChapterKind;
   origin: Chapter['origin'];
@@ -436,6 +438,8 @@ function chapterizeTranscriptOnly(
   sources: Source[],
   segsBySource: Map<string, Segment[]>,
   maxChars: number,
+  startChapterIndex = 1,
+  defaultParentTitle?: string,
 ): Chapter[] {
   const ordered = sources.flatMap((s) => segsBySource.get(s.id) ?? []);
   if (!ordered.length) return [];
@@ -512,6 +516,7 @@ function chapterizeTranscriptOnly(
   }
 
   return groups.map((g, idx) => {
+    const seq = startChapterIndex + idx;
     const freq = new Map<string, number>();
     for (const s of g.segs) {
       for (const t of extractTokens(s.text)) if (t.length >= 2) freq.set(t, (freq.get(t) ?? 0) + 1);
@@ -520,13 +525,14 @@ function chapterizeTranscriptOnly(
       [...freq.entries()].sort((a, b) => b[1] - a[1]).map(([k]) => k),
       2,
     );
+    const parentTitle = g.parentTitle ?? defaultParentTitle;
     return {
-      id: `ch_${String(idx + 1).padStart(2, '0')}`,
+      id: `ch_${String(seq).padStart(2, '0')}`,
       courseId,
-      index: idx + 1,
-      title: g.title ?? (top.length ? `第 ${idx + 1} 讲：${top.join(' · ')}` : `第 ${idx + 1} 讲`),
-      parentTitle: g.parentTitle,
-      level: g.level ?? 0,
+      index: seq,
+      title: g.title ?? (top.length ? `第 ${seq} 讲：${top.join(' · ')}` : `第 ${seq} 讲`),
+      parentTitle,
+      level: parentTitle ? Math.max(1, g.level ?? 0) : (g.level ?? 0),
       kind: 'lecture' as const,
       origin: 'semantic_chunk',
       pdfSegmentIds: [],
@@ -546,28 +552,70 @@ export function chapterizeCourse(params: {
   scanWarnings: ScanPageWarning[];
   maxChapterChars?: number;
   allowExerciseSplit?: boolean;
+  startChapterIndex?: number;
+  forcePdfParentGroup?: boolean;
+  pdfGroupTitles?: Map<string, string>;
+  defaultTranscriptParentTitle?: string;
 }): Chapter[] {
   const maxChars = params.maxChapterChars ?? CHAPTER_LIMITS.maxChapterChars;
   const allowExerciseSplit = params.allowExerciseSplit ?? true;
+  const startIdx = Math.max(1, params.startChapterIndex ?? 1);
   const sorted = [...params.sources].sort((a, b) => a.order - b.order);
   const pdfs = sorted.filter((s) => s.kind === 'pdf');
   if (!pdfs.length) {
-    return chapterizeTranscriptOnly(params.courseId, sorted, params.segmentsBySource, maxChars);
+    return chapterizeTranscriptOnly(
+      params.courseId,
+      sorted,
+      params.segmentsBySource,
+      maxChars,
+      startIdx,
+      params.defaultTranscriptParentTitle,
+    );
   }
 
-  const drafts = pdfs.flatMap((pdf) =>
-    chapterizePdf(pdf, params.segmentsBySource.get(pdf.id) ?? [], maxChars, allowExerciseSplit),
-  );
+  const pdfTitles = params.pdfGroupTitles ?? buildUniquePdfGroupTitles(sorted);
+  const multiPdf = Boolean(params.forcePdfParentGroup) || pdfs.length >= 2;
+
+  const drafts = pdfs.flatMap((pdf) => {
+    const pdfDrafts = chapterizePdf(
+      pdf,
+      params.segmentsBySource.get(pdf.id) ?? [],
+      maxChars,
+      allowExerciseSplit,
+    );
+    const groupName = pdfTitles.get(pdf.id) ?? stripPdfExtension(pdf.name);
+    if (multiPdf) {
+      return pdfDrafts.map((d) => ({
+        ...d,
+        // Preserve existing bookmark/split `parentTitle`; place PDF filename as outer `sourceGroupTitle`
+        sourceGroupTitle: groupName,
+        level: Math.max(1, d.level),
+      }));
+    }
+    const allSemantic =
+      pdfDrafts.length >= 2 && pdfDrafts.every((d) => d.origin === 'semantic_chunk');
+    if (allSemantic) {
+      return pdfDrafts.map((d) => ({
+        ...d,
+        sourceGroupTitle: d.sourceGroupTitle ?? groupName,
+        level: Math.max(1, d.level),
+      }));
+    }
+    return pdfDrafts;
+  });
+
   return drafts.map((d, idx) => {
+    const seq = startIdx + idx;
     const segs = (params.segmentsBySource.get(d.sourceId) ?? []).filter(
       (s) => s.page !== undefined && s.page >= d.pageStart && s.page <= d.pageEnd,
     );
     return {
-      id: `ch_${String(idx + 1).padStart(2, '0')}`,
+      id: `ch_${String(seq).padStart(2, '0')}`,
       courseId: params.courseId,
-      index: idx + 1,
+      index: seq,
       title: d.title,
       parentTitle: d.parentTitle,
+      sourceGroupTitle: d.sourceGroupTitle,
       level: d.level,
       kind: d.kind,
       origin: d.origin,

@@ -59,9 +59,67 @@ async function main() {
   );
   const launcherMjs = path.join(portableDir, 'launcher.mjs');
   const envFile = path.join(portableDir, '.env');
+  const icoFile = path.join(portableDir, 'assets', 'tracenote.ico');
+  const silentVbs = path.join(portableDir, '启动溯记.vbs');
+  const stopBat = path.join(portableDir, '停止溯记.bat');
+  const shortcutVbs = path.join(portableDir, '创建桌面快捷方式.vbs');
+  const appSilentVbs = path.join(portableDir, 'app', 'launch-silent.vbs');
 
-  if (!fs.existsSync(nodeExe) || !fs.existsSync(pdftoppmExe) || !fs.existsSync(launcherMjs)) {
-    throw new Error(`便携包缺少核心文件：${portableDir}`);
+  for (const requiredFile of [
+    nodeExe,
+    pdftoppmExe,
+    launcherMjs,
+    icoFile,
+    silentVbs,
+    stopBat,
+    shortcutVbs,
+    appSilentVbs,
+  ]) {
+    if (!fs.existsSync(requiredFile)) {
+      throw new Error(`便携包缺少关键文件：${requiredFile}`);
+    }
+  }
+
+  // Verify ICO header (6 sizes: 16/32/48/64/128/256) & pure-ASCII Windows scripts
+  const icoBuf = fs.readFileSync(icoFile);
+  if (
+    icoBuf.length < 22 ||
+    icoBuf[0] !== 0 ||
+    icoBuf[1] !== 0 ||
+    icoBuf[2] !== 1 ||
+    icoBuf[3] !== 0 ||
+    icoBuf.readUInt16LE(4) < 6
+  ) {
+    throw new Error(`便携包内 tracenote.ico 非合法多尺寸 ICO：${icoFile}`);
+  }
+  for (const scriptFile of [
+    path.join(portableDir, '启动溯记.bat'),
+    silentVbs,
+    stopBat,
+    shortcutVbs,
+    appSilentVbs,
+  ]) {
+    const rawBuf = fs.readFileSync(scriptFile);
+    if (!rawBuf.every((b) => b < 128)) {
+      throw new Error(`便携包脚本包含非 ASCII 字节（存在 Windows 代码页风险）：${scriptFile}`);
+    }
+  }
+
+  // Verify desktop shortcut script executes cleanly into a temp folder in Chinese space path
+  if (process.platform === 'win32') {
+    const scTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tn-shortcut-smoke-'));
+    try {
+      execFileSync('cscript.exe', ['//nologo', shortcutVbs, '/silent', `/out:${scTmp}`], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      const expectedLnk = path.join(scTmp, '溯记 · TraceNote.lnk');
+      if (!fs.existsSync(expectedLnk) || fs.statSync(expectedLnk).size < 100) {
+        throw new Error(`创建桌面快捷方式脚本未生成合法 .lnk 文件：${expectedLnk}`);
+      }
+    } finally {
+      fs.rmSync(scTmp, { recursive: true, force: true });
+    }
   }
 
   // Write .env WITH UTF-8 BOM to verify Notepad-edited .env compatibility in Chinese space path
@@ -137,7 +195,61 @@ async function main() {
     if (excelBytes[0] !== 0xef || excelBytes[1] !== 0xbb || excelBytes[2] !== 0xbf) {
       throw new Error('Excel CSV 缺少 UTF-8 BOM (EF BB BF)');
     }
-    console.log('[Smoke 3/4] 内置示例课 Excel UTF-8 BOM CSV 导出校验通过！');
+
+    const xlsxRes = await globalThis.fetch(
+      `${baseUrl}/api/courses/crs_demo_calculus/export?format=excel-xlsx`,
+    );
+    if (!xlsxRes.ok) {
+      throw new Error(`Excel .xlsx 导出失败：HTTP ${xlsxRes.status}`);
+    }
+    const xlsxCt = xlsxRes.headers.get('content-type') || '';
+    if (!xlsxCt.includes('spreadsheetml.sheet')) {
+      throw new Error(`Excel .xlsx Content-Type 异常：${xlsxCt}`);
+    }
+    const xlsxBytes = new Uint8Array(await xlsxRes.arrayBuffer());
+    if (
+      xlsxBytes.length < 100 ||
+      xlsxBytes[0] !== 0x50 ||
+      xlsxBytes[1] !== 0x4b ||
+      xlsxBytes[2] !== 0x03 ||
+      xlsxBytes[3] !== 0x04
+    ) {
+      throw new Error('Excel .xlsx 缺少合法 ZIP/OOXML 魔数 PK\\x03\\x04');
+    }
+
+    const pidFile = path.join(portableDir, 'data', 'server.pid');
+    // launcher.mjs writes server.pid atomically right after confirming /api/health (wait up to 5s for its next poll tick)
+    for (let i = 0; i < 20 && !fs.existsSync(pidFile); i++) {
+      await delay(250);
+    }
+    if (!fs.existsSync(pidFile)) {
+      throw new Error(`便携服务运行时未写入 data/server.pid：${pidFile}`);
+    }
+    const pidJson = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+    if (!pidJson?.pid || !pidJson?.token || !pidJson?.exePath || !pidJson?.serverJs) {
+      throw new Error(`data/server.pid 缺少结构化身份校验字段：${JSON.stringify(pidJson)}`);
+    }
+
+    // Verify shutdown endpoint blocks unauthenticated & cross-site requests with 403
+    const badTokenRes = await globalThis.fetch(`${baseUrl}/api/server/shutdown`, {
+      method: 'POST',
+    });
+    if (badTokenRes.status !== 403) {
+      throw new Error(`停服接口未拒绝无凭证请求：HTTP ${badTokenRes.status}`);
+    }
+    const crossSiteRes = await globalThis.fetch(`${baseUrl}/api/server/shutdown`, {
+      method: 'POST',
+      headers: {
+        'Sec-Fetch-Site': 'cross-site',
+        'X-TraceNote-Shutdown-Token': pidJson.token,
+      },
+    });
+    if (crossSiteRes.status !== 403) {
+      throw new Error(`停服接口未拒绝跨站请求：HTTP ${crossSiteRes.status}`);
+    }
+    console.log(
+      '[Smoke 3/4] 示例课 Excel BOM CSV、原生 .xlsx 工作簿（PK 魔数）、结构化 server.pid、停服防跨站 403 与图标快捷方式全部校验通过！',
+    );
 
     // Import a PDF with Chinese title and verify parsing + bundled pdftoppm PNG rendering
     const pdfBuf = buildMinimalChinesePdfBuffer();
@@ -173,6 +285,32 @@ async function main() {
     const parsedPdfText = (segData.segments ?? []).map((s) => s.text || '').join('\n');
     if (!parsedPdfText.includes('Chapter 1 Smoke Test: f(x) = x^2 + 1')) {
       throw new Error(`便携包内 pdfjs-dist 未真实解析出 PDF 文本层，实际输出：${parsedPdfText}`);
+    }
+
+    // Verify appending a second PDF creates distinct multi-PDF parentTitle groups without clobbering source 1
+    const appendRes = await globalThis.fetch(
+      `${baseUrl}/api/courses/${encodeURIComponent(createdCourseId)}/sources`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          files: [{ name: '第二份讲义.pdf', kind: 'pdf', base64: pdfBuf.toString('base64') }],
+        }),
+      },
+    );
+    if (!appendRes.ok) {
+      throw new Error(
+        `便携服务追加第二份 PDF 失败：HTTP ${appendRes.status} ${await appendRes.text()}`,
+      );
+    }
+    const appended = await appendRes.json();
+    const groupTitles = new Set(
+      (appended.chapters ?? []).map((c) => c.sourceGroupTitle || c.parentTitle).filter(Boolean),
+    );
+    if (!groupTitles.has('中文讲义测试') || !groupTitles.has('第二份讲义')) {
+      throw new Error(
+        `多 PDF 父章分组异常，期望包含「中文讲义测试」与「第二份讲义」，实际：${JSON.stringify([...groupTitles])}`,
+      );
     }
 
     // Verify bundled pdftoppm renders PNG cleanly via ASCII temp bridge

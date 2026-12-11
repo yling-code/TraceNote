@@ -10,9 +10,9 @@
 
 - Zero audio/video, no `ffmpeg`, no native C++ compilation — all data stays locally in `./data`, with a zero-install Windows Portable ZIP bundling Node 22 + Poppler
 - Built-in zero-API-key Calculus demo course; a single text-only LLM key (e.g., DeepSeek) runs the complete text & exercise pipeline
-- Every formula, takeaway, and quiz problem links back to exact source locations (`pdf:p2` / `transcript:03:46`), with 2-page lossless exercise batching, persistent 3-state mastery tracking, 3D flashcards, and dual Anki / Excel BOM CSV exports
+- Every formula, takeaway, and quiz problem links back to exact source locations (`pdf:p2` / `transcript:03:46`), with incremental source appending (zero re-runs on finished chapters), 2-page lossless exercise batching, separated mistake queues, 3D flashcards, and Anki (CSV) / native formatted Excel (`.xlsx`) exports
 
-[Screenshots](#screenshots) · [Key Features](#key-features) · [What's New in v0.2](#whats-new-in-v02) · [Quick Start](#quick-start) · [Providers](#provider-configuration-works-with-text-only-deepseek) · [Architecture](#architecture) · [CLI](#cli-commands) · [FAQ](#faq)
+[Screenshots](#screenshots) · [Key Features](#key-features) · [What's New in v0.2.1](#whats-new-in-v021) · [Quick Start](#quick-start) · [Providers](#provider-configuration-works-with-text-only-deepseek) · [Architecture](#architecture) · [CLI](#cli-commands) · [FAQ](#faq)
 
 ---
 
@@ -47,37 +47,40 @@
 2. **Minimal Dependencies & Local Privacy**: No `ffmpeg`, no `better-sqlite3` native compilation; all course files and mastery logs live under `./data`. Runs with a single text-only LLM key (e.g., DeepSeek). Scanned PDF pages can be recovered via manual text paste + single-chapter rebuild, or OCR'd automatically with a Vision LLM (VLM) + `poppler-utils`.
 3. **Full Exercise Workbook Extraction & Trial-to-Full Reuse**: Automatically detects dense problem pages and answer keys (or lets you mark an entire PDF or page ranges like `12-24, 35-42` as **Exercise Mode**). Extracts all problems in 2-page batches without the 4–6 questions/chapter cap, skipping finished chapters, VLM pages, and batches via `inputHash` with zero duplicate API calls.
 4. **Single-Call Three-Layer Notes & Inline Citations**: Lecture chapters use one structured JSON LLM call to produce **Summary / Formula Sheet / Full Notes** (offline KaTeX rendering) plus adaptive chapter quizzes. Clicking inline badges (`pdf:p2`, `transcript:03:46`, or `推断`) jumps straight to the PDF page or highlights the transcript segment.
-5. **3-State Mastery Queue & Per-Chapter "Generate More"**: Every question type (choice, fill-in-the-blank, short-answer, calculation/proof) features **Mastered / Review Again / Missed (Mistake Queue)** buttons backed by append-only `mastery.jsonl` with `dedupeHash` content rebinding across rebuilds, plus per-chapter **Generate More** (`questions-extra/`).
-6. **High-Signal 3D Flashcard Studio + Dual Anki / Excel CSV Export**: Eliminates low-value boilerplate summary cards to focus on formulas, pitfalls, questions, and oral supplements, with **Include Core Concepts** and **Mistakes / Unmastered Only** toggles. Export either **Anki 2.1.55+ UTF-8 (no BOM) CSV** or **Excel-Readable CSV (UTF-8 BOM + plain text + formula-injection guard)**.
-7. **Parent-Chapter Folding & Crash-Resilient Resume**: Long split chapters collapse cleanly under `parentTitle` groups across the Reader TOC, Quiz, and Flashcard filters; `bootId` heartbeats, exclusive locks, and cancel files guarantee zero double-charging on resume.
+5. **3-State Mastery Queue, 4-Way Filter & Per-Chapter "Generate More"**: Every question type features **Mastered / Review Again / Missed (Mistake Queue)** buttons backed by `mastery.jsonl` with `dedupeHash` content rebinding across rebuilds, cleanly separated into **All / Mistakes & Review / Unmarked / Mastered** tabs (so new unmarked problems never flood your mistake queue), plus per-chapter **Generate More** (`questions-extra/`).
+6. **High-Signal 3D Flashcard Studio + Anki (CSV) & Native Excel (`.xlsx`) Export**: Eliminates filler summary cards and clearly separates **All High-Signal**, **Mistakes & Review Only (excludes unmarked)**, and **All Unmastered**. Export **Anki 2.1.55+ UTF-8 (no BOM) CSV** or a **native styled `.xlsx` workbook** (column widths 42/68/24, `wrapText`, top alignment, bold pine-teal header, frozen row 1 — ready on double-click in Excel/WPS).
+7. **Incremental Source Appending, Multi-PDF Grouping & Crash-Resilient Resume**: Append new PDFs, problem books, or transcripts to any existing course with zero re-runs on finished chapters; multi-PDF handouts and bookmark-less page-chunked PDFs automatically group by PDF filename; `bootId` heartbeats and exclusive locks guarantee zero double-charging on resume.
 
 ---
 
-## What's New in v0.2
+## What's New in v0.2.1
 
-- **Exercise Workbook & Merged Exercise Page Mode**: Zero-LLM detection of problem density and answer key pages + manual whole-PDF or page-range overrides on both Import and Build screens; 2-page batch extraction with cross-page lookahead/lookbehind, 3-tier truncation fallback, and batch-level checkpoint resume.
-- **Persistent 3-State Mastery & Extra Question Generation**: Parent/sub-chapter scope filter + `All / Mistakes & Unmastered / Mastered` segmented filter + per-chapter `Generate More` button persisted independently of chapter rebuilds.
-- **Purified Flashcards & Dual CSV Formats**: Lightweight toggles (`Include Core Concepts`, `Mistakes / Unmastered Only`) and side-by-side **Export Anki CSV** vs. **Export Excel CSV (with BOM)** with a concise 1-line format guide.
-- **Long-Textbook TOC Grouping & Scan Page Manual Recovery**: Collapsible parent-chapter TOC groups + clickable missing scanned page list with an inline **Manual Text Paste & Rebuild Chapter** workflow that preserves existing chapter IDs.
-- **Read-Only Demo Defense-in-Depth & Windows Portable Release**: `COURSE_NOTES_READONLY_DEMO=1` enforces dual Core + API `403 READONLY_DEMO` guards while degrading mastery buttons to browser `localStorage` and client-side Blob CSV exports; GitHub Actions publishes self-contained Windows Portable ZIP bundles.
+- **Append New PDFs / Transcripts to Existing Courses (Zero Re-Runs)**: `/import` adds a **Create New Course / Append to Existing Course** switcher, and the Course **Build** tab adds a **+ Append Handouts / Exercises** entry. Only newly added sources are parsed and appended after existing chapters — preserving prior PDFs, VLM caches, notes, quizzes, and `mastery.jsonl` with zero duplicate API billing (even for legacy v0.1 courses), while new PDFs enjoy full v0.2 Exercise Mode.
+- **Automatic Multi-PDF Filename Grouping & Accurate Section Copy**: Multiple PDFs or bookmark-less chunked PDFs automatically collapse under their PDF filename (`.pdf` stripped) in the Reader TOC and filters; home cards display accurate section/handout counts (`X/Y 节` or `N 份讲义 · X/Y 节`).
+- **Strict Separation of Mistakes/Review vs. Unmarked Questions**: Quiz filters split into 4 crisp tabs (`All | Mistakes & Review | Unmarked | Mastered`), and Flashcards offer **Mistakes & Review Only** (strictly `wrong` + `review`, wrong-first, never mixing in unmarked new problems).
+- **Native Styled Excel `.xlsx` Workbook Export**: Zero-native-dependency pure-JS OOXML `.xlsx` generator (`format=excel-xlsx`) with 3 columns (`正面（问题与公式）`, `背面（答案、解析与来源）`, `标签与章节`), column widths 42 / 68 / 24, `wrapText`, top vertical alignment, bold pale pine-teal header (`#E7F2F2`), and frozen header row 1 (while keeping `anki-csv` and `excel-csv` fully backward-compatible).
+- **Zero-Black-Window Launch, Custom Pine-Teal `.ico`, Desktop Shortcut & Graceful Shutdown**: Ships a custom 6-size (`16–256px`) pine-teal `assets/tracenote.ico` (also synced as web favicon); pure-ASCII silent `.vbs` launchers start the background server with logs in `data/logs/server.log` and PID in `data/server.pid`, opening Chrome/Edge in standalone `--app=http://localhost:3000` window mode (falling back to the default browser, and raising a window without duplicating the server if already running); `创建桌面快捷方式.vbs` creates a desktop shortcut with `tracenote.ico`; `/settings` includes a local-only **Stop Local Server** button (strictly hidden & 403-blocked when `COURSE_NOTES_READONLY_DEMO=1`) alongside `停止溯记.bat`.
+- **Exercise Workbook Batching & Scanned Page Manual Recovery**: Zero-LLM detection + manual overrides for exercise/answer pages with 2-page lossless batching; scanned pages without VLM support inline manual text paste + single-chapter rebuild.
 
 ---
 
 ## Quick Start
 
-### Option 1: Windows Zero-Install Portable ZIP (Bundled Node 22 + Poppler)
+### Option 1: Windows Zero-Install Portable ZIP (Zero-Black-Window, Bundled Node 22 + Poppler)
 
 No Node.js, pnpm, Python, or Poppler installation required:
 
 1. Download the latest `TraceNote-windows-portable-v*.zip` from [**GitHub Releases**](https://github.com/yling-code/TraceNote/releases);
-2. **Extract the full archive** to any folder (verified in long paths containing spaces and non-ASCII/CJK characters);
-3. Double-click **`启动溯记.bat`** — the bundled Node 22 + Poppler runtime starts locally and opens **`http://localhost:3000`** automatically.
+2. **Extract the full archive** to a reasonably short local folder (e.g. `D:\TraceNote\` to stay well under Windows's 260-char path limit; verified in paths containing spaces and CJK characters);
+3. Double-click **`启动溯记.vbs`** (or **`启动溯记.bat`**) — starts the background server silently (no console window; logs saved to `data/logs/server.log`) and opens **`http://localhost:3000`** in Chrome/Edge standalone `--app=` window mode (or default browser). Double-clicking again while running raises a window without launching a duplicate server;
+4. **Desktop Shortcut**: Double-click **`创建桌面快捷方式.vbs`** to create a desktop shortcut (`溯记 · TraceNote`) with the custom pine-teal `assets/tracenote.ico`;
+5. **Graceful Stop**: Click **Stop Local Server** at the bottom of `/settings` or double-click **`停止溯记.bat`** to terminate the process tree and clean `data/server.pid`.
 
-> **Seamless Upgrades**: All courses, notes, and `mastery.jsonl` records are stored inside the `data/` folder next to `启动溯记.bat`. Copy `data/` into a newer portable release folder to keep 100% of your progress.
+> **Seamless Upgrades**: All courses, notes, and `mastery.jsonl` records are stored inside the `data/` folder next to `启动溯记.vbs`. Copy `data/` into a newer portable release folder to keep 100% of your progress.
 
 ### Option 2: Run from Source (Requires Node.js >= 22 & pnpm)
 
-- **Windows Double-Click Source Launcher**: Clone the repo and double-click **`一键启动.bat`** in the root directory.
+- **Windows Silent Launcher & Desktop Shortcut**: Clone the repo and double-click **`启动溯记.vbs`** (or **`一键启动.bat`**) to silently build on demand and open the standalone app window; double-click **`创建桌面快捷方式.vbs`** for a desktop icon; stop anytime via **`停止溯记.bat`** or `/settings`.
 - **Manual Terminal Launch (Windows / macOS / Linux)**:
   ```bash
   pnpm install
@@ -161,6 +164,9 @@ pnpm cli build --title "Calculus Workbook" --pdf ./workbook.pdf --content-mode e
 # Trial Chapter 1 or single-chapter build (add --mock for offline zero-cost dry run)
 pnpm cli build --title "Probability Ch.1" --pdf ./slides.pdf --transcript ./lecture.srt --trial --mock
 
+# Append a new exercise PDF to an existing course (finished old chapters skip with 0 duplicate calls)
+pnpm cli build --course <courseId> --pdf ./chapter2-exercises.pdf --content-mode exercise --mock
+
 # Generate more non-duplicate questions for a chapter (persisted in questions-extra/)
 pnpm cli questions --course <courseId> --chapter ch_01 --count 5 --mock
 
@@ -170,9 +176,10 @@ pnpm cli mastery --course <courseId> --set <questionId>:wrong
 # Manually paste text for a scanned PDF page and regenerate only the affected chapter
 pnpm cli manual-page --course <courseId> --source <sourceId> --page 6 --text "Rolle's theorem proof..." --regenerate --mock
 
-# Export Anki 2.1.55+ CSV (no BOM) or Windows Excel-readable CSV (with UTF-8 BOM)
+# Export Anki CSV, native formatted Excel (.xlsx), or legacy Excel BOM CSV (supports --only-needs-review)
 pnpm cli export --course crs_demo_calculus --format anki-csv --out ./demo-anki.csv
-pnpm cli export --course crs_demo_calculus --format excel-csv --include-concepts --only-unmastered --out ./demo-excel.csv
+pnpm cli export --course crs_demo_calculus --format excel-xlsx --only-needs-review --out ./demo-mistakes.xlsx
+pnpm cli export --course crs_demo_calculus --format excel-csv --include-concepts --out ./demo-excel.csv
 ```
 
 ### Real-API E2E Script & Automated Checks
@@ -193,14 +200,16 @@ node scripts/e2e-real-api.mjs --pdf ./slides.pdf --transcript ./lecture.srt --tr
 ## FAQ
 
 - **Can I try TraceNote without Node.js or an API key?**  
-  Yes. On Windows, extract the Portable ZIP from GitHub Releases and double-click `启动溯记.bat` to explore the built-in Calculus demo course immediately, or run free local estimation and offline Mock builds on your own PDFs.
+  Yes. On Windows, extract the Portable ZIP from GitHub Releases and double-click `启动溯记.vbs` (zero-black-window silent launch) to explore the built-in Calculus demo course immediately, or double-click `创建桌面快捷方式.vbs` for a desktop icon.
+- **If I append a second PDF to a course I already built, will Chapter 1 be re-run and charged again?**  
+  No. Switching `/import` to **Append to Existing Course** (or clicking **+ Append Handouts / Exercises** on the Build tab) parses only the new files and appends new sections after existing chapters. Previously completed chapters (including legacy v0.1 courses) strictly match `inputHash` and skip with zero duplicate API calls, preserving all VLM caches and `mastery.jsonl` records.
 - **What happens with scanned PDFs if I have no VLM key?**  
   TraceNote never crashes: it lists every missing scanned page in the chapter reader (click to jump to the PDF page) and provides an inline **Manual Text Paste & Rebuild Chapter** entry without shifting chapter IDs.
 - **Are problem books or merged exercise pages still capped at 4–6 questions per chapter?**  
   No. Exercise pages (detected automatically or marked manually for the whole PDF / specific page ranges) run through a 2-page batch extractor that preserves sibling math problems and merges answer key pages.
-- **What is the difference between Anki CSV and Excel-Readable CSV?**  
-  - **Export Anki CSV** (`anki-csv`): **UTF-8 without BOM**, including Anki 2.1.55+ header directives (`#separator:Comma`, `#html:true`, `#deck:`) and MathJax formulas for one-click Anki Desktop import.
-  - **Export Excel CSV (with BOM)** (`excel-csv`): **UTF-8 with BOM (`\uFEFF`)** + plain-text 3-column headers + formula-injection protection, opening cleanly on double-click in Windows Excel and WPS without garbled CJK characters.
+- **What is the difference between Export Anki (CSV) and Export Excel (`.xlsx`)?**  
+  - **Export Anki (CSV)** (`anki-csv`): **UTF-8 without BOM**, including Anki 2.1.55+ header directives (`#separator:Comma`, `#html:true`, `#deck:`) and MathJax formulas for one-click Anki Desktop import.
+  - **Export Excel (`.xlsx`)** (`excel-xlsx`): **Native OOXML `.xlsx` workbook** with 3 clear columns, explicit column widths (42 / 68 / 24), `wrapText`, top alignment, bold pale pine-teal header, and frozen row 1 — opening cleanly on double-click in Windows Excel and WPS (legacy `excel-csv` also remains supported).
 
 ---
 

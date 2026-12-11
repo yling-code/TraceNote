@@ -95,6 +95,24 @@ describe('course-notes CLI (status / build / export / questions / mastery / manu
     expect(parsedExcel.hasBom).toBe(true);
     expect(parsedExcel.headerRow).toEqual([...EXCEL_CSV_HEADERS]);
     expect(parsedExcel.rows.length).toBe(33);
+
+    // Native Excel .xlsx workbook export (PK\x03\x04 magic)
+    const outExcelXlsx = path.join(dir, 'demo-excel.xlsx');
+    const exportXlsx = await execFileAsync(process.execPath, [
+      cliBin,
+      'export',
+      '--course',
+      DEMO_COURSE_ID,
+      '--format',
+      'excel-xlsx',
+      '--out',
+      outExcelXlsx,
+      '--data-dir',
+      dataDir,
+    ]);
+    expect(exportXlsx.stdout).toContain('.xlsx');
+    const xlsxBuf = await fs.readFile(outExcelXlsx);
+    expect(Array.from(xlsxBuf.subarray(0, 4))).toEqual([0x50, 0x4b, 0x03, 0x04]);
   });
 
   it('runs build --estimate-only, build --mock, questions (再来一组), mastery, exercise build, and manual-page via CLI', async () => {

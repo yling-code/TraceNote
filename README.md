@@ -10,9 +10,9 @@
 
 - 零音视频、零 `ffmpeg`、零原生 C++ 编译依赖，数据全存在本地 `./data`；Windows 提供内置 Node 22 + Poppler 的免安装便携包
 - 内置免 API Key 高数示例课，打开即体验；接入单个 DeepSeek 文本 Key 即可跑通完整链路
-- 每条公式、要点与习题均附原文引用（`pdf:p2` / `transcript:03:46`），点击直达原页；支持习题册按每 2 页无损拆题、持久化错题三键、3D 翻卡及 Anki / Excel 双格式 CSV 导出
+- 每条公式、要点与习题均附原文引用（`pdf:p2` / `transcript:03:46`），点击直达原页；支持向已有课程追加新讲义（老章零重跑）、习题册按每 2 页无损拆题、持久化错题队列、3D 翻卡及 Anki (CSV) / 原生带排版 Excel (`.xlsx`) 导出
 
-[界面速览](#界面速览) · [核心特性](#核心特性) · [v0.2 新能力](#v02-新能力概览) · [快速启动](#快速启动) · [模型配置](#模型配置支持纯-deepseek) · [系统架构](#系统架构) · [CLI](#cli-命令行工具) · [FAQ](#常见问题-faq)
+[界面速览](#界面速览) · [核心特性](#核心特性) · [v0.2.1 新能力](#v021-升级与核心能力概览) · [快速启动](#快速启动) · [模型配置](#模型配置支持纯-deepseek) · [系统架构](#系统架构) · [CLI](#cli-命令行工具) · [FAQ](#常见问题-faq)
 
 ---
 
@@ -47,37 +47,41 @@
 2. **极简依赖，纯本地隐私存储**：不装 `ffmpeg`、不编译 `better-sqlite3`，全部课程与错题记录保存在本地 `./data` 目录。仅配一个 DeepSeek 文本 Key 即可运行；遇扫描页可手动粘贴补录文字单章重建，或启用视觉模型（VLM）+ `poppler-utils` 自动识图转 LaTeX。
 3. **习题册全量拆题 & 试跑无缝升级全课**：支持自动识别或手动标注整份 PDF / 页码区间为「习题模式」，按每 2 页分批无损提取原题并自动匹配参考答案页（突破每章 4–6 题上限）；基于 `inputHash` 自动跳过已完成章节、VLM 页与拆题批次，零重复扣费。
 4. **单次生成三层笔记 + 精准溯源跳页**：讲义章通过单次结构化 LLM 调用产出 **精简提要 / 公式速查 / 完整笔记**（离线 KaTeX 渲染）与浮动题量练习题，句尾内联引用（`pdf:p2` / `transcript:03:46` / `推断`）点击直达原页或逐字稿高亮段落。
-5. **刷题三态错题本 + 按章「再来一组」**：选择、填空、简答、计算证明全题型支持 **「已掌握 / 再看一遍 / 不会（入错题）」** 三键标记，持久化至 `mastery.jsonl` 并按内容哈希自动重绑（重建章节不丢错题）；支持按章点击「再来一组」去重追加新题。
-6. **高信号 3D 翻卡 + Anki / Excel 双格式导出**：彻底去除凑数摘要卡，聚焦公式、易错点、习题与口头补充，提供「含核心概念」「仅错题/未掌握」轻量开关；支持一键导出 **Anki 2.1.55+ 专用无 BOM CSV** 或 **Windows Excel / WPS 双击零乱码 CSV（带 UTF-8 BOM）**。
-7. **长教材父章折叠 & 崩溃自愈续跑**：超长拆分章节自动按 `parentTitle` 折叠归组；基于 `bootId` 心跳 + 排他锁 + 跨进程取消文件，中途断网或关闭窗口后点击续跑零重复计费。
+5. **刷题三态错题本 + 精准四档筛选 + 按章「再来一组」**：选择、填空、简答、计算证明全题型支持 **「已掌握 / 再看一遍 / 不会（入错题）」** 三键标记，持久化至 `mastery.jsonl` 并按内容哈希自动重绑；刷题页提供 **「全部 / 错题与待复习 / 未做 / 已掌握」** 四档精准筛选（错题筛选绝不混入未做新题）；支持按章点击「再来一组」去重追加新题。
+6. **高信号 3D 翻卡 + Anki (CSV) / 原生 Excel (`.xlsx`) 导出**：彻底去除凑数摘要卡，聚焦公式、易错点、习题与口头补充，清晰区分「全部高信号 / 仅错题与待复习（不含未做）/ 全部未掌握」与「含核心概念」；支持一键导出 **Anki 2.1.55+ 专用无 BOM CSV** 或 **原生带排版 `.xlsx` 工作簿**（显式列宽 42/68/24、自动换行、顶对齐、淡松烟青加粗表头并冻结首行，Windows Excel / WPS 双击即阅）。
+7. **增量追加讲义、多 PDF 自动分组 & 崩溃自愈续跑**：支持直接往已有课程追加新 PDF / 习题册或逐字稿（已完成旧章按 `inputHash` 严格跳过、零重复计费）；多份 PDF 或无书签按页切分的讲义自动按文件名折叠归组；基于 `bootId` 心跳 + 排他锁，中途断网或关闭窗口后点击续跑零重复计费。
 
 ---
 
-## v0.2 新能力概览
+## v0.2.1 升级与核心能力概览
 
-- **习题册 / 拼合讲义全量拆题模式**：零 LLM 成本检测题号密集页与答案页，支持在导入页或构建页手动设置「自动识别 / 习题模式 / 纯讲义」及页码区间（如 `12-24, 35-42`）；习题专章按每 2 页分批（附上下页衔接上下文与三级截断降级）无损提取原题并合并书末答案。
-- **持久化三态错题闭环与按章补题**：支持父章/子章范围 + `全部 / 错题与未掌握 / 已掌握` 实时筛选；每题解析下方三键落盘 `mastery.jsonl`；按章「再来一组」独立落盘 `questions-extra/`，重建章节不覆盖。
-- **闪卡去水提纯与双 CSV 导出**：新增「含核心概念」「仅错题/未掌握」轻量筛选，并列提供「导出 Anki 专用 CSV」与「导出 Excel 可读 CSV（带 BOM）」。
-- **长教材目录折叠与扫描页手动补录**：阅读器左侧目录按父章折叠聚合；扫描章清晰展示缺失页码清单，点击页码定位原图即可「手动补录文本并重建本章」。
-- **只读在线演示模式 & Windows 免安装便携包**：支持 `COURSE_NOTES_READONLY_DEMO=1` 双层 403 纵深防御（刷题三键自动降级浏览器 `localStorage`，闪卡浏览器端直出 Blob 下载）；GitHub Actions 自动打包内置 Node 22 + Poppler 的 Windows 免安装便携 ZIP。
+- **往已有课程增量追加新 PDF / 逐字稿（老章零重跑）**：`/import` 导入页顶部新增「新建课程 / 追加到已有课程」模式切换，课程「构建」Tab 新增「+ 追加新讲义 / 习题」入口；仅解析新增文件并续接章节，完整保留既有 PDF、VLM 缓存、已生成笔记/题库与 `mastery.jsonl`，即使是 v0.1 遗留课程也能零重跑追加并享受 v0.2 习题模式。
+- **多 PDF 按文件名自动分组折叠 + 准确「节 / 讲义」文案**：多份 PDF 或无书签按页切分的讲义自动以去除 `.pdf` 后缀的文件名作为外层 `parentTitle` 折叠归组，不同 PDF 的小节清晰分离；首页卡片与目录进度清晰展示「`X/Y 节`」或「`N 份讲义 · X/Y 节`」。
+- **刷题 & 闪卡彻底拆开「错题与待复习」vs「未做新题」**：刷题页筛选升级为 4 档（`全部` / `错题与待复习` / `未做` / `已掌握`），闪卡页同步提供「仅错题与待复习（不含未做）」，`wrong` 优先排序且绝不混入未做新题。
+- **原生带排版 `.xlsx` 工作簿导出**：零原生编译依赖的纯 JS OOXML `.xlsx` 导出（`format=excel-xlsx`），三列清晰表头「正面（问题与公式）」「背面（答案、解析与来源）」「标签与章节」，舒适列宽（42 / 68 / 24）、自动换行、顶对齐、首行淡松烟青底色加粗并冻结首行；同时保留 `anki-csv` 与向后兼容的 `excel-csv`。
+- **零黑框静默启动 + 定制松烟青图标 + 一键桌面快捷方式 + 优雅停服**：内置 6 尺寸高清松烟青 `assets/tracenote.ico`（同步用作网页 favicon）；双击 `启动溯记.vbs`（或 `启动溯记.bat` / `一键启动.bat`）后台静默启动（日志落盘 `data/logs/server.log`，PID 落盘 `data/server.pid`），就绪后优先以 Chrome/Edge 独立应用窗口（`--app=http://localhost:3000`）打开，无黑框残留；双击 `创建桌面快捷方式.vbs` 自动生成桌面图标；支持在 `/settings` 点击「停止本地服务」或双击 `停止溯记.bat` 安全停服。
+- **习题册全量拆题 & 扫描页手动补录**：自动/手动标注习题页与页码区间，按每 2 页无损全量拆题并自动匹配参考答案页；扫描页无 VLM 时支持点击缺失页码直接手动粘贴文字并单章重建。
+- **只读在线演示模式 & Windows 免安装便携包**：`COURSE_NOTES_READONLY_DEMO=1` 双层 403 纵深防御（所有写接口与停服接口严格返回 `403 READONLY_DEMO`，刷题自动降级浏览器 `localStorage`，闪卡支持浏览器端直出 CSV 与 `.xlsx` 下载）；GitHub Actions 自动打包内置 Node 22 + Poppler 的 Windows 免安装便携 ZIP。
 
 ---
 
 ## 快速启动
 
-### 方式一：Windows 免安装便携版（零依赖，推荐直接下载）
+### 方式一：Windows 免安装便携版（零依赖、零黑框，推荐直接下载）
 
 无需安装 Node.js、pnpm、Python 或 Poppler，开箱即用：
 
 1. 前往 [**GitHub Releases**](https://github.com/yling-code/TraceNote/releases) 下载最新 `TraceNote-windows-portable-v*.zip`；
-2. 将压缩包**完整解压**到任意本地目录（已通过含中文与空格长路径隔离冒烟验证）；
-3. 双击目录下的 **`启动溯记.bat`**（内置 Node 22 运行时与完整 Poppler `pdftoppm` 渲染引擎），就绪后自动在默认浏览器打开 **`http://localhost:3000`**。
+2. 将压缩包**完整解压**到本地较短目录（推荐如 `D:\TraceNote\` 以规避 Windows 260 字符长路径限制；已通过含中文与空格路径隔离冒烟验证）；
+3. 双击目录下的 **`启动溯记.vbs`**（或 **`启动溯记.bat`**）——后台零黑框静默启动本地服务（日志写入 `data/logs/server.log`），就绪后自动以 Chrome/Edge 独立应用窗口（`--app=http://localhost:3000`）打开；若服务已在运行，再次双击直接拉起窗口不重复启动；
+4. **桌面快捷方式**：双击目录内的 **`创建桌面快捷方式.vbs`**，即可在桌面生成带松烟青定制图标（`assets/tracenote.ico`）的 **「溯记 · TraceNote」** 快捷方式；
+5. **优雅停服**：在网页右上角「设置」(`/settings`) 页面底部点击 **「停止本地服务」**，或双击目录内的 **`停止溯记.bat`** 即可安全结束后台进程树并清理 `data/server.pid`。
 
 > **数据升级无损继承**：便携版所有课程与错题记录均存放在解压目录下的 `data/` 文件夹中；后续升级新版本时，只需将旧版 `data/` 文件夹整体复制到新版目录即可 100% 保留数据。
 
 ### 方式二：从源码启动（需 Node.js >= 22 与 pnpm）
 
-- **Windows 源码一键启动**：克隆仓库后双击根目录 **`一键启动.bat`**，自动按需安装依赖、增量构建并拉起 `http://localhost:3000`。
+- **Windows 零黑框启动与桌面快捷方式**：克隆仓库后双击根目录 **`启动溯记.vbs`**（或 **`一键启动.bat`**）即可静默按需构建并拉起独立应用窗口；双击根目录 **`创建桌面快捷方式.vbs`** 可生成带松烟青图标的桌面快捷方式；双击 **`停止溯记.bat`** 或在 `/settings` 点击「停止本地服务」即可安全停服。
 - **终端手动启动（Windows / macOS / Linux）**：
   ```bash
   pnpm install
@@ -161,6 +165,9 @@ pnpm cli build --title "高数习题册" --pdf ./workbook.pdf --content-mode exe
 # 试跑第 1 章或指定单章构建（加 --mock 可离线演练零费用）
 pnpm cli build --title "概率论第1章" --pdf ./slides.pdf --transcript ./lecture.srt --trial --mock
 
+# 往已有课程追加新 PDF（已完成旧章严格跳过、零重复计费，新 PDF 自动享受 v0.2 习题模式）
+pnpm cli build --course <courseId> --pdf ./chapter2-exercises.pdf --content-mode exercise --mock
+
 # 按章「再来一组」补充不重复新题（独立落盘 questions-extra/）
 pnpm cli questions --course <courseId> --chapter ch_01 --count 5 --mock
 
@@ -170,9 +177,10 @@ pnpm cli mastery --course <courseId> --set <questionId>:wrong
 # 手动补录扫描页文字并一键仅重生成受影响章节
 pnpm cli manual-page --course <courseId> --source <sourceId> --page 6 --text "罗尔定理证明..." --regenerate --mock
 
-# 双格式导出：Anki 2.1.55+ 专用 CSV 或 Windows Excel 零乱码 BOM CSV（支持仅导出错题/未掌握）
+# 多格式导出：Anki 专用 CSV / 原生带排版 Excel (.xlsx) / 向后兼容 Excel BOM CSV（支持 --only-needs-review 仅导错题与待复习）
 pnpm cli export --course crs_demo_calculus --format anki-csv --out ./demo-anki.csv
-pnpm cli export --course crs_demo_calculus --format excel-csv --include-concepts --only-unmastered --out ./demo-excel.csv
+pnpm cli export --course crs_demo_calculus --format excel-xlsx --only-needs-review --out ./demo-mistakes.xlsx
+pnpm cli export --course crs_demo_calculus --format excel-csv --include-concepts --out ./demo-excel.csv
 ```
 
 ### 真实 API 端到端测试脚本
@@ -191,14 +199,16 @@ node scripts/e2e-real-api.mjs --pdf .\slides.pdf --transcript .\lecture.srt --tr
 ## 常见问题 FAQ
 
 - **Q：没有安装 Node.js、也没有 API Key 可以体验吗？**  
-  可以。Windows 用户直接下载 Releases 中的免安装便携包解压双击 `启动溯记.bat` 即可体验内置高数示例课（支持 PDF 跳页、KaTeX 三层笔记、三态刷题、3D 闪卡翻面与双格式 CSV 导出）；导入个人资料也可免费切章预估或勾选「离线演练」。
+  可以。Windows 用户直接下载 Releases 中的免安装便携包解压双击 `启动溯记.vbs`（零黑框后台启动）即可体验内置高数示例课（支持 PDF 跳页、KaTeX 三层笔记、四档错题刷题、3D 闪卡翻面与 Anki CSV / 原生 `.xlsx` 导出）；还可双击 `创建桌面快捷方式.vbs` 一键生成桌面图标。
+- **Q：往已经构建好的课程里追加第二份讲义 PDF，会把第一章重跑一遍扣费吗？**  
+  不会。在 `/import` 切换「追加到已有课程」或在课程「构建」Tab 点击「+ 追加新讲义 / 习题」后，系统仅解析新增文件并续接新章节，已完成旧章（包括 v0.1 遗留课程）按 `inputHash` 严格跳过、零重复计费，同时原有 VLM 缓存与 `mastery.jsonl` 错题记录 100% 保留。
 - **Q：遇到纯图片扫描 PDF 但没配视觉模型怎么办？**  
   系统不会崩溃：不仅明确列出缺失扫描页清单（点击页码直达左侧 PDF 原页），还支持直接在阅读器内**手动粘贴补录该页文字并一键重建当前章**，不改变整书切章结构。
 - **Q：整本习题集或讲义末尾附带的几页课后习题会被限制在 4–6 题吗？**  
   不会。系统会自动检测（也支持手动指定整份 PDF 或页码区间为「习题模式」），将习题页按每 2 页分批全量提取原题、保留相似数学小题并自动匹配书末参考答案页。
-- **Q：导出 Anki CSV 和 Excel 可读 CSV 有什么区别？**  
-  - **导出 Anki 专用 CSV**（`anki-csv`）：严格采用 **无 BOM UTF-8**，附带 `#separator:Comma`、`#html:true`、`#deck:` 等 Anki 2.1.55+ 原生指令头与 MathJax 公式，打开 Anki Desktop 直接导入即可。
-  - **导出 Excel 可读 CSV（带 BOM）**（`excel-csv`）：带 **UTF-8 BOM** 与中文三列表头，自动清理 HTML 标签并防止公式注入，在 Windows 下用 Excel 或 WPS 直接双击打开零乱码。
+- **Q：导出 Anki (CSV) 和导出 Excel (`.xlsx`) 有什么区别？**  
+  - **导出 Anki (CSV)**（`anki-csv`）：严格采用 **无 BOM UTF-8**，附带 `#separator:Comma`、`#html:true`、`#deck:` 等 Anki 2.1.55+ 原生指令头与 MathJax 公式，打开 Anki Desktop 直接导入即可。
+  - **导出 Excel (`.xlsx`)**（`excel-xlsx`）：原生 OOXML 工作簿，含「正面（问题与公式）」「背面（答案、解析与来源）」「标签与章节」三列，内置舒适列宽（42 / 68 / 24）、自动换行、顶对齐、淡松烟青加粗表头与冻结首行，Windows Excel / WPS 双击打开即享整洁排版（同时保留 `excel-csv` 向后兼容）。
 
 ---
 

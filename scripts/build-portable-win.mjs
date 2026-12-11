@@ -188,6 +188,35 @@ function verifyStandaloneRuntimeResolution(appDir) {
   for (const spec of ['styled-jsx/package.json', 'styled-jsx/style', '@next/env/package.json']) {
     assertInApp(nextHookReq, spec, `next-hook:${spec}`);
   }
+
+  // Verify native .xlsx export runtime module and web favicon exist inside standalone bundle
+  const xlsxDist = path.join(
+    appDir,
+    'node_modules',
+    '@course-notes',
+    'core',
+    'dist',
+    'utils',
+    'xlsx.js',
+  );
+  if (!fs.existsSync(xlsxDist)) {
+    throw new Error(`便携包缺少原生 .xlsx 导出模块：${xlsxDist}`);
+  }
+  const webFavicon = path.join(appDir, 'packages', 'web', 'public', 'favicon.ico');
+  if (!fs.existsSync(webFavicon)) {
+    throw new Error(`便携包缺少网页图标：${webFavicon}`);
+  }
+}
+
+function writeAsciiCrlfFromTemplate(srcPath, destPath, label) {
+  const raw = fs.readFileSync(srcPath, 'utf8');
+  const crlf = raw.replace(/\r?\n/g, '\r\n');
+  const buf = Buffer.from(crlf, 'utf8');
+  if (!buf.every((b) => b < 128)) {
+    throw new Error(`${label} 必须仅包含纯 ASCII 字符以杜绝 Windows 代码页偏移问题`);
+  }
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  fs.writeFileSync(destPath, buf);
 }
 
 function main() {
@@ -196,7 +225,7 @@ function main() {
       'node-dir': { type: 'string' },
       'poppler-dir': { type: 'string' },
       'out-dir': { type: 'string' },
-      version: { type: 'string', default: 'v0.2.0' },
+      version: { type: 'string', default: 'v0.2.1' },
     },
   });
 
@@ -336,38 +365,80 @@ function main() {
     );
   }
 
-  console.log('[5/6] 正在写入纯 ASCII CRLF 启动器「启动溯记.bat」、launcher.mjs 与配置模板…');
-  const batTemplate = fs.readFileSync(
-    path.join(repoRoot, 'scripts', 'portable-launcher.bat'),
-    'utf8',
+  console.log(
+    '[5/6] 正在写入无黑框静默启动器、停止脚本、桌面快捷方式脚本、tracenote.ico 与配置模板…',
   );
-  const batCrlf = batTemplate.replace(/\r?\n/g, '\r\n');
-  const batBuf = Buffer.from(batCrlf, 'utf8');
-  if (!batBuf.every((b) => b < 128)) {
-    throw new Error('启动溯记.bat 必须仅包含纯 ASCII 字符以杜绝 Windows cmd 代码页偏移问题');
+  const icoSrc = path.join(repoRoot, 'assets', 'tracenote.ico');
+  if (!fs.existsSync(icoSrc)) {
+    throw new Error(`缺少定制图标文件：${icoSrc}（请先运行 node scripts/generate-icon.mjs）`);
   }
-  fs.writeFileSync(path.join(outDir, '启动溯记.bat'), batBuf);
+  const icoBuf = fs.readFileSync(icoSrc);
+  if (
+    icoBuf.length < 22 ||
+    icoBuf[0] !== 0 ||
+    icoBuf[1] !== 0 ||
+    icoBuf[2] !== 1 ||
+    icoBuf[3] !== 0
+  ) {
+    throw new Error(`定制图标格式无效（非合法 ICO 头）：${icoSrc}`);
+  }
+  fs.mkdirSync(path.join(outDir, 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(outDir, 'assets', 'tracenote.ico'), icoBuf);
+
+  writeAsciiCrlfFromTemplate(
+    path.join(repoRoot, 'scripts', 'portable-launcher.bat'),
+    path.join(outDir, '启动溯记.bat'),
+    '启动溯记.bat',
+  );
+  writeAsciiCrlfFromTemplate(
+    path.join(repoRoot, 'scripts', 'portable-launcher.vbs'),
+    path.join(outDir, '启动溯记.vbs'),
+    '启动溯记.vbs',
+  );
+  writeAsciiCrlfFromTemplate(
+    path.join(repoRoot, 'scripts', 'portable-launcher.vbs'),
+    path.join(appDir, 'launch-silent.vbs'),
+    'app/launch-silent.vbs',
+  );
+  writeAsciiCrlfFromTemplate(
+    path.join(repoRoot, 'scripts', 'portable-stop.bat'),
+    path.join(outDir, '停止溯记.bat'),
+    '停止溯记.bat',
+  );
+  writeAsciiCrlfFromTemplate(
+    path.join(repoRoot, 'scripts', 'portable-shortcut.vbs'),
+    path.join(outDir, '创建桌面快捷方式.vbs'),
+    '创建桌面快捷方式.vbs',
+  );
+
   fs.copyFileSync(
     path.join(repoRoot, 'scripts', 'portable-launcher.mjs'),
     path.join(outDir, 'launcher.mjs'),
   );
   fs.copyFileSync(path.join(repoRoot, '.env.example'), path.join(outDir, '.env.example'));
-  fs.mkdirSync(path.join(outDir, 'data'), { recursive: true });
+  fs.mkdirSync(path.join(outDir, 'data', 'logs'), { recursive: true });
 
   const readmeTxt = [
     `溯记 · TraceNote (${values.version}) Windows 免安装便携版`,
     '====================================================',
     '',
-    '1. 启动方法：',
-    '   请先将整个压缩包完整解压到任意目录（支持中文与带空格路径），然后双击「启动溯记.bat」。',
-    '   无需安装 Node.js、无需安装 Python 或 Poppler，内置示例课免 API Key 直接打开体验。',
+    '1. 零黑框启动方法：',
+    '   请先将整个压缩包完整解压到较短的本地目录（推荐如 D:\\TraceNote\\，避免过深路径触发 Windows 260 字符限制；支持中文与带空格路径），然后双击「启动溯记.vbs」（或「启动溯记.bat」）。',
+    '   后台静默启动服务（日志位于 data/logs/server.log），就绪后自动以独立应用窗口打开 http://localhost:3000；',
+    '   若服务已在运行，再次双击直接拉起窗口不重复启动。',
     '',
-    '2. 配置模型 Key：',
-    '   启动后点击网页右上角「设置」（http://localhost:3000/settings）填入一个 DeepSeek 等模型 Key 即可；',
-    '   也可复制本目录下的 .env.example 为 .env 进行配置。',
+    '2. 创建桌面图标：',
+    '   双击目录内的「创建桌面快捷方式.vbs」，即可在桌面生成带松烟青图标的「溯记 · TraceNote」快捷方式。',
     '',
-    '3. 数据备份与版本升级：',
-    '   您的所有课程 PDF、三层笔记、错题进度（mastery.jsonl）与配置均保存在本目录的 data/ 文件夹中。',
+    '3. 优雅停止服务：',
+    '   可在网页右上角「设置」页底部点击「停止本地服务」，或双击目录内的「停止溯记.bat」。',
+    '',
+    '4. 配置模型 Key：',
+    '   启动后打开「设置」（http://localhost:3000/settings）填入 DeepSeek 等模型 Key 即可；',
+    '   也可复制本目录下的 .env.example 为 .env 进行配置。内置示例课免 Key 直接体验。',
+    '',
+    '5. 数据备份与版本升级：',
+    '   所有课程 PDF、三层笔记、错题进度（mastery.jsonl）与配置均保存在本目录的 data/ 文件夹中。',
     '   升级新版便携包时，只需将旧版 data/ 文件夹整体复制到新版目录即可 100% 无损继承。',
     '',
   ].join('\r\n');

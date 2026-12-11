@@ -9,7 +9,7 @@ on:
       version_tag:
         description: '便携包版本号标识（手动触发测试用；推送 v* Tag 时自动发布至 GitHub Releases）'
         required: false
-        default: 'v0.2.0'
+        default: 'v0.2.1'
         type: string
 
 permissions:
@@ -96,7 +96,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          pnpm install --frozen-lockfile --config.node-linker=hoisted
+          # pnpm v12 reads nodeLinker from pnpm-workspace.yaml (ignores --config.node-linker)
+          Add-Content -Path pnpm-workspace.yaml -Value "`nnodeLinker: hoisted`n"
+          pnpm install --frozen-lockfile
           if ($LASTEXITCODE -ne 0) {
             throw "pnpm install (hoisted) failed with exit code $LASTEXITCODE"
           }
@@ -177,7 +179,7 @@ jobs:
           } elseif ($env:INPUT_VERSION_TAG) {
             $env:INPUT_VERSION_TAG
           } else {
-            'v0.2.0'
+            'v0.2.1'
           }
 
           $stageRoot = Join-Path $env:RUNNER_TEMP 'tracenote-stage'
@@ -215,8 +217,8 @@ jobs:
           [System.IO.File]::WriteAllText($shaPath, "$sha  $zipName`n", [System.Text.UTF8Encoding]::new($false))
           Write-Host "Created $zipName (SHA256: $sha)"
 
-          # Extract the final ZIP into a long path with Chinese characters & spaces for isolated smoke verification
-          $smokeExtractRoot = Join-Path $env:RUNNER_TEMP '溯记 便携版 中文空格路径冒烟测试 (TraceNote Portable)'
+          # Extract the final ZIP into a deeper nested path with Chinese characters & spaces for isolated smoke verification
+          $smokeExtractRoot = Join-Path $env:RUNNER_TEMP '溯记便携版冒烟测试\中文与空格目录 (TraceNote Portable)\运行目录'
           if (Test-Path $smokeExtractRoot) { Remove-Item -Recurse -Force $smokeExtractRoot }
           New-Item -ItemType Directory -Force -Path $smokeExtractRoot | Out-Null
           7z x -y "$zipPath" "-o$smokeExtractRoot" | Out-Null
@@ -258,6 +260,7 @@ jobs:
           body: |
             ### 溯记 · TraceNote Windows 免安装便携版（内置 Node 22 + Poppler）
 
-            - **零环境依赖**：下载 `TraceNote-windows-portable-${{ github.ref_name }}.zip`，完整解压到任意目录（支持中文与带空格路径），双击 **`启动溯记.bat`** 即可在浏览器打开 `http://localhost:3000`。
-            - **开箱体验**：内置高等数学示例课免 API Key 直接阅读、刷题与 3D 翻卡；内置 Poppler（`pdftoppm`）开箱支持扫描页识图渲染。
+            - **零环境依赖 & 零黑框启动**：下载 `${{ steps.package.outputs.ZIP_NAME }}`，完整解压到较短的本地目录（如 `D:\TraceNote\`，支持中文与带空格路径），双击 **`启动溯记.vbs`**（或 **`启动溯记.bat`**）后台静默启动并自动以 Chrome/Edge 独立应用窗口打开 `http://localhost:3000`。
+            - **桌面快捷方式 & 优雅停服**：双击 **`创建桌面快捷方式.vbs`** 可生成带松烟青定制图标的桌面快捷方式；可在设置页点击「停止本地服务」或双击 **`停止溯记.bat`** 安全退出。
+            - **开箱体验**：内置高等数学示例课免 API Key 直接阅读、刷题、3D 翻卡与原生带排版 `.xlsx` 导出；内置 Poppler（`pdftoppm`）开箱支持扫描页识图渲染。
             - **升级不丢数据**：所有课程与错题记录均存于解压目录下的 `data/` 文件夹，升级新版只需将旧版 `data/` 复制过来即可无损继承。

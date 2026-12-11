@@ -83,11 +83,11 @@ export function toPlainCellText(raw: string): string {
 }
 
 /**
- * Prevent spreadsheet formula injection while keeping numeric/math expressions
- * like "-1/2", "+1/2", "-\frac{1}{2}" intact.
+ * Prevent spreadsheet CSV formula / DDE injection on any cell starting with
+ * `=`, `+`, `-`, `@`, TAB (`\t`), or CR (`\r`).
  */
 export function guardExcelFormulaInjection(value: string): string {
-  if (/^[=@\t\r]|^[+-](?=[A-Za-z=@(])/.test(value)) {
+  if (/^[=+\-@\t\r]/.test(value)) {
     return `'${value}`;
   }
   return value;

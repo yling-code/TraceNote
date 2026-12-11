@@ -5,7 +5,11 @@ import { ensureBootstrapped, isReadOnlyDemoMode } from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 
-export default async function ImportPage() {
+interface Props {
+  searchParams: Promise<{ mode?: string; courseId?: string }>;
+}
+
+export default async function ImportPage({ searchParams }: Props) {
   const svc = await ensureBootstrapped();
   if (isReadOnlyDemoMode()) {
     return (
@@ -35,6 +39,20 @@ export default async function ImportPage() {
       </div>
     );
   }
-  const capabilities = await svc.checkCapabilities();
-  return <ImportClient initialCapabilities={capabilities} />;
+
+  const [{ mode, courseId }, capabilities, allCourses] = await Promise.all([
+    searchParams,
+    svc.checkCapabilities(),
+    svc.listCourses(),
+  ]);
+  const existingCourses = allCourses.filter((c) => !c.isDemo);
+  const initialMode = mode === 'append' || Boolean(courseId) ? 'append' : 'create';
+  return (
+    <ImportClient
+      initialCapabilities={capabilities}
+      existingCourses={existingCourses}
+      initialMode={initialMode}
+      initialCourseId={courseId}
+    />
+  );
 }

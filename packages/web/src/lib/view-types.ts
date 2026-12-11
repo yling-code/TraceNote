@@ -40,3 +40,7 @@ export type WebChapterDetail = {
   manualOverrides: ManualPageOverride[];
 };
 export type WebIngestResponse = { course: Course; chapters: Chapter[]; estimate: CostEstimate };
+export type WebAppendSourcesResponse = WebIngestResponse & {
+  addedSources: Source[];
+  addedChapters: Chapter[];
+};

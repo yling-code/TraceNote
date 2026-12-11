@@ -1,3 +1,4 @@
+import { deflateRawSync } from 'node:zlib';
 import { sha256Hex } from '../storage/fs-store.js';
 import type {
   AnkiCard,
@@ -11,8 +12,10 @@ import {
   filterAndSortQuestionsForReview,
   resolveQuestionMastery,
   stripMathDelimiters,
+  type FlashcardReviewMode,
 } from '../utils/quiz-utils.js';
 import { normalizeForDedupe } from '../utils/text-utils.js';
+import { formatExcelXlsx, type FormatExcelXlsxOptions } from '../utils/xlsx.js';
 
 const TYPE_LABELS: Record<Question['type'], string> = {
   choice: '选择题',
@@ -27,7 +30,14 @@ export interface BuildAnkiCardsParams {
   questions: Question[];
   /** Include core concept cards (`full.concepts`). Default: false (high-signal cards only). */
   includeConcepts?: boolean;
-  /** Export ONLY unmastered/wrong question cards (excludes `mastered` and non-question cards). Default: false. */
+  /**
+   * Explicit flashcard review mode:
+   * - `'all'` (default): full high-signal cards (formula, pitfall, supplement, question, optional concept)
+   * - `'needs_review'`: STRICTLY `wrong` + `review` question cards only (never mixes in unmarked new questions)
+   * - `'unmastered'`: all non-mastered question cards (`wrong` -> `review` -> `unmarked`)
+   */
+  reviewMode?: FlashcardReviewMode;
+  /** Backward-compatible shorthand for `reviewMode: 'unmastered'`. Default: false. */
   onlyUnmastered?: boolean;
   masteryMap?: Record<string, QuestionMasteryEntry>;
   /** Optional explicit mastered question IDs (used when client-side localStorage mastery filters in readonly demo). */
@@ -38,11 +48,12 @@ export interface BuildAnkiCardsParams {
  * Deterministically derive purified high-signal flashcards:
  * - Removes low-value filler summary cards ("本章第 N 条核心结论是什么" / "考前必须确认的关键考点是什么").
  * - Default: formula + pitfall + question + supplement.
- * - Optional toggles: `includeConcepts` (default false), `onlyUnmastered` (default false).
+ * - Optional toggles: `includeConcepts` (default false), `reviewMode` / `onlyUnmastered`.
  */
 export function buildAnkiCards(params: BuildAnkiCardsParams): AnkiCard[] {
   const includeConcepts = Boolean(params.includeConcepts);
-  const onlyUnmastered = Boolean(params.onlyUnmastered);
+  const effectiveReviewMode: FlashcardReviewMode =
+    params.reviewMode ?? (params.onlyUnmastered ? 'unmastered' : 'all');
   const masteryMap = params.masteryMap ?? {};
   const hashIndex = buildMasteryHashIndex(masteryMap);
   const excludeIds = params.excludeQuestionIds;
@@ -56,7 +67,7 @@ export function buildAnkiCards(params: BuildAnkiCardsParams): AnkiCard[] {
     cards.push({ ...c, id: `card_${hash.slice(0, 10)}`, dedupeHash: hash });
   };
 
-  if (!onlyUnmastered) {
+  if (effectiveReviewMode === 'all') {
     for (const n of params.notesList) {
       const tag = n.chapterId;
       for (const f of n.formulas) {
@@ -109,9 +120,15 @@ export function buildAnkiCards(params: BuildAnkiCardsParams): AnkiCard[] {
     }
   }
 
-  const targetQuestions = onlyUnmastered
-    ? filterAndSortQuestionsForReview(params.questions, masteryMap, excludeIds)
-    : params.questions;
+  const targetQuestions =
+    effectiveReviewMode !== 'all'
+      ? filterAndSortQuestionsForReview(
+          params.questions,
+          masteryMap,
+          excludeIds,
+          effectiveReviewMode,
+        )
+      : params.questions;
 
   for (const q of targetQuestions) {
     const st = resolveQuestionMastery(q, masteryMap, hashIndex)?.status;
@@ -137,3 +154,14 @@ export const exportCardsToAnkiCsv = (cards: AnkiCard[], deckName: string): strin
   formatAnkiCsv(cards, deckName);
 
 export const exportCardsToExcelCsv = (cards: AnkiCard[]): string => formatExcelCsv(cards);
+
+export function exportCardsToExcelXlsx(
+  cards: AnkiCard[],
+  options?: Omit<FormatExcelXlsxOptions, 'compress'>,
+): Buffer {
+  const bytes = formatExcelXlsx(cards, {
+    ...options,
+    compress: (raw) => deflateRawSync(raw),
+  });
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}

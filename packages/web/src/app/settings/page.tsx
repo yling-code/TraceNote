@@ -1,7 +1,12 @@
 import Link from 'next/link';
 import { DEMO_COURSE_ID } from '@course-notes/core/shared';
 import { SettingsClient } from '@/components/SettingsClient';
-import { ensureBootstrapped, isReadOnlyDemoMode } from '@/lib/core-bridge';
+import {
+  ensureBootstrapped,
+  getShutdownToken,
+  isLocalShutdownEnabled,
+  isReadOnlyDemoMode,
+} from '@/lib/core-bridge';
 
 export const dynamic = 'force-dynamic';
 
@@ -39,5 +44,15 @@ export default async function SettingsPage() {
     svc.getMaskedConfig(),
     svc.checkCapabilities(),
   ]);
-  return <SettingsClient initialConfig={config} initialCapabilities={capabilities} />;
+  const canShutdown = isLocalShutdownEnabled();
+  const shutdownToken = canShutdown ? (getShutdownToken() ?? undefined) : undefined;
+  return (
+    <SettingsClient
+      initialConfig={config}
+      initialCapabilities={capabilities}
+      readOnlyDemo={false}
+      canShutdown={canShutdown}
+      shutdownToken={shutdownToken}
+    />
+  );
 }

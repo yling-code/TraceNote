@@ -31,9 +31,15 @@ const PRESET_LABEL: Record<ProviderPreset, string> = {
 export function SettingsClient({
   initialConfig,
   initialCapabilities,
+  readOnlyDemo = false,
+  canShutdown = false,
+  shutdownToken,
 }: {
   initialConfig: AppConfig;
   initialCapabilities: Capabilities;
+  readOnlyDemo?: boolean;
+  canShutdown?: boolean;
+  shutdownToken?: string;
 }) {
   const router = useRouter();
   const [llm, setLlm] = useState<ProviderConfig>(
@@ -48,6 +54,8 @@ export function SettingsClient({
   const [pdftoppmPath, setPdftoppmPath] = useState(initialConfig.pdftoppmPath ?? '');
   const [caps, setCaps] = useState<Capabilities>(initialCapabilities);
   const [saving, setSaving] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [serverStopped, setServerStopped] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -91,6 +99,33 @@ export function SettingsClient({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleStopLocalServer = async () => {
+    if (readOnlyDemo || !canShutdown || !shutdownToken || stopping || serverStopped) return;
+    const confirmed = window.confirm(
+      '确定要停止溯记本地服务吗？\n停止后当前页面将断开连接，下次双击桌面快捷方式或「启动溯记」即可重新打开。',
+    );
+    if (!confirmed) return;
+    setStopping(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/server/shutdown', {
+        method: 'POST',
+        headers: {
+          'X-TraceNote-Shutdown-Token': shutdownToken,
+        },
+      });
+      const d = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
+      if (!res.ok) throw new Error(d.error || '停止本地服务失败');
+      setServerStopped(true);
+      setNotice(d.message || '溯记本地服务已安全停止，现在可以关闭当前窗口。');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStopping(false);
     }
   };
 
@@ -363,11 +398,36 @@ export function SettingsClient({
 
         <div className="row-between" style={{ paddingTop: 6, borderTop: '1px solid var(--line)' }}>
           <span className="muted">本地配置文件：data/config.json</span>
-          <button type="submit" className="btn btn-primary" disabled={saving}>
+          <button type="submit" className="btn btn-primary" disabled={saving || serverStopped}>
             {saving ? '保存中…' : '保存配置'}
           </button>
         </div>
       </form>
+
+      {!readOnlyDemo && canShutdown && shutdownToken && (
+        <section
+          className="surface-sheet row-between"
+          style={{ gap: 16 }}
+          data-testid="local-server-control"
+        >
+          <div>
+            <strong style={{ fontSize: 14.5 }}>本地后台服务控制</strong>
+            <div className="muted" style={{ fontSize: 12.5, marginTop: 3 }}>
+              静默启动时后台日志位于 <span className="mono">data/logs/server.log</span>
+              ；也可随时双击目录内的 <span className="mono">停止溯记.bat</span> 结束服务。
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-danger-ghost"
+            disabled={stopping || serverStopped}
+            onClick={handleStopLocalServer}
+            data-testid="stop-local-server-btn"
+          >
+            {serverStopped ? '服务已停止' : stopping ? '正在停止…' : '停止本地服务'}
+          </button>
+        </section>
+      )}
     </div>
   );
 }

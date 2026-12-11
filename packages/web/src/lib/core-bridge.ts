@@ -15,6 +15,23 @@ export function isReadOnlyDemoMode(): boolean {
   return process.env.VERCEL === '1';
 }
 
+export function getShutdownToken(): string | null {
+  const token = process.env.TRACENOTE_SHUTDOWN_TOKEN?.trim();
+  return token && token.length >= 16 ? token : null;
+}
+
+/**
+ * Local shutdown route is enabled ONLY when launched by the TraceNote desktop/portable launcher
+ * (`TRACENOTE_PORTABLE=1` or `TRACENOTE_LOCAL_LAUNCHER=1`) with an ephemeral per-boot token.
+ * Plain Docker / LAN / Vercel / `next start` deployments never expose shutdown.
+ */
+export function isLocalShutdownEnabled(): boolean {
+  if (isReadOnlyDemoMode()) return false;
+  const portable = process.env.TRACENOTE_PORTABLE?.trim() === '1';
+  const localManaged = process.env.TRACENOTE_LOCAL_LAUNCHER?.trim() === '1';
+  return (portable || localManaged) && Boolean(getShutdownToken());
+}
+
 export function resolveWebDataDir(): string {
   const explicit = process.env.COURSE_NOTES_DATA_DIR?.trim();
   if (explicit) return resolveDefaultDataDir();

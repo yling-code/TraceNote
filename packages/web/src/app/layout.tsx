@@ -9,6 +9,13 @@ export const metadata: Metadata = {
   title: '溯记 · TraceNote',
   description:
     '本地学术精读工作台 — 将 PDF 讲义与课堂逐字稿炼成可溯源三层笔记、按章题库与 Anki 闪卡',
+  icons: {
+    icon: [
+      { url: '/favicon.ico', sizes: 'any' },
+      { url: '/icon.svg', type: 'image/svg+xml' },
+    ],
+    shortcut: '/favicon.ico',
+  },
 };
 
 const themeInitScript = `try{const t=localStorage.getItem('cn_theme');if(t==='dark'||(!t&&matchMedia('(prefers-color-scheme:dark)').matches))document.documentElement.dataset.theme='dark';}catch{}`;
