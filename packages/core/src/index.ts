@@ -101,6 +101,7 @@ export {
 } from './pipeline/question-solver.js';
 export {
   MINIMAL_1X1_PNG_BASE64,
+  MINIMAL_VLM_PING_PNG_BASE64,
   testModelConnection,
   type ModelConnectionTestInput,
   type ModelConnectionTestResult,

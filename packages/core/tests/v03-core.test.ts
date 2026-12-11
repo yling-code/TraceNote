@@ -6,6 +6,7 @@ import {
   CourseNotesService,
   FSStore,
   MINIMAL_1X1_PNG_BASE64,
+  MINIMAL_VLM_PING_PNG_BASE64,
   QuestionSchema,
   applyQuestionOverride,
   buildAnkiCards,
@@ -134,6 +135,12 @@ describe('v0.3.0 Core Engine: Diagrams, Solve Modes, Answer Key Backfill, Overri
       detectFigureQuestion({
         stem: '简述拉格朗日中值定理的几何意义与树立严谨证明思路的重要性。',
         citations: [{ kind: 'pdf', label: 'pdf:p2', page: 2, confidence: 'high' }],
+      }).hasFigure,
+    ).toBe(false);
+    expect(
+      detectFigureQuestion({
+        stem: '设系统开环传递函数为 G(s)H(s)=K*/(s(s+2))，试判断点 s=-1+j 是否为根轨迹上的点；若是，求该点对应的 K*。',
+        citations: [{ kind: 'pdf', label: 'pdf:p4', page: 4, confidence: 'high' }],
       }).hasFigure,
     ).toBe(false);
 
@@ -933,7 +940,7 @@ describe('v0.3.0 Core Engine: Diagrams, Solve Modes, Answer Key Backfill, Overri
       expect(okLlm.ok).toBe(true);
       expect(seenAuth).toBe('Bearer sk-real-secret-key-9999');
 
-      // VLM sends 1x1 PNG image_url and checks pdftoppmAvailable boolean
+      // VLM sends >=32x32 PNG image_url (compatible with Qwen-VL min dimension rules) and checks pdftoppmAvailable boolean
       const okVlm = await testModelConnection({
         target: 'vlm',
         draft: { apiKey: '' },
@@ -941,7 +948,10 @@ describe('v0.3.0 Core Engine: Diagrams, Solve Modes, Answer Key Backfill, Overri
       });
       expect(okVlm.ok).toBe(true);
       expect(typeof okVlm.pdftoppmAvailable).toBe('boolean');
-      expect(JSON.stringify(seenBody)).toContain(MINIMAL_1X1_PNG_BASE64);
+      expect(JSON.stringify(seenBody)).toContain(MINIMAL_VLM_PING_PNG_BASE64);
+      const pingPng = Buffer.from(MINIMAL_VLM_PING_PNG_BASE64, 'base64');
+      expect(pingPng.readUInt32BE(16)).toBeGreaterThanOrEqual(32);
+      expect(pingPng.readUInt32BE(20)).toBeGreaterThanOrEqual(32);
 
       // 401 / 402 / 404 / network hints
       for (const [status, expectedKw] of [
@@ -1688,5 +1698,51 @@ describe('v0.3.0 Core Engine: Diagrams, Solve Modes, Answer Key Backfill, Overri
 
     const impCon = await storeA.importRawFileFromPath(rawCid, 'CON.pdf', tmpFile1, { move: false });
     expect(impCon.relativePath).toBe('raw/_CON.pdf');
+  });
+
+  it('generates problem-specific diagram in diagram_only mode while preserving official/user-edited answer untouched', async () => {
+    const dir = await mkTmp();
+    const svc = new CourseNotesService({ dataDir: path.join(dir, 'data') });
+    const pdfBuf = buildSyntheticPdf({
+      title: '单题补图测试',
+      pages: [
+        {
+          lines: [
+            { text: '第一章 根轨迹', size: 15, bold: true },
+            {
+              text: '设开环传递函数 G(s)H(s) = K/(s(s+2))，判断 s=-1+j 是否在根轨迹上。',
+              size: 11,
+            },
+          ],
+        },
+      ],
+    });
+    const created = await svc.createCourse({
+      title: '解析补图测试课',
+      files: [{ name: 'ch1.pdf', buffer: pdfBuf }],
+    });
+    await svc.ingestCourse(created.id);
+    await svc.startBuildJob(created.id, { mode: 'full', useMock: true, awaitCompletion: true });
+
+    const beforeList = await svc.getCourseQuestions(created.id);
+    const target = beforeList[0]!;
+    // Mark as user_edited first to confirm diagram_only never downgrades user_edited/official answer
+    await svc.updateQuestionOverride(created.id, target.id, {
+      answer: '在根轨迹上，K*=2',
+      explanation: '相角条件：-135°-45°=-180°，幅值条件：K*=|s||s+2|=2。',
+    });
+
+    const diagRes = await svc.solveQuestion(created.id, target.id, {
+      mode: 'diagram_only',
+      useMock: true,
+    });
+    expect(diagRes.question.answer).toBe('在根轨迹上，K*=2');
+    expect(diagRes.question.explanation).toBe(
+      '相角条件：-135°-45°=-180°，幅值条件：K*=|s||s+2|=2。',
+    );
+    expect(diagRes.question.answerStatus).toBe('user_edited');
+    expect(diagRes.question.answerInferred).toBe(false);
+    expect(diagRes.question.diagram?.kind).toBe('mermaid');
+    expect(diagRes.question.diagram?.code).toContain('flowchart');
   });
 });

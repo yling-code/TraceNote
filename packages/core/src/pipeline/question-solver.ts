@@ -3,6 +3,7 @@ import type { LLMProvider, VLMProvider } from '../providers/types.js';
 import { ValidationError } from '../storage/fs-store.js';
 import { DIAGRAM_PROMPT_GUIDANCE } from '../types/constants.js';
 import {
+  DiagramSchema,
   LLMSingleQuestionSolveOutputSchema,
   type Chapter,
   type Currency,
@@ -11,10 +12,10 @@ import {
   type QuestionSolvedBy,
   type UsageStats,
 } from '../types/schemas.js';
-import { detectFigureQuestion } from '../utils/diagram-utils.js';
+import { detectFigureQuestion, sanitizeDiagramSvg } from '../utils/diagram-utils.js';
 import { repairAndParseJson } from '../utils/json-repair.js';
 
-export type QuestionSolveMode = 'auto' | 'text' | 'vision';
+export type QuestionSolveMode = 'auto' | 'text' | 'vision' | 'diagram_only';
 
 export interface PdfPageRenderTarget {
   pdfPath: string;
@@ -61,6 +62,34 @@ const TEXT_SOLVE_SYSTEM_PROMPT = [
   '4. JSON 键：{"answer":"最终答案","explanation":"完整解析","diagram":{"kind":"mermaid"|"svg","code":"...","caption":"..."}}（diagram 为可选字段）。',
   `5. ${DIAGRAM_PROMPT_GUIDANCE}`,
 ].join('\n');
+
+const DIAGRAM_ONLY_SYSTEM_PROMPT = [
+  '你是严谨的全学科数图结合教学可视化专家。请仅针对给定的一道题目及其已有答案/解析，绘制一张「直击本题几何/结构/原理的清晰示意图」，仅输出完整合法 JSON。',
+  '1. 严禁修改或复述整段文字解析，只输出：{"diagram":{"kind":"svg"|"mermaid","code":"...","caption":"简短中文图题"}}。',
+  '2. 选型原则（全学科通用）：',
+  '   - 凡涉及坐标平面、数轴区间、函数图像、几何图形、复平面零极点/根轨迹/相角矢量、频域折线、受力分析、供需曲线、波形图等「几何/数学/物理/工程」题目，**优先输出自包含纯几何 SVG**：必须带 viewBox="0 0 560 320"（或合理比例）、清晰坐标轴与箭头、标出本题核心点/坐标/角度/区间/数值标签（font-size="12"~14"），主线用 #155E5F、重点标注用 #D97706 或 #DC2626、文字与轴用 #141920（暗色模式自动反色适配），严禁 <script> / <foreignObject> / 事件属性 / 外部 URL；',
+  '   - 凡涉及算法流程、数据结构树/图、状态转移、网络协议时序、系统框图、概念推导逻辑链的题目，**输出标准 Mermaid**（flowchart TD/LR、stateDiagram-v2、sequenceDiagram 等），节点文字简洁无未转义特殊括号。',
+  '3. 图中数值、零极点、坐标、方向与结论必须与题目及已有答案 100% 一致，绝不凭空编造冲突数据；严禁输出 ASCII 字符画。',
+].join('\n');
+
+function extractValidatedDiagram(rawObj: unknown): Diagram {
+  const candidate =
+    rawObj && typeof rawObj === 'object' && 'diagram' in rawObj
+      ? (rawObj as { diagram?: unknown }).diagram
+      : rawObj;
+  const parsed = DiagramSchema.parse(candidate);
+  if (parsed.kind === 'svg') {
+    const clean = sanitizeDiagramSvg(parsed.code);
+    if (!clean) {
+      throw new Error('生成的 SVG 示意图未通过安全白名单校验或结构不完整');
+    }
+    return { ...parsed, code: clean };
+  }
+  if (!parsed.code.trim()) {
+    throw new Error('生成的 Mermaid 示意图代码为空');
+  }
+  return parsed;
+}
 
 const EXPLICIT_ANSWER_INLINE_RE =
   /^(?:[-*•>\s]*)(?:\*{1,2})?(?:【\s*(?:最终答案|参考答案|正确答案|标准答案|答案|答)\s*】|(?:最终答案|参考答案|正确答案|标准答案|答案|答)|(?:Final\s+)?Answer)(?:\*{1,2})?\s*[:：]\s*(.+)$/i;
@@ -197,6 +226,94 @@ export async function solveSingleQuestion(
   params: SolveSingleQuestionParams,
 ): Promise<SolveSingleQuestionResult> {
   const requestedMode: QuestionSolveMode = params.mode ?? 'auto';
+
+  // Dedicated diagram-only synthesis: keeps existing answer/explanation untouched and draws one problem-specific visual diagram
+  if (requestedMode === 'diagram_only') {
+    if (!params.llm) {
+      throw new ValidationError('尚未配置文本 LLM API Key，请先在设置页配置模型后再生成解析图。');
+    }
+    const promptLines = [
+      `# 为单道题目绘制「数图结合」解析示意图${params.chapter?.title ? `（${params.chapter.title}）` : ''}`,
+    ];
+    if (params.question.sourceNumber) promptLines.push(`题号：${params.question.sourceNumber}`);
+    promptLines.push(`题型：${params.question.type}`);
+    promptLines.push(`题干：\n${params.question.stem}`);
+    if (params.question.options?.length) {
+      promptLines.push(`选项：\n${params.question.options.join('\n')}`);
+    }
+    if (params.question.answer?.trim()) {
+      promptLines.push(`已有答案：\n${params.question.answer.trim()}`);
+    }
+    if (params.question.explanation?.trim()) {
+      promptLines.push(`已有解析：\n${params.question.explanation.trim().slice(0, 3000)}`);
+    }
+    promptLines.push(
+      '\n请严格依据上述题目与答案，绘制一张最直观的专属解析示意图（SVG 或 Mermaid），并仅输出合法 JSON：{"diagram":{"kind":"svg"|"mermaid","code":"...","caption":"..."}}。',
+    );
+    const basePrompt = promptLines.join('\n');
+
+    let totalIn = 0;
+    let totalOut = 0;
+    let totalCost = 0;
+    let currency: Currency = 'CNY';
+    let lastError: unknown;
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const userPrompt =
+        attempt === 1
+          ? basePrompt
+          : `${basePrompt}\n\n[重试提示] 上次示意图校验失败（${String(lastError)}），请输出简洁完整、闭合合法的 SVG（带 viewBox，无 script/foreignObject）或 Mermaid JSON。`;
+      const res = await params.llm.completeJson({
+        systemPrompt: DIAGRAM_ONLY_SYSTEM_PROMPT,
+        userPrompt,
+        jsonMode: params.jsonMode ?? 'json_object',
+        maxOutputTokens: Math.min(params.maxOutputTokens ?? 6144, 6144),
+        signal: params.signal,
+        meta: {
+          courseId: params.courseId,
+          chapterId: params.question.chapterId,
+          chapterTitle: params.chapter?.title ?? params.question.chapterId,
+          hasAlignment: false,
+          pdfRefs: [],
+          transcriptRefs: [],
+          textRefs: [],
+          taskKind: 'solve_question',
+          unitKey: `diagram:${params.question.id}`,
+        },
+      });
+      totalIn += res.inputTokens;
+      totalOut += res.outputTokens;
+      totalCost = Math.round((totalCost + res.estimatedCost) * 10000) / 10000;
+      currency = res.currency;
+
+      if (res.finishReason === 'length') {
+        lastError = new Error('示意图生成触发输出长度截断 (finish_reason=length)');
+        continue;
+      }
+
+      try {
+        const diagram = extractValidatedDiagram(repairAndParseJson(res.content));
+        return {
+          answer: params.question.answer,
+          explanation: params.question.explanation,
+          diagram,
+          solvedBy: 'text',
+          model: res.model,
+          usage: {
+            inputTokens: totalIn,
+            outputTokens: totalOut,
+            estimatedCost: totalCost,
+            currency,
+            attempts: attempt,
+          },
+        };
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    throw new Error(`解析示意图生成失败：${String(lastError)}`);
+  }
+
   const includeDiagram = params.includeDiagram !== false;
   const figInfo = detectFigureQuestion(params.question);
 

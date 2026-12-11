@@ -21,9 +21,17 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
     } catch {
       /* allow empty body with default mode='auto' */
     }
-    if (body.mode && body.mode !== 'auto' && body.mode !== 'text' && body.mode !== 'vision') {
+    if (
+      body.mode &&
+      body.mode !== 'auto' &&
+      body.mode !== 'text' &&
+      body.mode !== 'vision' &&
+      body.mode !== 'diagram_only'
+    ) {
       return NextResponse.json(
-        { error: `无效求解模式：${String(body.mode)}（允许值：auto | text | vision）` },
+        {
+          error: `无效求解模式：${String(body.mode)}（允许值：auto | text | vision | diagram_only）`,
+        },
         { status: 400 },
       );
     }

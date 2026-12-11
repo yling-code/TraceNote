@@ -1558,6 +1558,18 @@ export class CourseNotesService {
 
     await this.store.mutateQuestionOverrides(courseId, (ovMap) => {
       const prev = ovMap[question.id];
+      if (options.mode === 'diagram_only') {
+        // Preserve existing official / user_edited / inferred answer & explanation 100% untouched; attach diagram only.
+        ovMap[question.id] = {
+          ...prev,
+          questionId: question.id,
+          chapterId: question.chapterId,
+          dedupeHash: question.dedupeHash,
+          ...(solved.diagram ? { diagram: solved.diagram } : {}),
+          updatedAt: new Date().toISOString(),
+        };
+        return;
+      }
       ovMap[question.id] = {
         ...prev,
         questionId: question.id,

@@ -3,9 +3,13 @@ import { resolveEffectiveVlm } from '../storage/config-store.js';
 import { PDFTOPPM_MISSING_HINT } from '../types/constants.js';
 import type { AppConfig, ProviderConfig } from '../types/schemas.js';
 
-/** Minimal valid 1x1 white PNG (68 bytes) for lightweight VLM vision connectivity ping. */
+/** Minimal valid 1x1 white PNG (68 bytes) retained for backward-compatible exports/tests. */
 export const MINIMAL_1X1_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+/** Minimal valid 32x32 white PNG (95 bytes) compatible with VLMs enforcing min image dimensions (e.g. Qwen-VL >10px / 28px patches). */
+export const MINIMAL_VLM_PING_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJklEQVR4nO3NMQ0AAAwDoPo33arYsQQMkB6LQCAQCAQCgUAg+BIMi1X0pjxKe0gAAAAASUVORK5CYII=';
 
 export interface ModelConnectionTestInput {
   target: 'llm' | 'vlm';
@@ -174,7 +178,7 @@ export async function testModelConnection(
                 { type: 'text', text: 'Reply OK.' },
                 {
                   type: 'image_url',
-                  image_url: { url: `data:image/png;base64,${MINIMAL_1X1_PNG_BASE64}` },
+                  image_url: { url: `data:image/png;base64,${MINIMAL_VLM_PING_PNG_BASE64}` },
                 },
               ],
             },

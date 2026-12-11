@@ -257,7 +257,9 @@ export function QuizPanel({
   const [answerPdfExpanded, setAnswerPdfExpanded] = useState<Record<string, boolean>>({});
 
   // Single-question on-demand AI solving states
-  const [solvingMap, setSolvingMap] = useState<Record<string, 'text' | 'vision'>>({});
+  const [solvingMap, setSolvingMap] = useState<Record<string, 'text' | 'vision' | 'diagram_only'>>(
+    {},
+  );
   const [solveErrors, setSolveErrors] = useState<
     Record<string, { message: string; offerTextFallback: boolean }>
   >({});
@@ -557,7 +559,7 @@ export function QuizPanel({
 
   const canMutateQuestions = !readOnlyDemo && !isDemo;
 
-  const handleSolveQuestion = async (q: Question, mode: 'text' | 'vision') => {
+  const handleSolveQuestion = async (q: Question, mode: 'text' | 'vision' | 'diagram_only') => {
     if (!canMutateQuestions || solvingMap[q.id]) return;
     setSolvingMap((prev) => ({ ...prev, [q.id]: mode }));
     setSolveErrors((prev) => {
@@ -1153,23 +1155,24 @@ export function QuizPanel({
             isEditing ||
             Boolean(revealed[q.id]) ||
             (q.type === 'choice' && Boolean(picked));
-          const chTitle = chapters.find((c) => c.id === q.chapterId)?.title;
+          const chObj = chapters.find((c) => c.id === q.chapterId);
+          const chTitle = chObj?.title;
+          const isExerciseChapter = chObj?.kind === 'exercise';
           const masteryEntry = resolveQuestionMastery(q, masteryMap, hashIndex);
           const currentStatus = masteryEntry?.status;
           const choiceAnsweredWrong =
             hasAnswerText && q.type === 'choice' && Boolean(picked) && !isRight(q, picked);
 
-          const figInfo = detectFigureQuestion(q);
+          const rawFigInfo = detectFigureQuestion(q);
+          const figInfo = isExerciseChapter
+            ? rawFigInfo
+            : { hasFigure: false, pdfCitation: rawFigInfo.pdfCitation };
           const { questionPdf, answerKeyPdfs } = resolveQuestionPdfTargets(q, chapters, sources);
 
-          const isStemPdfOpen =
-            stemPdfExpanded[q.id] !== undefined
-              ? stemPdfExpanded[q.id]!
-              : Boolean(figInfo.hasFigure && questionPdf);
-
-          const defaultAnsPdfOpen = answerMentionsFigure(q);
-          const isAnsPdfOpen =
-            answerPdfExpanded[q.id] !== undefined ? answerPdfExpanded[q.id]! : defaultAnsPdfOpen;
+          // Always keep original textbook & answer-key PDF previews collapsed by default
+          // so the quiz list stays uncluttered and never spoils lecture pages before answering.
+          const isStemPdfOpen = Boolean(stemPdfExpanded[q.id]);
+          const isAnsPdfOpen = Boolean(answerPdfExpanded[q.id]);
 
           const solvingMode = solvingMap[q.id];
           const solveErr = solveErrors[q.id];
@@ -1229,7 +1232,7 @@ export function QuizPanel({
                 <MathText text={q.stem} />
               </div>
 
-              {/* Inline Original Book Figure / Page Preview */}
+              {/* Inline Original Book Figure / Page Preview (collapsed by default; exercise chapters & on-demand only) */}
               {questionPdf &&
                 (isStemPdfOpen ? (
                   <PdfPageInlinePreview
@@ -1239,14 +1242,16 @@ export function QuizPanel({
                     title={
                       figInfo.hasFigure
                         ? `原书题图预览 · 第 ${questionPdf.page} 页`
-                        : `原书第 ${questionPdf.page} 页`
+                        : isExerciseChapter
+                          ? `原书习题页 · 第 ${questionPdf.page} 页`
+                          : `原书讲义参考 · 第 ${questionPdf.page} 页`
                     }
                     badgeText={questionPdf.sourceName}
                     onJumpToReader={() => onJump(questionPdf.citation)}
                     onCollapse={() => setStemPdfExpanded((prev) => ({ ...prev, [q.id]: false }))}
                     testId="quiz-stem-pdf-preview"
                   />
-                ) : (
+                ) : isExerciseChapter || revealed ? (
                   <div className="row no-print" style={{ gap: 8 }}>
                     <button
                       type="button"
@@ -1259,7 +1264,9 @@ export function QuizPanel({
                       <span>
                         {figInfo.hasFigure
                           ? `展开原书题图（p.${questionPdf.page}）`
-                          : `展开原书 p.${questionPdf.page}`}
+                          : isExerciseChapter
+                            ? `展开原书 p.${questionPdf.page}`
+                            : `查看原书讲义 p.${questionPdf.page}`}
                       </span>
                     </button>
                     {figInfo.hasFigure && (
@@ -1274,7 +1281,7 @@ export function QuizPanel({
                       </button>
                     )}
                   </div>
-                ))}
+                ) : null)}
 
               {q.type === 'choice' && q.options?.length ? (
                 <div className="stack" style={{ gap: 7 }}>
@@ -1493,6 +1500,21 @@ export function QuizPanel({
 
                             {canMutateQuestions && (
                               <div className="row no-print" style={{ gap: 6 }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                  disabled={Boolean(solvingMode)}
+                                  onClick={() => handleSolveQuestion(q, 'diagram_only')}
+                                  data-testid="quiz-diagram-only-btn"
+                                  title="保留当前答案与解析不变，仅针对本题绘制专属数图结合示意图"
+                                >
+                                  {solvingMode === 'diagram_only'
+                                    ? '绘图中…'
+                                    : q.diagram
+                                      ? '重画解析图'
+                                      : '补画解析图'}
+                                </button>
                                 {canVisionSolve && (
                                   <button
                                     type="button"
