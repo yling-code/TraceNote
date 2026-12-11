@@ -471,17 +471,104 @@ export const AnkiCardSchema = z.object({
   dedupeHash: z.string(),
 });
 
-const Refs = z.array(z.string()).default([]);
+function coerceStringValue(val: unknown): unknown {
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (Array.isArray(val)) {
+    return val
+      .map((item) =>
+        typeof item === 'string' || typeof item === 'number' ? String(item).trim() : '',
+      )
+      .filter(Boolean)
+      .join('；');
+  }
+  if (val && typeof val === 'object') {
+    return Object.entries(val as Record<string, unknown>)
+      .map(([k, v]) => (v !== undefined && v !== null ? `${k}: ${String(v).trim()}` : ''))
+      .filter(Boolean)
+      .join('；');
+  }
+  return val;
+}
+
+function coerceScalarToString(val: unknown): unknown {
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  return val;
+}
+
+function coerceOptionalString(val: unknown): unknown {
+  if (val === undefined || val === null) return undefined;
+  return coerceScalarToString(val);
+}
+
+function coerceLinesToArray(val: unknown): unknown {
+  if (Array.isArray(val)) {
+    return val
+      .map((item) =>
+        typeof item === 'string'
+          ? item.trim()
+          : typeof item === 'number' || typeof item === 'boolean'
+            ? String(item)
+            : '',
+      )
+      .filter(Boolean);
+  }
+  if (typeof val === 'string') {
+    return val
+      .split(/\r?\n+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return val;
+}
+
+function coerceTokensToArray(val: unknown): unknown {
+  if (Array.isArray(val)) {
+    return val
+      .map((item) =>
+        typeof item === 'string' || typeof item === 'number' ? String(item).trim() : '',
+      )
+      .filter(Boolean);
+  }
+  if (typeof val === 'string') {
+    return val
+      .split(/[\s,，、;；]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return val;
+}
+
+const Refs = z
+  .preprocess(
+    (v) => (v === undefined || v === null ? [] : coerceTokensToArray(v)),
+    z.array(z.string().min(1)),
+  )
+  .default([]);
+
+const LLMFormulaItemSchema = z.object({
+  name: z.string().min(1),
+  latex: z.string().min(1),
+  variables: z
+    .preprocess((v) => (v === undefined || v === null ? '' : coerceStringValue(v)), z.string())
+    .default(''),
+  conditions: z.preprocess(coerceOptionalString, z.string().optional()),
+  refs: Refs,
+});
+
 const LLMQuestionItemSchema = z
   .object({
-    sourceNumber: z.string().optional(),
+    sourceNumber: z.preprocess(coerceOptionalString, z.string().optional()),
     answerInferred: z.boolean().optional(),
     type: QuestionTypeSchema,
     difficulty: DifficultyLevelSchema.default('medium'),
     stem: z.string().min(1),
-    options: z.array(z.string()).optional(),
-    answer: z.string().min(1),
-    explanation: z.string().min(1),
+    options: z.preprocess(
+      (v) => (v === undefined || v === null ? undefined : coerceLinesToArray(v)),
+      z.array(z.string().min(1)).optional(),
+    ),
+    answer: z.preprocess(coerceScalarToString, z.string().min(1)),
+    explanation: z.preprocess(coerceStringValue, z.string().min(1)),
     refs: Refs,
   })
   .superRefine((q, ctx) => {
@@ -506,15 +593,7 @@ export const LLMChapterOutputSchema = z.object({
       .transform((a) => a.slice(0, 4)),
   }),
   formulas: z
-    .array(
-      z.object({
-        name: z.string().min(1),
-        latex: z.string().min(1),
-        variables: z.string().default(''),
-        conditions: z.string().optional(),
-        refs: Refs,
-      }),
-    )
+    .array(LLMFormulaItemSchema)
     .default([])
     .transform((a) => a.slice(0, 8)),
   full: z.object({
@@ -526,7 +605,7 @@ export const LLMChapterOutputSchema = z.object({
       .array(
         z.object({
           title: z.string().min(1),
-          steps: z.array(z.string().min(1)).min(1),
+          steps: z.preprocess(coerceLinesToArray, z.array(z.string().min(1)).min(1)),
           refs: Refs,
         }),
       )
@@ -560,25 +639,20 @@ export const LLMExerciseBatchOutputSchema = z.object({
   answerEntries: z
     .array(
       z.object({
-        sourceNumber: z.string().min(1),
-        answer: z.string().min(1),
+        sourceNumber: z.preprocess(coerceScalarToString, z.string().min(1)),
+        answer: z.preprocess(coerceScalarToString, z.string().min(1)),
         refs: Refs,
       }),
     )
     .default([]),
-  questionTypes: z.array(z.string().min(1)).default([]),
+  questionTypes: z
+    .preprocess(
+      (v) => (v === undefined || v === null ? [] : coerceTokensToArray(v)),
+      z.array(z.string().min(1)),
+    )
+    .default([]),
   pitfalls: z.array(z.object({ text: z.string().min(1), refs: Refs })).default([]),
-  formulas: z
-    .array(
-      z.object({
-        name: z.string().min(1),
-        latex: z.string().min(1),
-        variables: z.string().default(''),
-        conditions: z.string().optional(),
-        refs: Refs,
-      }),
-    )
-    .default([]),
+  formulas: z.array(LLMFormulaItemSchema).default([]),
 });
 
 export const LLMMoreQuestionsOutputSchema = z.object({

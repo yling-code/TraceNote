@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   deduplicateQuestions,
   generateChapterArtifacts,
+  LLMExerciseBatchOutputSchema,
   type Chapter,
   type LLMProvider,
   type Question,
@@ -202,6 +203,118 @@ describe('Single-call structured 3-tier generator & citation verification', () =
     });
     expect(calls).toBe(2);
     expect(res.notes.summary.overview).toBe('完整概览');
+  });
+
+  it('tolerates string steps/options/refs, numeric answers, and null optional fields without wasting retries', async () => {
+    const { source, chapter, segmentMap } = stubCtx();
+    let calls = 0;
+    const quirkyLlm: LLMProvider = {
+      modelName: 'test-quirky',
+      async completeJson() {
+        calls++;
+        return {
+          model: 'test-quirky',
+          finishReason: 'stop',
+          inputTokens: 300,
+          outputTokens: 500,
+          estimatedCost: 0.004,
+          currency: 'CNY',
+          content: JSON.stringify({
+            summary: {
+              overview: '系统数学模型概览',
+              keyTakeaways: [{ text: '拉氏变换化微分为代数', refs: 'P1, P2' }],
+              examFocus: [{ text: '传递函数定义', refs: null }],
+            },
+            formulas: [
+              {
+                name: '传递函数',
+                latex: 'G(s)=\\frac{C(s)}{R(s)}',
+                variables: { C: '输出拉氏变换', R: '输入拉氏变换' },
+                conditions: null,
+                refs: 'P2',
+              },
+            ],
+            full: {
+              concepts: [
+                {
+                  title: '传递函数',
+                  explanation: '零初始条件下输出与输入拉氏变换之比',
+                  refs: 'P1',
+                },
+              ],
+              derivations: [
+                {
+                  title: '二阶系统传递函数推导',
+                  steps: '1. 列写微分方程\n2. 零初始条件下取拉氏变换\n3. 整理得到 G(s)',
+                  refs: 'P2',
+                },
+              ],
+              examples: [],
+              pitfalls: [{ text: '必须满足零初始条件', refs: ['P1'] }],
+            },
+            supplements: [],
+            questions: [
+              {
+                sourceNumber: 1,
+                type: 'choice',
+                difficulty: 'easy',
+                stem: '传递函数的前提条件是？',
+                options: 'A. 零初始条件\nB. 非线性时变',
+                answer: 'A',
+                explanation: '线性定常系统在零初始条件下定义',
+                refs: 'P1',
+              },
+              {
+                sourceNumber: 2,
+                type: 'calculation',
+                difficulty: 'medium',
+                stem: '零输入时系统稳态输出为？',
+                options: null,
+                answer: 0,
+                explanation: ['输入为零', '线性系统零初始响应为零'],
+                refs: 'P2',
+              },
+            ],
+          }),
+        };
+      },
+    };
+
+    const res = await generateChapterArtifacts({
+      courseId: 'crs_1',
+      chapter,
+      modality: 'pdf_only',
+      pureTextMode: false,
+      sources: [source],
+      segmentMap,
+      llm: quirkyLlm,
+      jsonMode: 'json_object',
+      maxOutputTokens: 6144,
+      inputHash: 'h3',
+    });
+
+    expect(calls).toBe(1);
+    expect(res.notes.full.derivations[0]?.steps).toEqual([
+      '1. 列写微分方程',
+      '2. 零初始条件下取拉氏变换',
+      '3. 整理得到 G(s)',
+    ]);
+    expect(res.notes.formulas[0]?.variables).toBe('C: 输出拉氏变换；R: 输入拉氏变换');
+    expect(res.notes.formulas[0]?.conditions).toBeUndefined();
+    expect(res.questionsArtifact.questions[0]?.options).toEqual(['A. 零初始条件', 'B. 非线性时变']);
+    expect(res.questionsArtifact.questions[0]?.sourceNumber).toBe('1');
+    expect(res.questionsArtifact.questions[1]?.answer).toBe('0');
+    expect(res.questionsArtifact.questions[1]?.options).toBeUndefined();
+
+    const batch = LLMExerciseBatchOutputSchema.parse({
+      questions: [],
+      answerEntries: [{ sourceNumber: 3, answer: 42, refs: 'P2' }],
+      questionTypes: '选择题、计算题',
+      pitfalls: [],
+      formulas: [],
+    });
+    expect(batch.answerEntries[0]).toEqual({ sourceNumber: '3', answer: '42', refs: ['P2'] });
+    expect(batch.questionTypes).toEqual(['选择题', '计算题']);
   });
 });
 
