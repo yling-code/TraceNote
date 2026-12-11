@@ -10,6 +10,7 @@ import {
   buildSyntheticPdf,
   classifySourceExercisePages,
   computeQuestionDedupeHash,
+  createProviders,
   deduplicateQuestions,
   extractExerciseBatch,
   mergeExerciseBatchQuestions,
@@ -1203,5 +1204,47 @@ describe('Exercise Workbook Mode: Auto-Detection, Manual Override, 2-Page Batchi
     } finally {
       globalThis.fetch = origFetch;
     }
+
+    // createProviders exposes vlmConcurrency matching configured concurrency (1..6) for parallel VLM scanning
+    const bundle = createProviders({
+      llm: {
+        preset: 'custom',
+        baseUrl: 'http://127.0.0.1:9999/v1',
+        apiKey: 'sk-llm',
+        model: 'deepseek-fast',
+        supportsVision: false,
+        jsonMode: 'json_object',
+        maxOutputTokens: 6144,
+        timeoutMs: 90_000,
+        concurrency: 5,
+        pricing: {
+          inputPerMTok: 2,
+          outputPerMTok: 8,
+          imagePerPage: 0,
+          currency: 'CNY',
+          charsPerToken: 1.6,
+        },
+      },
+      vlm: {
+        preset: 'qwen',
+        baseUrl: 'http://127.0.0.1:9999/v1',
+        apiKey: 'sk-vlm',
+        model: 'qwen3-vl-plus',
+        supportsVision: true,
+        jsonMode: 'json_object',
+        maxOutputTokens: 6144,
+        timeoutMs: 90_000,
+        concurrency: 2,
+        pricing: {
+          inputPerMTok: 3,
+          outputPerMTok: 9,
+          imagePerPage: 0.015,
+          currency: 'CNY',
+          charsPerToken: 1.6,
+        },
+      },
+    });
+    expect(bundle.concurrency).toBe(5);
+    expect(bundle.vlmConcurrency).toBe(5);
   });
 });

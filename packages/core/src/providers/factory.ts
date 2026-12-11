@@ -8,6 +8,7 @@ export interface ProviderBundle {
   llm: LLMProvider;
   vlm: VLMProvider | null;
   concurrency: number;
+  vlmConcurrency: number;
   jsonMode: 'json_object' | 'prompt_only';
   maxOutputTokens: number;
 }
@@ -28,6 +29,7 @@ export function createProviders(
       llm: mock,
       vlm: enableVlm ? mock : null,
       concurrency: 1,
+      vlmConcurrency: 1,
       jsonMode: 'json_object',
       maxOutputTokens: 6144,
     };
@@ -47,6 +49,7 @@ export function createProviders(
     llm,
     vlm,
     concurrency: llmCfg.concurrency,
+    vlmConcurrency: vlmCfg ? Math.min(6, Math.max(1, vlmCfg.concurrency, llmCfg.concurrency)) : 1,
     jsonMode: llmCfg.jsonMode,
     maxOutputTokens: llmCfg.maxOutputTokens,
   };

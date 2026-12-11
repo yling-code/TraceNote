@@ -80,7 +80,12 @@ export function SettingsClient({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           llm: llm.apiKey.trim() ? llm : null,
-          vlm: vlmMode === 'none' ? null : vlmMode === 'same' ? 'same' : vlm,
+          vlm:
+            vlmMode === 'none'
+              ? null
+              : vlmMode === 'same'
+                ? 'same'
+                : { ...vlm, concurrency: llm.concurrency },
           pdftoppmPath: pdftoppmPath.trim(),
         } satisfies Partial<AppConfig>),
       });
@@ -324,7 +329,7 @@ export function SettingsClient({
                 </select>
               </div>
               <div className="field">
-                <label htmlFor="adv-conc">章节并发数 (1–6)</label>
+                <label htmlFor="adv-conc">并发数（识图与生成，1–6）</label>
                 <input
                   id="adv-conc"
                   className="input mono num"

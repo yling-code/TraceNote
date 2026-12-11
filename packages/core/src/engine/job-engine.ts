@@ -632,11 +632,22 @@ export class JobEngine {
         };
 
         let cachedCount = 0;
+        const pendingVlmTargets: typeof vlmTargets = [];
         for (const t of vlmTargets) {
+          const pageKey = `${t.sourceId}:${t.page}`;
+          const srcMeta = sourcesClone.find((s) => s.id === t.sourceId);
+          const pageMeta = srcMeta?.pages?.find((p) => p.page === t.page);
           const cached = await this.store.loadVlmPage(courseId, t.sourceId, t.page);
           if (cached?.inputHash === hashFor(t)) {
             cachedCount++;
-            vlmArtifactByKey.set(`${t.sourceId}:${t.page}`, cached);
+            vlmArtifactByKey.set(pageKey, cached);
+            vlmVerifiedPages.add(pageKey);
+            if (pageMeta) {
+              pageMeta.ocrStatus = 'vlm_done';
+              pageMeta.warning = undefined;
+            }
+          } else {
+            pendingVlmTargets.push(t);
           }
         }
         vlmSt.status = 'running';
@@ -644,29 +655,31 @@ export class JobEngine {
         vlmSt.completedUnits = Math.max(vlmSt.completedUnits, cachedCount);
         await save();
 
-        for (const t of vlmTargets) {
+        const vlmWorkerCount = Math.min(
+          Math.max(1, providers.vlmConcurrency),
+          Math.max(1, pendingVlmTargets.length),
+        );
+        if (pendingVlmTargets.length > 0) {
+          await log(
+            'info',
+            `开始 VLM 扫描识图：待识别 ${pendingVlmTargets.length} 页${cachedCount ? `（复用缓存 ${cachedCount} 页）` : ''}，并发 ${vlmWorkerCount}。`,
+            'vlm_ocr',
+          );
+        }
+
+        const runVlmTarget = async (t: (typeof vlmTargets)[number]) => {
           await checkCancel();
           const pageKey = `${t.sourceId}:${t.page}`;
           const unitKey = `vlm:${t.sourceId}:p${t.page}`;
           const srcMeta = sourcesClone.find((s) => s.id === t.sourceId);
           const pageMeta = srcMeta?.pages?.find((p) => p.page === t.page);
-          const cachedArt = vlmArtifactByKey.get(pageKey);
-
-          if (cachedArt) {
-            vlmVerifiedPages.add(pageKey);
-            if (pageMeta) {
-              pageMeta.ocrStatus = 'vlm_done';
-              pageMeta.warning = undefined;
-            }
-            continue;
-          }
 
           try {
             const png = await renderPdfPageToPng(t.pdfPath, t.page, {
               binaryPath: config.pdftoppmPath,
               signal: ctrl.signal,
             });
-            const ocr = await providers.vlm.ocrPage({
+            const ocr = await providers.vlm!.ocrPage({
               pngBuffer: png,
               page: t.page,
               sourceId: t.sourceId,
@@ -726,6 +739,24 @@ export class JobEngine {
             await log('warn', `VLM 失败 ${unitKey}（${reason}）：${msg}`, 'vlm_ocr');
           }
           await save();
+        };
+
+        let vlmCursor = 0;
+        const vlmWorker = async () => {
+          while (vlmCursor < pendingVlmTargets.length) {
+            await checkCancel();
+            const target = pendingVlmTargets[vlmCursor++];
+            if (target) await runVlmTarget(target);
+          }
+        };
+        const vlmSettled = await Promise.allSettled(
+          Array.from({ length: vlmWorkerCount }, vlmWorker),
+        );
+        if (
+          (await isCancelled()) ||
+          vlmSettled.some((r) => r.status === 'rejected' && r.reason instanceof JobCancelledError)
+        ) {
+          throw new JobCancelledError();
         }
 
         const vlmFails = job.failedUnits.filter((u) => u.stage === 'vlm_ocr');
