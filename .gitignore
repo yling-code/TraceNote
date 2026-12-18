@@ -6,6 +6,8 @@ packages/web/next-env.d.ts
 coverage/
 data/
 data-*/
+playwright-report/
+test-results/
 .env
 .env.local
 *.log

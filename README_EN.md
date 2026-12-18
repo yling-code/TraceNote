@@ -18,24 +18,26 @@
 
 ## Screenshots
 
-| Split Traceable Reader (Click Citations to Jump to PDF Page) | Dark Graphite Theme · Built-In 3D Focus Flashcard Studio |
+![TraceNote v0.4.0 Walkthrough: SM-2 Due Review → Reader pdf:p2 Jump → Book Exercise Preview & Mistake Queue → Dark 3D Flashcard Flip](./docs/screenshots/demo-walkthrough.gif)
+
+| Split Traceable Reader (KaTeX Formulas + Click Citations to Jump to PDF Page) | Dark Graphite Theme · Built-In 3D Focus Flashcard Studio & Dual Export |
 | :---: | :---: |
 | ![Three-Layer Reader and PDF Jump](./docs/screenshots/02-reader-pdf-jump.png) | ![Dark Theme 3D Focus Flashcard Studio](./docs/screenshots/06b-dark-anki-studio.png) |
 
 <details>
-<summary>Show more screenshots (Course Workbench / 3-State Mastery Quiz / Light Flashcards / Scanned Page Override / Import Estimator / Settings)</summary>
+<summary>Show more v0.4.0 HD screenshots (Workbench Due Review / Quiz & AI Tutor / Light Flashcards / Scanned Page Paste / Import Estimator / Settings & Updates)</summary>
 
-| Course Workbench | Quiz Practice with 3-State Mastery & Mistake Filter |
+| Course Workbench (SM-2 Due Badges + `.tracenote.zip` Bundle Import) | Quiz & Mistake Queue (Book/AI Split · Diagrams · 3-State Mastery · AI Tutor) |
 | :---: | :---: |
-| ![TraceNote Course Workbench](./docs/screenshots/01-home-demo.png) | ![Chapter Quiz Page](./docs/screenshots/04-quiz-page.png) |
+| ![TraceNote Course Workbench](./docs/screenshots/01-home-demo.png) | ![Chapter Quiz, Visual Diagram and AI Tutor Drawer](./docs/screenshots/04-quiz-page.png) |
 
-| Light Mode 3D Flashcards (Filters + Anki / Excel Export) | Dark Theme Reader & Scanned Page Missing List / Manual Paste |
+| Light Mode 3D Flashcards (Filters + Anki CSV / Native Excel `.xlsx` Export) | Dark Graphite Reader & Scanned Page Missing List / Manual Paste |
 | :---: | :---: |
 | ![Light Anki 3D Flashcard Studio](./docs/screenshots/05-anki-csv-preview.png) | ![Dark Theme Reader and Scan Warning](./docs/screenshots/06-dark-theme-scan-warning.png) |
 
-| Exercise Mode Setup, Free Ingest Estimation & Build Progress | Model & Environment Settings |
+| Import Hub (Lecture / Exercise / Answer Book Modes + `.zip` Bundle + Estimator) | Settings (LLM / VLM Connection Test + v0.4.0 Version & Updates) |
 | :---: | :---: |
-| ![Import Estimate and Build Progress](./docs/screenshots/07-import-estimate-job.png) | ![Model and Environment Settings](./docs/screenshots/08-settings-advanced.png) |
+| ![Import Modes, Bundle Tab and Cost Estimator](./docs/screenshots/07-import-estimate-job.png) | ![Model Connection Test and v0.4.0 Update Checker](./docs/screenshots/08-settings-advanced.png) |
 
 </details>
 

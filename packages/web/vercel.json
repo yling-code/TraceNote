@@ -2,5 +2,19 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "nextjs",
   "installCommand": "pnpm install --frozen-lockfile",
-  "buildCommand": "pnpm --filter @course-notes/core build && pnpm --filter @course-notes/web build"
+  "buildCommand": "pnpm --filter @course-notes/core build && pnpm --filter @course-notes/web build",
+  "outputDirectory": ".next",
+  "headers": [
+    {
+      "source": "/pdfjs/(.*)\\.mjs",
+      "headers": [
+        { "key": "Content-Type", "value": "text/javascript; charset=utf-8" },
+        { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
+      ]
+    },
+    {
+      "source": "/pdfjs/cmaps/(.*)",
+      "headers": [{ "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }]
+    }
+  ]
 }

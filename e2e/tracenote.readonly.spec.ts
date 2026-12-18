@@ -1,0 +1,140 @@
+import { expect, test } from '@playwright/test';
+import { startIsolatedWebServer, type IsolatedServerHandle } from './helpers/isolated-server';
+import { attachErrorGuard } from './helpers/page-errors';
+
+const DEMO_COURSE_ID = 'crs_demo_calculus';
+const DEMO_COURSE_TITLE = '高等数学核心专题：微分中值定理与泰勒展开';
+
+let server: IsolatedServerHandle;
+
+test.describe('TraceNote v0.4.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=1)', () => {
+  test.beforeAll(async () => {
+    server = await startIsolatedWebServer({
+      preferredPort: 3101,
+      readOnlyDemo: true,
+    });
+  });
+
+  test.afterAll(async () => {
+    await server?.stop();
+  });
+
+  test('f) Full read-only demo flow: home, reader, localStorage SM-2 quiz, 3D flashcards, and /settings guard', async ({
+    page,
+    request,
+  }) => {
+    const errors = attachErrorGuard(page);
+
+    // 0. Static assets, pdf.js worker/cmaps, and demo seed health verification (Vercel parity)
+    const healthRes = await request.get(`${server.url}/api/health`);
+    expect(healthRes.status()).toBe(200);
+    const healthBody = (await healthRes.json()) as {
+      ok?: boolean;
+      readOnlyDemo?: boolean;
+      demoCourseId?: string;
+    };
+    expect(healthBody.ok).toBe(true);
+    expect(healthBody.readOnlyDemo).toBe(true);
+    expect(healthBody.demoCourseId).toBe(DEMO_COURSE_ID);
+
+    const workerRes = await request.get(`${server.url}/pdfjs/pdf.worker.min.mjs`);
+    expect(workerRes.status()).toBe(200);
+    expect(workerRes.headers()['content-type'] ?? '').toMatch(/javascript/i);
+
+    const cmapRes = await request.get(`${server.url}/pdfjs/cmaps/UniGB-UCS2-H.bcmap`);
+    expect(cmapRes.status()).toBe(200);
+
+    const iconRes = await request.get(`${server.url}/icon.png`);
+    expect(iconRes.status()).toBe(200);
+
+    // 1. Home workbench in read-only mode
+    await page.goto(server.url, { waitUntil: 'networkidle' });
+    await expect(page.locator('.notice-strip', { hasText: '在线只读演示' })).toBeVisible();
+    await expect(page.getByRole('link', { name: '在线只读演示 · GitHub' })).toBeVisible();
+    await expect(page.getByRole('link', { name: DEMO_COURSE_TITLE })).toBeVisible();
+    await expect(page.getByTestId('home-import-bundle-btn')).toHaveCount(0);
+
+    // 2. Reader: KaTeX + PDF jump
+    await page.getByTestId('open-demo-reader').click();
+    await expect(page).toHaveURL(new RegExp(`/courses/${DEMO_COURSE_ID}$`));
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.1 / 6');
+    await expect
+      .poll(async () =>
+        page
+          .locator('canvas.pdf-canvas')
+          .evaluate((c: HTMLCanvasElement) => c.width > 0 && c.height > 0),
+      )
+      .toBe(true);
+
+    await page.getByRole('tab', { name: /公式速查/ }).click();
+    await expect(page.locator('.notes-sheet .katex').first()).toBeVisible();
+    await expect(page.locator('.katex-error')).toHaveCount(0);
+
+    await page.locator('.notes-sheet button.cite-chip', { hasText: 'pdf:p2' }).first().click();
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.2 / 6');
+
+    // 3. Quiz: localStorage mastery + SM-2 due scheduling persistence
+    await page.getByRole('tab', { name: /刷题/ }).click();
+    const firstCard = page.getByTestId('quiz-question-card').first();
+    await expect(firstCard).toBeVisible();
+    await firstCard.locator('button.quiz-opt').first().click();
+    await firstCard.getByTestId('quiz-mastery-btn-wrong').click();
+    await expect(firstCard.getByTestId('quiz-mastery-btn-wrong')).toHaveClass(/is-wrong/);
+    await expect(page.getByTestId('quiz-filter-due-today').locator('.seg-count')).toHaveText('1');
+
+    // Verify localStorage entry exists and survives reload
+    const storedRaw = await page.evaluate(
+      (cid) => localStorage.getItem(`tracenote:mastery:v1:${cid}`),
+      DEMO_COURSE_ID,
+    );
+    expect(storedRaw).toBeTruthy();
+
+    await page.goto(`${server.url}/courses/${DEMO_COURSE_ID}?tab=quiz&filter=due_today`, {
+      waitUntil: 'networkidle',
+    });
+    await expect(page.getByTestId('quiz-question-card')).toHaveCount(1);
+
+    // Home page reflects localStorage due count
+    await page.goto(server.url, { waitUntil: 'networkidle' });
+    await expect(page.getByTestId('home-due-review-link')).toContainText('当前待复习 1 题');
+
+    // 4. 3D Flashcards: flip + localStorage mistake filter
+    await page.goto(`${server.url}/courses/${DEMO_COURSE_ID}?tab=anki`, {
+      waitUntil: 'networkidle',
+    });
+    const card3d = page.locator('.flashcard-3d');
+    await expect(card3d).toBeVisible();
+    await card3d.click();
+    await expect(card3d).toHaveClass(/is-flipped/);
+    await page.getByTestId('anki-filter-needs-review').click();
+    await expect(card3d).toBeVisible();
+    await expect(page.getByTestId('anki-download-btn')).toBeVisible();
+    await expect(page.getByTestId('excel-download-btn')).toBeVisible();
+
+    // 5. /settings shows read-only notice and never exposes API keys
+    await page.goto(`${server.url}/settings`, { waitUntil: 'networkidle' });
+    await expect(
+      page.getByRole('heading', { name: '在线只读演示模式不保存 API Key' }),
+    ).toBeVisible();
+    await expect(page.locator('input[type="password"]')).toHaveCount(0);
+
+    const cfgGet = await request.get(`${server.url}/api/config`);
+    expect(cfgGet.status()).toBe(200);
+    const cfgBody = (await cfgGet.json()) as {
+      readOnlyDemo?: boolean;
+      config?: { llm?: unknown; vlm?: unknown };
+    };
+    expect(cfgBody.readOnlyDemo).toBe(true);
+    expect(cfgBody.config?.llm).toBeNull();
+    expect(cfgBody.config?.vlm).toBeNull();
+
+    const cfgPut = await request.put(`${server.url}/api/config`, {
+      data: { llm: null },
+    });
+    expect(cfgPut.status()).toBe(403);
+    const putBody = (await cfgPut.json()) as { code?: string };
+    expect(putBody.code).toBe('READONLY_DEMO');
+
+    errors.assertNoErrors();
+  });
+});

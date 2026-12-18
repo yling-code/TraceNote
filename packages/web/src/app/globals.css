@@ -922,23 +922,23 @@ button.cite-chip:hover {
 /* ==================== DESKTOP SPLIT READER WORKSPACE ==================== */
 .reader-frame {
   display: grid;
-  grid-template-columns: 216px minmax(360px, 46%) minmax(380px, 1fr);
+  grid-template-columns: 208px minmax(360px, 42.5%) minmax(420px, 1fr);
   height: calc(100vh - 48px);
   overflow: hidden;
   background: var(--surface);
 }
 
 .reader-frame.toc-collapsed {
-  grid-template-columns: minmax(380px, 48%) minmax(400px, 1fr);
+  grid-template-columns: minmax(380px, 46%) minmax(420px, 1fr);
 }
 
 .pane-toolbar {
   height: 40px;
-  padding: 0 14px;
+  padding: 0 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   border-bottom: 1px solid var(--line);
   background: var(--surface);
   flex-shrink: 0;

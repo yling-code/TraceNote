@@ -18,24 +18,26 @@
 
 ## 界面速览
 
-| 三栏溯源阅读器（点击引用直达 PDF 物理页） | 暗色石墨夜读台 · 内置 3D 专注翻卡与双格式导出 |
+![溯记 TraceNote v0.4.0 核心闭环演示：首页待复习入口 → 阅读器点击 pdf:p2 跳页 → 原书习题展图与三态错题 → 暗色 3D 翻卡](./docs/screenshots/demo-walkthrough.gif)
+
+| 三栏溯源阅读器（KaTeX 公式速查 + 点击引用直达 PDF 物理页） | 暗色石墨夜读台 · 内置 3D 专注翻卡与 Anki / Excel 双导出 |
 | :---: | :---: |
 | ![三栏溯源阅读器与公式速查](./docs/screenshots/02-reader-pdf-jump.png) | ![暗色主题 3D 闪卡专注翻面](./docs/screenshots/06b-dark-anki-studio.png) |
 
 <details>
-<summary>展开查看更多界面截图（课程工作台 / 刷题错题本 / 亮色翻卡 / 扫描页补录 / 导入预估 / 设置页）</summary>
+<summary>展开查看更多 v0.4.0 高清界面截图（工作台待复习 / 刷题与追问 AI / 亮色翻卡 / 扫描页补录 / 导入预估 / 设置与更新检查）</summary>
 
-| 课程工作台 | 刷题三键（已掌握 / 再看一遍 / 不会）与错题筛选 |
+| 课程工作台（SM-2 待复习徽章 + `.tracenote.zip` 导入入口） | 刷题错题本（原书/AI 分离 · 数图解析 · 三态标记 · 追问 AI 助教） |
 | :---: | :---: |
-| ![溯记课程工作台](./docs/screenshots/01-home-demo.png) | ![按章刷题与三键错题页](./docs/screenshots/04-quiz-page.png) |
+| ![溯记课程工作台](./docs/screenshots/01-home-demo.png) | ![按章刷题、数图结合解析与追问 AI 抽屉](./docs/screenshots/04-quiz-page.png) |
 
-| 亮色模式 3D 翻卡（筛选 + Anki / Excel 导出） | 暗色阅读器与扫描缺失页清单 / 手动补录 |
+| 亮色模式 3D 翻卡（筛选 + Anki CSV / 原生 Excel `.xlsx` 导出） | 暗色石墨阅读器与扫描缺失页清单 / 手动补录 |
 | :---: | :---: |
 | ![亮色 Anki 闪卡工作台](./docs/screenshots/05-anki-csv-preview.png) | ![暗色主题阅读器与扫描页提示](./docs/screenshots/06-dark-theme-scan-warning.png) |
 
-| 习题模式配置、免费切章预估与构建进度 | 模型与运行环境设置 |
+| 导入页（讲义/习题/答案册模式 + 课程包导入 + 切章预估） | 设置页（LLM / VLM 测试连接 + v0.4.0 版本与更新） |
 | :---: | :---: |
-| ![导入习题模式预估与构建进度](./docs/screenshots/07-import-estimate-job.png) | ![模型与运行环境设置页](./docs/screenshots/08-settings-advanced.png) |
+| ![导入习题模式预估与课程包入口](./docs/screenshots/07-import-estimate-job.png) | ![模型测试连接与 v0.4.0 版本更新设置页](./docs/screenshots/08-settings-advanced.png) |
 
 </details>
 
