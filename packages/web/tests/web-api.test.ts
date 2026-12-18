@@ -1321,6 +1321,13 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
       expect(typeof failPing.pdftoppmAvailable).toBe('boolean');
     } finally {
       globalThis.fetch = origFetch;
+      await putConfig(
+        new Request('http://localhost/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ llm: null, vlm: null }),
+        }),
+      );
     }
 
     await deleteCourse(new Request(`http://localhost/api/courses/${cid}`, { method: 'DELETE' }), {
@@ -1446,6 +1453,13 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
       expect(evilFetched).toBe(false);
     } finally {
       globalThis.fetch = origFetch;
+      await putConfig(
+        new Request('http://127.0.0.1:3000/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ llm: null, vlm: null }),
+        }),
+      );
     }
 
     // 3. P1-4 & P3-4: True chunked streaming multipart parsing (19-byte chunks!) + skipped 0-byte file preserves fileConfigs index alignment + fields appearing after files
