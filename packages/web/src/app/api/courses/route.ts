@@ -12,9 +12,14 @@ export const dynamic = 'force-dynamic';
 
 export async function GET(): Promise<NextResponse> {
   try {
-    const all = await (await ensureBootstrapped()).listCourses();
-    const courses = isReadOnlyDemoMode() ? all.filter((c) => c.isDemo) : all;
-    return NextResponse.json({ courses });
+    const svc = await ensureBootstrapped();
+    const readOnly = isReadOnlyDemoMode();
+    const all = await svc.listCourses();
+    const courses = readOnly ? all.filter((c) => c.isDemo) : all;
+    const dueCounts: Record<string, number> = readOnly
+      ? {}
+      : await svc.getCoursesDueReviewCounts(courses.map((c) => c.id));
+    return NextResponse.json({ courses, dueCounts });
   } catch (err) {
     return jsonError(err);
   }

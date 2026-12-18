@@ -7,12 +7,12 @@ export const dynamic = 'force-dynamic';
 
 interface Props {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ tab?: string }>;
+  searchParams: Promise<{ tab?: string; filter?: string }>;
 }
 
 export default async function CourseDetailPage({ params, searchParams }: Props) {
   const { id } = await params;
-  const { tab } = await searchParams;
+  const { tab, filter } = await searchParams;
   const svc = await ensureBootstrapped();
   const readOnlyDemo = isReadOnlyDemoMode();
   const overview = await svc.getCourseOverview(id);
@@ -34,6 +34,7 @@ export default async function CourseDetailPage({ params, searchParams }: Props) 
       initialJobs={jobs}
       capabilities={capabilities}
       initialTab={tab}
+      initialQuizFilter={filter}
       readOnlyDemo={readOnlyDemo}
       initialFormulaIndex={initialFormulaIndex}
     />

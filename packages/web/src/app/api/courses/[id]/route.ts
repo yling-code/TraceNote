@@ -59,6 +59,7 @@ export async function GET(req: Request, ctx: Ctx): Promise<NextResponse> {
         questions,
         mastery: masteryRes.items,
         summary: masteryRes.summary,
+        dueSummary: masteryRes.dueSummary,
       });
     }
     const overview = await svc.getCourseOverview(id);

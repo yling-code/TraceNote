@@ -8,6 +8,7 @@ import {
   APP_VERSION,
   buildSyntheticPdf,
   MINIMAL_1X1_PNG_BASE64,
+  openZipArchive,
   sha256Hex,
 } from '@course-notes/core';
 import {
@@ -53,7 +54,13 @@ import {
   DELETE as deleteQuestionOverride,
 } from '@/app/api/courses/[id]/questions/[questionId]/route';
 import { POST as postSolveQuestion } from '@/app/api/courses/[id]/questions/[questionId]/solve/route';
-import { POST as postQuestionImage } from '@/app/api/courses/[id]/questions/[questionId]/images/route';
+import {
+  POST as postQuestionImage,
+  DELETE as deleteQuestionImage,
+} from '@/app/api/courses/[id]/questions/[questionId]/images/route';
+import { POST as postAskQuestionTutor } from '@/app/api/courses/[id]/questions/[questionId]/ask/route';
+import { GET as getCourseBundle } from '@/app/api/courses/[id]/bundle/route';
+import { POST as postImportBundle } from '@/app/api/courses/import-bundle/route';
 import { GET as getQuestionImage } from '@/app/api/courses/[id]/question-images/[imageId]/route';
 import { GET as getJob } from '@/app/api/jobs/[jobId]/route';
 import { POST as postServerShutdown } from '@/app/api/server/shutdown/route';
@@ -534,10 +541,39 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
       );
       expect(expRes.status).toBe(200);
 
+      // Non-demo bundle export MUST return 403 READONLY_DEMO; demo bundle export MUST succeed (200) and force includesMastery=false
+      const privBundleRes = await getCourseBundle(
+        new Request(`http://localhost/api/courses/${privCid}/bundle`),
+        { params: Promise.resolve({ id: privCid }) },
+      );
+      expect(privBundleRes.status).toBe(403);
+      expect(((await privBundleRes.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+
+      const demoBundleRes = await getCourseBundle(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/bundle?includeMastery=1`),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+      );
+      expect(demoBundleRes.status).toBe(200);
+      expect(demoBundleRes.headers.get('content-type')).toBe('application/zip');
+      const demoBundleBuf = Buffer.from(await demoBundleRes.arrayBuffer());
+      const demoBundleTmp = path.join(tmpDir, 'ro-demo-bundle.tracenote.zip');
+      await fs.writeFile(demoBundleTmp, demoBundleBuf);
+      const demoZip = await openZipArchive(demoBundleTmp);
+      try {
+        const manifest = JSON.parse(
+          (await demoZip.readEntryBuffer('manifest.json')).toString('utf8'),
+        ) as { includesMastery: boolean };
+        expect(manifest.includesMastery).toBe(false);
+        expect(demoZip.getEntry('mastery.jsonl')).toBeUndefined();
+      } finally {
+        await demoZip.close();
+        await fs.rm(demoBundleTmp, { force: true });
+      }
+
       // Dynamic filesystem scan of every route.ts under src/app/api
       const apiRoot = path.resolve(import.meta.dirname, '../src/app/api');
       const routeFiles = await findAllApiRouteFiles(apiRoot);
-      expect(routeFiles.length).toBeGreaterThanOrEqual(15);
+      expect(routeFiles.length).toBeGreaterThanOrEqual(18);
 
       const mutatingMethods = ['POST', 'PUT', 'PATCH', 'DELETE'] as const;
       let checkedMutatingHandlers = 0;
@@ -582,8 +618,8 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
         }
       }
 
-      // Verify we scanned all expected mutating handlers across v0.1-v0.3 routes
-      expect(checkedMutatingHandlers).toBeGreaterThanOrEqual(16);
+      // Verify we scanned all expected mutating handlers across v0.1-v0.4 routes
+      expect(checkedMutatingHandlers).toBeGreaterThanOrEqual(19);
     } finally {
       if (prevFlag === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
       else process.env.COURSE_NOTES_READONLY_DEMO = prevFlag;
@@ -1332,7 +1368,7 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
         expect(res.status, `cross-site ${method} ${relPath} must return 403`).toBe(403);
       }
     }
-    expect(csrfChecked).toBeGreaterThanOrEqual(16);
+    expect(csrfChecked).toBeGreaterThanOrEqual(19);
 
     // 2. P1-1: POST /api/config/test blocks text/plain (415), blocks key exfiltration on baseUrl change, and ignores pdftoppmPath in request body
     const textPlainRes = await postConfigTest(
@@ -1690,6 +1726,507 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
       fetchSpy.mockRestore();
       if (prevPortable === undefined) delete process.env.TRACENOTE_PORTABLE;
       else process.env.TRACENOTE_PORTABLE = prevPortable;
+    }
+  });
+
+  it('covers v0.4.0 Web APIs: single-question AI tutor (text/vision/fallback), SM-2 mastery + dueReviewCount, stemImageIds upload/delete/reset, and .tracenote.zip export + streaming import', async () => {
+    // 1. Create & build a course with PDF exercise questions
+    const pdfBuf = buildSyntheticPdf({
+      bookmarks: [{ title: '第一章 概率与统计基础', page: 1, level: 0 }],
+      pages: [
+        {
+          lines: [
+            { text: '第一章 概率与统计基础', size: 15, bold: true },
+            { text: '习题1-1 设随机变量 X 服从正态分布 N(0,1)，求 E(X^2)。', size: 11 },
+            { text: '答：1。解析：方差 D(X)=E(X^2)-[E(X)]^2=1，故 E(X^2)=1。', size: 11 },
+            { text: '习题1-2 设事件 A 与 B 独立，P(A)=0.4，P(B)=0.5，求 P(AB)。', size: 11 },
+            { text: '答：0.2。解析：独立事件满足 P(AB)=P(A)P(B)=0.2。', size: 11 },
+          ],
+        },
+      ],
+    });
+
+    const createRes = await createCourse(
+      new Request('http://localhost/api/courses', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'v0.4.0 后端全能力联调课',
+          contentMode: 'exercise',
+          files: [{ name: '概率论讲义.pdf', kind: 'pdf', base64: pdfBuf.toString('base64') }],
+        }),
+      }),
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { course: { id: string } };
+    const cid = created.course.id;
+
+    const buildRes = await postCourseAction(
+      new Request(`http://localhost/api/courses/${cid}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'build', mode: 'full', useMock: true }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(buildRes.status).toBe(202);
+    expect(
+      await waitForJobCompletion(((await buildRes.json()) as { job: { id: string } }).job.id),
+    ).toBe('completed');
+
+    const qRes = (await (
+      await getCourse(new Request(`http://localhost/api/courses/${cid}?view=questions`), {
+        params: Promise.resolve({ id: cid }),
+      })
+    ).json()) as { questions: Array<{ id: string }>; dueSummary: { totalDue: number } };
+    expect(qRes.questions.length).toBeGreaterThanOrEqual(2);
+    expect(qRes.dueSummary.totalDue).toBe(0);
+    const q1 = qRes.questions[0]!;
+    const q2 = qRes.questions[1]!;
+
+    // 2. Single-question AI Tutor: POST /api/courses/[id]/questions/[questionId]/ask
+    const emptyAskRes = await postAskQuestionTutor(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: '   ', useMock: true }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(emptyAskRes.status).toBe(400);
+
+    const textAskRes = await postAskQuestionTutor(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: '为什么 E(X^2) 等于方差？',
+          history: [
+            { role: 'user', content: '正态分布均值是多少？' },
+            { role: 'assistant', content: '标准正态分布 $N(0,1)$ 均值为 $0$。' },
+          ],
+          useMock: true,
+        }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(textAskRes.status).toBe(200);
+    const textAsk = (await textAskRes.json()) as {
+      reply: string;
+      model: string;
+      usedVision: boolean;
+      usage: { inputTokens: number; outputTokens: number };
+    };
+    expect(textAsk.usedVision).toBe(false);
+    expect(textAsk.reply).toContain('$');
+    expect(textAsk.usage.outputTokens).toBeGreaterThan(0);
+
+    const visionAskRes = await postAskQuestionTutor(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: '结合原书页面解释本题',
+          includeImage: true,
+          useMock: true,
+          mockVlm: true,
+        }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(visionAskRes.status).toBe(200);
+    expect(((await visionAskRes.json()) as { usedVision: boolean }).usedVision).toBe(true);
+
+    const fallbackAskRes = await postAskQuestionTutor(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: '请看图解释',
+          includeImage: true,
+          useMock: true,
+          mockVlm: false,
+        }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(fallbackAskRes.status).toBe(200);
+    const fallbackAsk = (await fallbackAskRes.json()) as {
+      usedVision: boolean;
+      fallbackNotice?: string;
+    };
+    expect(fallbackAsk.usedVision).toBe(false);
+    expect(fallbackAsk.fallbackNotice).toBeTruthy();
+
+    // 3. SM-2 Mastery scheduling + CourseOverview.dueReviewCount
+    const mWrongRes = await putMastery(
+      new Request(`http://localhost/api/courses/${cid}/mastery`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ questionId: q1.id, status: 'wrong' }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(mWrongRes.status).toBe(200);
+    const mWrongBody = (await mWrongRes.json()) as {
+      entry: {
+        intervalDays: number;
+        repetitions: number;
+        easeFactor: number;
+        nextReviewAt: string;
+      };
+      dueSummary: { totalDue: number; dueWrong: number };
+    };
+    expect(mWrongBody.entry.intervalDays).toBe(0);
+    expect(mWrongBody.entry.repetitions).toBe(0);
+    expect(mWrongBody.entry.nextReviewAt).toBeTruthy();
+    expect(mWrongBody.dueSummary.totalDue).toBe(1);
+    expect(mWrongBody.dueSummary.dueWrong).toBe(1);
+
+    const mMasteredRes = await putMastery(
+      new Request(`http://localhost/api/courses/${cid}/mastery`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ questionId: q2.id, status: 'mastered' }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(mMasteredRes.status).toBe(200);
+    const mMasteredBody = (await mMasteredRes.json()) as {
+      entry: { intervalDays: number; repetitions: number };
+    };
+    expect(mMasteredBody.entry.intervalDays).toBe(1);
+    expect(mMasteredBody.entry.repetitions).toBe(1);
+
+    const ovRes = await getCourse(new Request(`http://localhost/api/courses/${cid}`), {
+      params: Promise.resolve({ id: cid }),
+    });
+    expect(ovRes.status).toBe(200);
+    expect(((await ovRes.json()) as { dueReviewCount: number }).dueReviewCount).toBe(1);
+
+    // 4. Original-book cropped stemImageIds upload, max-4 cap, PATCH, DELETE image, and reset override
+    const pngBytes = Buffer.from(MINIMAL_1X1_PNG_BASE64, 'base64');
+    const stemIds: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const form = new FormData();
+      form.append('target', 'stem');
+      form.append('image', new File([pngBytes], `crop-${i}.png`, { type: 'image/png' }));
+      const up = await postQuestionImage(
+        new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/images`, {
+          method: 'POST',
+          body: form,
+        }),
+        { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+      );
+      expect(up.status).toBe(201);
+      const body = (await up.json()) as { imageId: string; target: string };
+      expect(body.target).toBe('stem');
+      stemIds.push(body.imageId);
+    }
+
+    // 5th stem image MUST be rejected with 400
+    const fifthStem = await postQuestionImage(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/images`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          base64: MINIMAL_1X1_PNG_BASE64,
+          mimeType: 'image/png',
+          target: 'stem',
+        }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(fifthStem.status).toBe(400);
+
+    // Delete 1 stem image via DELETE /images?imageId=...&target=stem
+    const delStemRes = await deleteQuestionImage(
+      new Request(
+        `http://localhost/api/courses/${cid}/questions/${q1.id}/images?imageId=${encodeURIComponent(stemIds[0]!)}&target=stem`,
+        { method: 'DELETE' },
+      ),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(delStemRes.status).toBe(200);
+    const delStemBody = (await delStemRes.json()) as {
+      deleted: boolean;
+      question: { stemImageIds?: string[] };
+    };
+    expect(delStemBody.deleted).toBe(true);
+    expect(delStemBody.question.stemImageIds).toEqual(stemIds.slice(1));
+
+    // PATCH stemImageIds to keep only stemIds[1]
+    const patchStemRes = await patchQuestion(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stemImageIds: [stemIds[1]!] }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(patchStemRes.status).toBe(200);
+    expect(
+      ((await patchStemRes.json()) as { question: { stemImageIds?: string[] } }).question
+        .stemImageIds,
+    ).toEqual([stemIds[1]!]);
+
+    // 5. Export course bundle via GET /api/courses/[id]/bundle and import via POST /api/courses/import-bundle
+    const bundleRes = await getCourseBundle(
+      new Request(
+        `http://localhost/api/courses/${cid}/bundle?includeRawFiles=1&includeMastery=1&includeUserOverrides=1`,
+      ),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(bundleRes.status).toBe(200);
+    expect(bundleRes.headers.get('content-type')).toBe('application/zip');
+    expect(bundleRes.headers.get('content-disposition')).toContain('.tracenote.zip');
+    const bundleBytes = Buffer.from(await bundleRes.arrayBuffer());
+    expect(Array.from(bundleBytes.subarray(0, 4))).toEqual([0x50, 0x4b, 0x03, 0x04]);
+
+    // Reject text/plain content-type with 415 and corrupt non-zip payload with 400
+    const badCtImport = await postImportBundle(
+      new Request('http://localhost/api/courses/import-bundle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: 'not a zip',
+      }),
+    );
+    expect(badCtImport.status).toBe(415);
+
+    const corruptZipImport = await postImportBundle(
+      new Request('http://localhost/api/courses/import-bundle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/zip' },
+        body: new Uint8Array(Buffer.from('corrupt-non-pk-bytes-12345678901234567890')),
+      }),
+    );
+    expect(corruptZipImport.status).toBe(400);
+
+    // Import via true chunked multipart/form-data stream
+    const boundary = '----TraceNoteBundleBoundary4401';
+    const mpBody = Buffer.concat([
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="titleOverride"\r\n\r\n导入分享课副本\r\n`,
+        'utf8',
+      ),
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="课程分享.tracenote.zip"\r\nContent-Type: application/zip\r\n\r\n`,
+        'utf8',
+      ),
+      bundleBytes,
+      Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'),
+    ]);
+    const chunkedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let off = 0; off < mpBody.length; off += 64) {
+          controller.enqueue(new Uint8Array(mpBody.subarray(off, off + 64)));
+        }
+        controller.close();
+      },
+    });
+    const impRes = await postImportBundle(
+      new Request('http://localhost/api/courses/import-bundle', {
+        method: 'POST',
+        headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+        body: chunkedStream,
+        duplex: 'half',
+      } as RequestInit),
+    );
+    expect(impRes.status).toBe(201);
+    const impBody = (await impRes.json()) as {
+      course: { id: string; title: string; isDemo: boolean };
+      overview: { dueReviewCount: number; questionCount: number };
+      stats: { importedRawFiles: number; importedImageCount: number };
+    };
+    expect(impBody.course.id).not.toBe(cid);
+    expect(impBody.course.title).toBe('导入分享课副本');
+    expect(impBody.course.isDemo).toBe(false);
+    expect(impBody.overview.dueReviewCount).toBe(1);
+    expect(impBody.stats.importedRawFiles).toBe(1);
+    expect(impBody.stats.importedImageCount).toBe(1);
+
+    // Verify stem image is accessible on imported course
+    const impStemImg = await getQuestionImage(
+      new Request(
+        `http://localhost/api/courses/${impBody.course.id}/question-images/${stemIds[1]!}`,
+      ),
+      { params: Promise.resolve({ id: impBody.course.id, imageId: stemIds[1]! }) },
+    );
+    expect(impStemImg.status).toBe(200);
+
+    // Also test raw application/zip streaming import
+    const rawImpRes = await postImportBundle(
+      new Request('http://localhost/api/courses/import-bundle?titleOverride=RawStreamImport', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/zip' },
+        body: new Uint8Array(bundleBytes),
+      }),
+    );
+    expect(rawImpRes.status).toBe(201);
+    const rawImp = (await rawImpRes.json()) as { course: { id: string; title: string } };
+    expect(rawImp.course.title).toBe('RawStreamImport');
+
+    // Reset override via DELETE /questions/[questionId] cleans stemImageIds on source course
+    const resetOv = await deleteQuestionOverride(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}`, { method: 'DELETE' }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(resetOv.status).toBe(200);
+    expect(
+      ((await resetOv.json()) as { question: { stemImageIds?: string[] } }).question.stemImageIds ??
+        [],
+    ).toHaveLength(0);
+
+    // 6. Dual-model audit API regressions
+    // 6a. PUT /mastery missing `status` MUST return 400 and NOT delete existing record!
+    const missingStatusRes = await putMastery(
+      new Request(`http://localhost/api/courses/${cid}/mastery`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ questionId: q1.id }),
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(missingStatusRes.status).toBe(400);
+    // q1 mastery was NOT deleted; still 1 due review!
+    const coursesAfterBadPut = (await (await listCourses()).json()) as {
+      dueCounts: Record<string, number>;
+    };
+    expect(coursesAfterBadPut.dueCounts[cid]).toBe(1);
+
+    // 6b. PUT /mastery with idempotencyKey is idempotent, and explicit status: null deletes
+    const idemReqBody = JSON.stringify({
+      questionId: q2.id,
+      status: 'mastered',
+      idempotencyKey: 'web_idem_key_01',
+    });
+    const idemRes1 = await putMastery(
+      new Request(`http://localhost/api/courses/${cid}/mastery`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: idemReqBody,
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    const idemRes2 = await putMastery(
+      new Request(`http://localhost/api/courses/${cid}/mastery`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: idemReqBody,
+      }),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(idemRes1.status).toBe(200);
+    expect(idemRes2.status).toBe(200);
+    expect(await idemRes2.json()).toEqual(await idemRes1.json());
+
+    // 6c. POST /ask returns turnToken for verified multi-turn, and rejects oversized (>256KB) chunked body with 413
+    const ask1Res = await postAskQuestionTutor(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: '第一轮追问', useMock: true }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(ask1Res.status).toBe(200);
+    const ask1 = (await ask1Res.json()) as { reply: string; turnToken?: string };
+    expect(ask1.turnToken).toBeTruthy();
+
+    const ask2Res = await postAskQuestionTutor(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: '第二轮追问',
+          history: [
+            { role: 'user', content: '第一轮追问' },
+            { role: 'assistant', content: ask1.reply, signature: ask1.turnToken },
+          ],
+          useMock: true,
+        }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(ask2Res.status).toBe(200);
+
+    const hugeAskStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new Uint8Array(64 * 1024).fill(0x61);
+        for (let i = 0; i < 6; i++) controller.enqueue(chunk); // 384 KiB without Content-Length
+        controller.close();
+      },
+    });
+    const hugeAskRes = await postAskQuestionTutor(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: hugeAskStream,
+        duplex: 'half',
+      } as RequestInit),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(hugeAskRes.status).toBe(413);
+
+    // 6d. POST /images rejects chunked >15MB stream WITHOUT Content-Length with 413
+    const hugeImgStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new Uint8Array(1024 * 1024).fill(0x41);
+        for (let i = 0; i < 16; i++) controller.enqueue(chunk); // 16 MiB chunked
+        controller.close();
+      },
+    });
+    const hugeImgRes = await postQuestionImage(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}/images`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: hugeImgStream,
+        duplex: 'half',
+      } as RequestInit),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(hugeImgRes.status).toBe(413);
+
+    // 6e. PATCH atomic appendUserNote & DELETE non-existent image target returns 404
+    const appendNoteRes = await patchQuestion(
+      new Request(`http://localhost/api/courses/${cid}/questions/${q1.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appendUserNote: '【追问】原子追加测试\n【助教】回答内容' }),
+      }),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(appendNoteRes.status).toBe(200);
+    expect(
+      ((await appendNoteRes.json()) as { question: { userNote?: string } }).question.userNote,
+    ).toContain('原子追加测试');
+
+    const delMissingImg = await deleteQuestionImage(
+      new Request(
+        `http://localhost/api/courses/${cid}/questions/${q1.id}/images?imageId=qimg_0000000000000000.png&target=stem`,
+        { method: 'DELETE' },
+      ),
+      { params: Promise.resolve({ id: cid, questionId: q1.id }) },
+    );
+    expect(delMissingImg.status).toBe(404);
+
+    // 6f. Default GET /bundle omits private question-overrides.json unless includeUserOverrides=1
+    const privBundleRes = await getCourseBundle(
+      new Request(`http://localhost/api/courses/${cid}/bundle`),
+      { params: Promise.resolve({ id: cid }) },
+    );
+    expect(privBundleRes.status).toBe(200);
+    const privBundleBuf = Buffer.from(await privBundleRes.arrayBuffer());
+    expect(privBundleBuf.toString('latin1')).not.toContain('question-overrides.json');
+
+    // Clean up test courses
+    for (const delId of [cid, impBody.course.id, rawImp.course.id]) {
+      await deleteCourse(
+        new Request(`http://localhost/api/courses/${delId}`, { method: 'DELETE' }),
+        {
+          params: Promise.resolve({ id: delId }),
+        },
+      );
     }
   });
 });

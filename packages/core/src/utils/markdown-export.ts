@@ -94,6 +94,10 @@ function renderQuestionMarkdown(
 
   const lines: string[] = [titleParts.join(' '), '', q.stem.trim(), ''];
 
+  if (q.stemImageIds?.length) {
+    lines.push(`*原书题图*：${q.stemImageIds.map((id) => `\`${id}\``).join('、')}`, '');
+  }
+
   if (q.type === 'choice' && q.options?.length) {
     for (const opt of q.options) {
       lines.push(`- ${opt.trim()}`);

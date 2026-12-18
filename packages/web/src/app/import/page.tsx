@@ -46,7 +46,8 @@ export default async function ImportPage({ searchParams }: Props) {
     svc.listCourses(),
   ]);
   const existingCourses = allCourses.filter((c) => !c.isDemo);
-  const initialMode = mode === 'append' || Boolean(courseId) ? 'append' : 'create';
+  const initialMode =
+    mode === 'bundle' ? 'bundle' : mode === 'append' || Boolean(courseId) ? 'append' : 'create';
   return (
     <ImportClient
       initialCapabilities={capabilities}

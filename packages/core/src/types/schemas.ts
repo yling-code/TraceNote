@@ -423,6 +423,7 @@ const BaseQuestionSchema = z
     diagram: OptionalDiagramSchema,
     userNote: z.string().optional(),
     userImageIds: z.array(z.string()).optional(),
+    stemImageIds: z.array(z.string()).optional(),
     solvedBy: QuestionSolvedBySchema.optional(),
     type: QuestionTypeSchema,
     difficulty: DifficultyLevelSchema,
@@ -461,6 +462,7 @@ export const QuestionOverrideEntrySchema = z.object({
   solvedBy: QuestionSolvedBySchema.optional(),
   userNote: z.string().optional(),
   userImageIds: z.array(z.string()).optional(),
+  stemImageIds: z.array(z.string()).optional(),
   updatedAt: z.string(),
 });
 
@@ -516,6 +518,8 @@ export const ExerciseBatchArtifactSchema = z.object({
   formulas: z.array(FormulaItemSchema).default([]),
 });
 
+const IsoDateTimeWithOffsetSchema = z.string().datetime({ offset: true });
+
 export const QuestionMasteryEntrySchema = z.object({
   questionId: z.string(),
   chapterId: z.string(),
@@ -523,7 +527,33 @@ export const QuestionMasteryEntrySchema = z.object({
   status: MasteryStatusSchema,
   attempts: z.number().int().nonnegative().default(1),
   lastAnswer: z.string().optional(),
-  updatedAt: z.string(),
+  updatedAt: IsoDateTimeWithOffsetSchema,
+  intervalDays: z.number().nonnegative().optional(),
+  easeFactor: z.number().min(1.3).max(3.0).optional(),
+  repetitions: z.number().int().nonnegative().optional(),
+  nextReviewAt: IsoDateTimeWithOffsetSchema.optional(),
+  lastReviewedAt: IsoDateTimeWithOffsetSchema.optional(),
+});
+
+export const QuestionTutorRoleSchema = z.enum(['user', 'assistant']);
+
+export const QuestionTutorHistoryItemSchema = z.object({
+  role: QuestionTutorRoleSchema,
+  content: z.string(),
+  signature: z.string().optional(),
+});
+
+export const CourseBundleManifestSchema = z.object({
+  bundleFormat: z.literal('tracenote-course-bundle'),
+  formatVersion: z.literal(1),
+  appVersion: z.string().min(1),
+  courseTitle: z.string().min(1),
+  chapterCount: z.number().int().nonnegative(),
+  questionCount: z.number().int().nonnegative(),
+  includesRawFiles: z.boolean(),
+  includesMastery: z.boolean(),
+  includesUserOverrides: z.boolean(),
+  exportedAt: z.string().min(1),
 });
 
 export const MasteryLogRecordSchema = z.object({
@@ -1047,6 +1077,9 @@ export type ChapterExtraQuestionsArtifact = z.infer<typeof ChapterExtraQuestions
 export type ExerciseAnswerEntry = z.infer<typeof ExerciseAnswerEntrySchema>;
 export type ExerciseBatchArtifact = z.infer<typeof ExerciseBatchArtifactSchema>;
 export type QuestionMasteryEntry = z.infer<typeof QuestionMasteryEntrySchema>;
+export type QuestionTutorRole = z.infer<typeof QuestionTutorRoleSchema>;
+export type QuestionTutorHistoryItem = z.infer<typeof QuestionTutorHistoryItemSchema>;
+export type CourseBundleManifest = z.infer<typeof CourseBundleManifestSchema>;
 export type MasteryLogRecord = z.infer<typeof MasteryLogRecordSchema>;
 export type ManualPageOverride = z.infer<typeof ManualPageOverrideSchema>;
 export type VlmPageArtifact = z.infer<typeof VlmPageArtifactSchema>;

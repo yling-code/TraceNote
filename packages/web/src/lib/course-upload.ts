@@ -35,7 +35,7 @@ const DEFAULT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 const MAX_PART_HEADER_BYTES = 16 * 1024;
 const MAX_SMALL_FIELD_BYTES = 1 * 1024 * 1024;
 const MAX_PASTED_TEXT_BYTES = 20 * 1024 * 1024;
-const UPLOAD_TEMP_FILE_RE = /^tracenote-upload-\d+-[a-f0-9]+\.[a-zA-Z0-9.]+$/;
+const UPLOAD_TEMP_FILE_RE = /^tracenote-(?:upload|bundle)-\d+-[a-f0-9]+\.[a-zA-Z0-9.]+$/;
 
 function resolveMaxUploadBytes(): number {
   const raw = process.env.COURSE_NOTES_MAX_UPLOAD_BYTES?.trim();
@@ -121,15 +121,26 @@ export async function cleanupStaleUploadTempFiles(opts?: {
 export async function streamReadableToTempFile(
   readable: NodeJS.ReadableStream,
   filename: string,
-  opts?: { createOutStream?: (tempPath: string) => Writable },
+  opts?: { createOutStream?: (tempPath: string) => Writable; maxBytes?: number },
 ): Promise<{ tempFilePath: string; byteSize: number; sha256: string }> {
   const tempFilePath = makeTempUploadPath(filename);
   const hash = crypto.createHash('sha256');
   let byteSize = 0;
+  const maxBytes = opts?.maxBytes;
   const hashTransform = new Transform({
     transform(chunk, _encoding, callback) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
       byteSize += buf.length;
+      if (maxBytes !== undefined && byteSize > maxBytes) {
+        callback(
+          new CourseNotesError(
+            `上传请求体超过大小上限（${Math.round(maxBytes / (1024 * 1024))} MB）`,
+            413,
+            'FILE_TOO_LARGE',
+          ),
+        );
+        return;
+      }
       hash.update(buf);
       callback(null, buf);
     },
@@ -283,8 +294,10 @@ async function parseMultipartStream(params: {
   boundary: string;
   maxUploadBytes: number;
   tempPaths: string[];
+  acceptedFileFieldNames?: Set<string>;
 }): Promise<{ fields: Map<string, string>; streamedFiles: StreamedMultipartFile[] }> {
   const { body, boundary, maxUploadBytes, tempPaths } = params;
+  const acceptedFileFieldNames = params.acceptedFileFieldNames ?? new Set(['files']);
   const dashBoundary = Buffer.from(`--${boundary}`, 'latin1');
   const crlfDashBoundary = Buffer.from(`\r\n--${boundary}`, 'latin1');
   const headerEndCrlf = Buffer.from('\r\n\r\n', 'latin1');
@@ -303,7 +316,7 @@ async function parseMultipartStream(params: {
   const startPart = (headerBlock: string) => {
     const { name, filename } = parsePartDisposition(headerBlock);
     if (filename !== undefined) {
-      if (name === 'files') {
+      if (acceptedFileFieldNames.has(name)) {
         const thisIdx = rawFileIdx++;
         const tempFilePath = makeTempUploadPath(filename || 'upload.bin');
         tempPaths.push(tempFilePath);
@@ -681,6 +694,210 @@ export async function parseCourseUploadRequest(req: Request): Promise<ParsedCour
     }
 
     return { title, description, pastedText, pastedTextName, files, cleanup };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+}
+
+export interface ParsedBundleUploadPayload {
+  tempZipPath: string;
+  filename: string;
+  byteSize: number;
+  sha256: string;
+  titleOverride?: string;
+  cleanup: () => Promise<void>;
+}
+
+const BUNDLE_FILE_FIELDS = new Set(['file', 'bundle', 'files']);
+
+/**
+ * Stream an uploaded `.tracenote.zip` course bundle to a temporary file on disk in O(1) RAM.
+ * Supports `multipart/form-data` (streaming RFC 7578 parser or FormData fallback) and raw
+ * `application/zip` / `application/octet-stream` binary streams.
+ */
+export async function readRequestBufferWithLimit(
+  req: Request,
+  maxBytes: number,
+  label = '请求体',
+): Promise<Buffer> {
+  const contentLengthHeader = req.headers.get('content-length')?.trim();
+  if (contentLengthHeader) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      throw new CourseNotesError(
+        `${label}超过大小上限（${maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))} MB` : `${Math.round(maxBytes / 1024)} KB`}）`,
+        413,
+        'FILE_TOO_LARGE',
+      );
+    }
+  }
+
+  if (!req.body) {
+    const buf = Buffer.from(await req.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new CourseNotesError(
+        `${label}超过大小上限（${maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))} MB` : `${Math.round(maxBytes / 1024)} KB`}）`,
+        413,
+        'FILE_TOO_LARGE',
+      );
+    }
+    return buf;
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new CourseNotesError(
+          `${label}超过大小上限（${maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))} MB` : `${Math.round(maxBytes / 1024)} KB`}）`,
+          413,
+          'FILE_TOO_LARGE',
+        );
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function parseBundleUploadRequest(req: Request): Promise<ParsedBundleUploadPayload> {
+  const tempPaths: string[] = [];
+  const cleanup = async () => {
+    await Promise.all(tempPaths.map((p) => fs.rm(p, { force: true }).catch(() => undefined)));
+  };
+
+  try {
+    const rawContentType = (req.headers.get('content-type') ?? '').trim();
+    const mime = rawContentType.toLowerCase().split(';')[0]?.trim() ?? '';
+    const maxUploadBytes = resolveMaxUploadBytes();
+    const contentLengthHeader = req.headers.get('content-length')?.trim();
+    if (contentLengthHeader) {
+      const contentLength = Number(contentLengthHeader);
+      if (Number.isFinite(contentLength) && contentLength > maxUploadBytes) {
+        throw new CourseNotesError(
+          `课程包超过大小上限（${Math.round(maxUploadBytes / (1024 * 1024))} MB）`,
+          413,
+          'FILE_TOO_LARGE',
+        );
+      }
+    }
+
+    const urlTitleOverride =
+      new URL(req.url).searchParams.get('titleOverride')?.trim() || undefined;
+
+    if (mime === 'multipart/form-data') {
+      const boundary = extractMultipartBoundary(rawContentType);
+      if (boundary && req.body) {
+        const { fields, streamedFiles } = await parseMultipartStream({
+          body: req.body,
+          boundary,
+          maxUploadBytes,
+          tempPaths,
+          acceptedFileFieldNames: BUNDLE_FILE_FIELDS,
+        });
+        const uploaded = streamedFiles[0];
+        if (!uploaded) {
+          throw new ValidationError('缺少上传的课程分享包文件（字段名 file 或 bundle）');
+        }
+        const titleOverride = (fields.get('titleOverride') ?? '').trim() || urlTitleOverride;
+        return {
+          tempZipPath: uploaded.tempFilePath,
+          filename: uploaded.name,
+          byteSize: uploaded.byteSize,
+          sha256: uploaded.sha256,
+          titleOverride,
+          cleanup,
+        };
+      }
+
+      const form = await req.formData();
+      const entry = form.get('file') ?? form.get('bundle') ?? form.get('files');
+      if (!(entry instanceof File) || entry.size <= 0) {
+        throw new ValidationError('缺少上传的课程分享包文件（字段名 file 或 bundle）');
+      }
+      if (entry.size > maxUploadBytes) {
+        throw new CourseNotesError(
+          `课程包超过大小上限（${Math.round(maxUploadBytes / (1024 * 1024))} MB）`,
+          413,
+          'FILE_TOO_LARGE',
+        );
+      }
+      const streamed = await streamWebFileToTemp(entry);
+      tempPaths.push(streamed.tempFilePath);
+      const formTitle = form.get('titleOverride');
+      const titleOverride =
+        (typeof formTitle === 'string' ? formTitle.trim() : '') || urlTitleOverride;
+      return {
+        tempZipPath: streamed.tempFilePath,
+        filename: entry.name || 'course.tracenote.zip',
+        byteSize: streamed.byteSize,
+        sha256: streamed.sha256,
+        titleOverride,
+        cleanup,
+      };
+    }
+
+    if (mime === 'application/zip' || mime === 'application/octet-stream') {
+      if (!req.body) {
+        const arrBuf = await req.arrayBuffer();
+        if (arrBuf.byteLength <= 0) {
+          throw new ValidationError('上传的课程分享包内容为空');
+        }
+        if (arrBuf.byteLength > maxUploadBytes) {
+          throw new CourseNotesError(
+            `课程包超过大小上限（${Math.round(maxUploadBytes / (1024 * 1024))} MB）`,
+            413,
+            'FILE_TOO_LARGE',
+          );
+        }
+        const streamed = await streamReadableToTempFile(
+          Readable.from([Buffer.from(arrBuf)]),
+          'bundle.tracenote.zip',
+        );
+        tempPaths.push(streamed.tempFilePath);
+        return {
+          tempZipPath: streamed.tempFilePath,
+          filename: 'course.tracenote.zip',
+          byteSize: streamed.byteSize,
+          sha256: streamed.sha256,
+          titleOverride: urlTitleOverride,
+          cleanup,
+        };
+      }
+
+      const nodeSrc = Readable.fromWeb(req.body as unknown as NodeWebReadableStream<Uint8Array>);
+      const streamed = await streamReadableToTempFile(nodeSrc, 'bundle.tracenote.zip', {
+        maxBytes: maxUploadBytes,
+      });
+      tempPaths.push(streamed.tempFilePath);
+      if (streamed.byteSize <= 0) {
+        throw new ValidationError('上传的课程分享包内容为空');
+      }
+      return {
+        tempZipPath: streamed.tempFilePath,
+        filename: 'course.tracenote.zip',
+        byteSize: streamed.byteSize,
+        sha256: streamed.sha256,
+        titleOverride: urlTitleOverride,
+        cleanup,
+      };
+    }
+
+    throw new CourseNotesError(
+      '请求 Content-Type 必须为 multipart/form-data 或 application/zip。',
+      415,
+      'UNSUPPORTED_MEDIA_TYPE',
+    );
   } catch (err) {
     await cleanup();
     throw err;

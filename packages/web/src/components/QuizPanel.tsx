@@ -1,9 +1,12 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import {
+  MS_PER_DAY,
   buildMasteryHashIndex,
+  computeDueReviewSummary,
+  computeNextReviewState,
   detectFigureQuestion,
   exportMistakeBookToMarkdown,
   filterQuestionsByMastery,
@@ -12,7 +15,10 @@ import {
   getChapterParentLabels,
   gradeChoiceAnswer,
   groupChaptersByParent,
+  isQuestionDueForReview,
+  parseStrictIsoTimestampMs,
   resolveChapterIdsForScope,
+  resolveEntryNextReviewAtMs,
   resolveQuestionAnswerStatus,
   resolveQuestionMastery,
   resolveQuestionOrigin,
@@ -25,14 +31,16 @@ import {
   type QuestionAnswerStatus,
   type QuestionMasteryEntry,
   type QuestionOriginKind,
+  type QuestionTutorHistoryItem,
   type Source,
 } from '@course-notes/core/shared';
 import {
   clearLocalMasteryScopeWithStatus,
+  getLocalMasteryStorageKey,
   loadLocalMasteryMap,
   updateLocalQuestionMasteryWithStatus,
 } from '@/lib/local-mastery';
-import { IconDownload, IconEdit, IconPage, IconPrint, IconSearch } from './BrandIcons';
+import { IconChat, IconDownload, IconEdit, IconPage, IconPrint, IconSearch } from './BrandIcons';
 import { CitationBadgeList } from './CitationBadge';
 import { DiagramBlock } from './DiagramBlock';
 import { MathText } from './MathText';
@@ -145,16 +153,104 @@ function normalizeSearchProblemToken(text: string): string {
 }
 
 export type QuizOriginFilter = 'all' | QuestionOriginKind;
+export type QuizMasteryFilter = 'all' | 'due_today' | 'needs_review' | 'unmarked' | 'mastered';
+
+const MAX_STEM_IMAGES_PER_CARD = 4;
+
+export function parseInitialMasteryFilter(raw?: string | null): QuizMasteryFilter {
+  if (raw === 'due_today' || raw === 'needs_review' || raw === 'unmarked' || raw === 'mastered') {
+    return raw;
+  }
+  return 'all';
+}
+
+export function formatQuestionReviewHint(
+  entry:
+    | Pick<QuestionMasteryEntry, 'status' | 'nextReviewAt' | 'lastReviewedAt' | 'updatedAt'>
+    | undefined
+    | null,
+  nowMs: number = Date.now(),
+): { label: string; isDue: boolean } | null {
+  if (!entry) return null;
+  if (isQuestionDueForReview(entry, nowMs)) {
+    return { label: '已到期', isDue: true };
+  }
+  const dueMs = resolveEntryNextReviewAtMs(entry);
+  if (dueMs === null) return null;
+  const diffMs = dueMs - nowMs;
+  if (diffMs <= 60 * 60 * 1000) {
+    return { label: '1 小时内复习', isDue: false };
+  }
+  if (diffMs < 20 * 60 * 60 * 1000) {
+    return {
+      label: `${Math.max(1, Math.round(diffMs / (60 * 60 * 1000)))} 小时后复习`,
+      isDue: false,
+    };
+  }
+  return { label: `${Math.max(1, Math.round(diffMs / MS_PER_DAY))} 天后复习`, isDue: false };
+}
+
+export function formatTutorReplyNoteBlock(
+  userQuestion: string | undefined,
+  assistantReply: string,
+): string {
+  const cleanQ = (userQuestion ?? '').trim();
+  const cleanA = assistantReply.trim();
+  if (!cleanA) return '';
+  return cleanQ ? `【追问】${cleanQ}\n【助教】${cleanA}` : `【助教答疑】${cleanA}`;
+}
+
+export function formatTutorReplyForUserNote(
+  existingNote: string | undefined,
+  userQuestion: string | undefined,
+  assistantReply: string,
+): string {
+  const base = (existingNote ?? '').trim();
+  const block = formatTutorReplyNoteBlock(userQuestion, assistantReply);
+  if (!block) return base;
+  if (!base) return block;
+  if (base.includes(block)) return base;
+  return `${base}\n\n${block}`;
+}
+
+/** Collect at most the latest 6 complete `(user, assistant)` pairs (with server turnToken signatures). */
+export function buildTutorHistoryPayload(
+  turns: Array<{ role: 'user' | 'assistant'; content: string; turnToken?: string }>,
+): QuestionTutorHistoryItem[] {
+  const pairsReversed: Array<[QuestionTutorHistoryItem, QuestionTutorHistoryItem]> = [];
+  for (let i = turns.length - 1; i >= 1 && pairsReversed.length < 6;) {
+    const cur = turns[i]!;
+    const prev = turns[i - 1]!;
+    if (cur.role === 'assistant' && prev.role === 'user') {
+      pairsReversed.push([
+        { role: 'user', content: prev.content },
+        {
+          role: 'assistant',
+          content: cur.content,
+          ...(cur.turnToken ? { signature: cur.turnToken } : {}),
+        },
+      ]);
+      i -= 2;
+    } else {
+      i -= 1;
+    }
+  }
+  pairsReversed.reverse();
+  const out: QuestionTutorHistoryItem[] = [];
+  for (const [u, a] of pairsReversed) out.push(u, a);
+  return out;
+}
 
 export function filterQuestionsForQuizView(params: {
   questions: Question[];
   masteryMap: Record<string, QuestionMasteryEntry>;
-  masteryFilter: 'all' | 'needs_review' | 'unmarked' | 'mastered';
+  masteryFilter: QuizMasteryFilter;
   sourceFilter: QuizSourceFilter;
   searchQuery: string;
   chapterTitleById?: Map<string, string>;
   originFilter?: QuizOriginFilter;
   chapterKindById?: Map<string, 'lecture' | 'exercise'>;
+  nowMs?: number;
 }): Question[] {
   const afterOrigin =
     !params.originFilter || params.originFilter === 'all'
@@ -169,6 +265,7 @@ export function filterQuestionsForQuizView(params: {
     afterOrigin,
     params.masteryMap,
     params.masteryFilter,
+    params.nowMs,
   );
 
   const afterSource =
@@ -232,6 +329,18 @@ interface QuestionEditorDraft {
   userImageIds: string[];
 }
 
+interface TutorChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  pairedQuestion?: string;
+  turnToken?: string;
+  usedVision?: boolean;
+  fallbackNotice?: string;
+  model?: string;
+  savedToNote?: boolean;
+}
+
 export function QuizPanel({
   courseId,
   courseTitle,
@@ -240,7 +349,9 @@ export function QuizPanel({
   isDemo = false,
   readOnlyDemo = false,
   useMock = false,
+  hasVlm = false,
   initialChapterId = null,
+  initialMasteryFilter = null,
   onJump,
   onTotalCountChange,
   onCourseStatsUpdated,
@@ -252,7 +363,9 @@ export function QuizPanel({
   isDemo?: boolean;
   readOnlyDemo?: boolean;
   useMock?: boolean;
+  hasVlm?: boolean;
   initialChapterId?: string | null;
+  initialMasteryFilter?: string | null;
   onJump: (c: Citation) => void;
   onTotalCountChange?: (total: number) => void;
   onCourseStatsUpdated?: () => Promise<void> | void;
@@ -260,9 +373,9 @@ export function QuizPanel({
   const [scope, setScope] = useState<string>(() =>
     initialChapterId ? `ch:${initialChapterId}` : 'all',
   );
-  const [masteryFilter, setMasteryFilter] = useState<
-    'all' | 'needs_review' | 'unmarked' | 'mastered'
-  >('all');
+  const [masteryFilter, setMasteryFilter] = useState<QuizMasteryFilter>(() =>
+    parseInitialMasteryFilter(initialMasteryFilter),
+  );
   const [originFilter, setOriginFilter] = useState<QuizOriginFilter>('all');
   const [sourceFilter, setSourceFilter] = useState<QuizSourceFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -272,7 +385,9 @@ export function QuizPanel({
   const [loading, setLoading] = useState(true);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
-  const [savingId, setSavingId] = useState<string | null>(null);
+  const [savingById, setSavingById] = useState<Record<string, boolean>>({});
+  const masteryReqSeqRef = useRef<Record<string, number>>({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [localFallbackActive, setLocalFallbackActive] = useState(readOnlyDemo);
   const [masteryNotice, setMasteryNotice] = useState<string | null>(null);
 
@@ -302,6 +417,17 @@ export function QuizPanel({
   const [zoomedUserImage, setZoomedUserImage] = useState<{ url: string; title: string } | null>(
     null,
   );
+  const [deletingStemImgKey, setDeletingStemImgKey] = useState<string | null>(null);
+  const [stemImageErrors, setStemImageErrors] = useState<Record<string, string>>({});
+
+  // Single-question AI Tutor follow-up drawer states
+  const [tutorOpenMap, setTutorOpenMap] = useState<Record<string, boolean>>({});
+  const [tutorThreads, setTutorThreads] = useState<Record<string, TutorChatTurn[]>>({});
+  const [tutorInputs, setTutorInputs] = useState<Record<string, string>>({});
+  const [tutorIncludeImageMap, setTutorIncludeImageMap] = useState<Record<string, boolean>>({});
+  const [tutorAskingMap, setTutorAskingMap] = useState<Record<string, boolean>>({});
+  const [tutorErrors, setTutorErrors] = useState<Record<string, string>>({});
+  const [savingTutorNoteTurnId, setSavingTutorNoteTurnId] = useState<string | null>(null);
 
   // Print mode expands visible answers cleanly during window.print()
   const [isPrinting, setIsPrinting] = useState(false);
@@ -317,6 +443,19 @@ export function QuizPanel({
       setScope(`ch:${initialChapterId}`);
     }
   }, [initialChapterId]);
+
+  useEffect(() => {
+    if (initialMasteryFilter) {
+      setMasteryFilter(parseInitialMasteryFilter(initialMasteryFilter));
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      const urlFilter = new URLSearchParams(window.location.search).get('filter');
+      if (urlFilter) {
+        setMasteryFilter(parseInitialMasteryFilter(urlFilter));
+      }
+    }
+  }, [initialMasteryFilter]);
 
   useEffect(() => {
     const onBefore = () => setIsPrinting(true);
@@ -442,10 +581,54 @@ export function QuizPanel({
     () => summarizeMastery(originFilteredQuestions, masteryMap),
     [originFilteredQuestions, masteryMap],
   );
+  const dueSummary = useMemo(
+    () => computeDueReviewSummary(originFilteredQuestions, masteryMap, nowMs),
+    [originFilteredQuestions, masteryMap, nowMs],
+  );
+
+  // Live SM-2 due clock: refreshes at nearest upcoming due timestamp (or 60s boundary) and on tab refocus
+  useEffect(() => {
+    const bumpNow = () => setNowMs(Date.now());
+    const onVisOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      bumpNow();
+    };
+    window.addEventListener('focus', onVisOrFocus);
+    document.addEventListener('visibilitychange', onVisOrFocus);
+
+    const upcomingMs = dueSummary.nextUpcomingAt
+      ? parseStrictIsoTimestampMs(dueSummary.nextUpcomingAt)
+      : null;
+    const delayMs =
+      upcomingMs !== null
+        ? Math.min(60_000, Math.max(1_000, upcomingMs - Date.now() + 250))
+        : 60_000;
+    const timer = window.setTimeout(bumpNow, delayMs);
+
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', onVisOrFocus);
+      document.removeEventListener('visibilitychange', onVisOrFocus);
+    };
+  }, [dueSummary.nextUpcomingAt, nowMs]);
+
+  // Cross-tab localStorage sync for readonly demo / local fallback mastery
+  useEffect(() => {
+    if (!readOnlyDemo && !localFallbackActive) return;
+    const storageKey = getLocalMasteryStorageKey(courseId);
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || e.key === storageKey) {
+        setMasteryMap(loadLocalMasteryMap(courseId));
+        setNowMs(Date.now());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [courseId, readOnlyDemo, localFallbackActive]);
 
   const masteryFilteredQuestions = useMemo(
-    () => filterQuestionsByMastery(originFilteredQuestions, masteryMap, masteryFilter),
-    [originFilteredQuestions, masteryMap, masteryFilter],
+    () => filterQuestionsByMastery(originFilteredQuestions, masteryMap, masteryFilter, nowMs),
+    [originFilteredQuestions, masteryMap, masteryFilter, nowMs],
   );
 
   const sourceCounts = useMemo(() => {
@@ -482,6 +665,7 @@ export function QuizPanel({
         chapterTitleById: chapterBreadcrumbById,
         originFilter: effectiveOriginFilter,
         chapterKindById,
+        nowMs,
       }),
     [
       questions,
@@ -492,6 +676,7 @@ export function QuizPanel({
       chapterBreadcrumbById,
       effectiveOriginFilter,
       chapterKindById,
+      nowMs,
     ],
   );
 
@@ -520,36 +705,54 @@ export function QuizPanel({
     }
   };
 
-  const handleSetMastery = async (q: Question, targetStatus: MasteryStatus) => {
-    const current = resolveQuestionMastery(q, masteryMap, hashIndex)?.status;
-    const nextStatus: MasteryStatus | null = current === targetStatus ? null : targetStatus;
+  const handleSetMastery = async (q: Question, nextStatus: MasteryStatus | null) => {
     const lastAnswer = answers[q.id];
+    const nowIso = new Date().toISOString();
+    setNowMs(Date.parse(nowIso));
 
     if (readOnlyDemo || localFallbackActive) {
       applyLocalMasteryUpdate(q, nextStatus, lastAnswer);
       return;
     }
 
+    const reqToken = (masteryReqSeqRef.current[q.id] ?? 0) + 1;
+    masteryReqSeqRef.current[q.id] = reqToken;
+    const idempotencyKey = `m_${q.id}_${reqToken}_${Date.now()}`;
     const prevSnapshot = masteryMap;
+
     setMasteryMap((prev) => {
       const copy = { ...prev };
+      const existing = resolveQuestionMastery(q, prev);
       if (nextStatus === null) {
         delete copy[q.id];
+        if (existing && existing.questionId !== q.id) {
+          delete copy[existing.questionId];
+        }
       } else {
+        const sm2 = computeNextReviewState(existing, nextStatus, nowIso);
+        const sameStatusNotDue =
+          Boolean(existing) &&
+          existing!.status === nextStatus &&
+          existing!.nextReviewAt !== undefined &&
+          !isQuestionDueForReview(existing, Date.parse(nowIso));
+        if (existing && existing.questionId !== q.id) {
+          delete copy[existing.questionId];
+        }
         copy[q.id] = {
           questionId: q.id,
           chapterId: q.chapterId,
           dedupeHash: q.dedupeHash,
           status: nextStatus,
-          attempts: (prev[q.id]?.attempts ?? 0) + 1,
+          attempts: sameStatusNotDue ? (existing?.attempts ?? 1) : (existing?.attempts ?? 0) + 1,
           lastAnswer,
-          updatedAt: new Date().toISOString(),
+          updatedAt: sm2.lastReviewedAt,
+          ...sm2,
         };
       }
       return copy;
     });
 
-    setSavingId(q.id);
+    setSavingById((prev) => ({ ...prev, [q.id]: true }));
     try {
       const res = await fetch(`/api/courses/${encodeURIComponent(courseId)}/mastery`, {
         method: 'PUT',
@@ -558,10 +761,15 @@ export function QuizPanel({
           questionId: q.id,
           status: nextStatus,
           lastAnswer,
+          idempotencyKey,
         }),
       });
+      // Drop stale responses if a newer rating request for this same question was dispatched
+      if (masteryReqSeqRef.current[q.id] !== reqToken) return;
+
       if (res.status === 403) {
         const errBody = (await res.json().catch(() => ({}))) as { code?: string };
+        if (masteryReqSeqRef.current[q.id] !== reqToken) return;
         if (errBody.code === 'READONLY_DEMO') {
           setLocalFallbackActive(true);
           const { items, persisted } = updateLocalQuestionMasteryWithStatus(
@@ -582,11 +790,35 @@ export function QuizPanel({
       }
       if (!res.ok) {
         await loadQuestions();
+        return;
+      }
+      const savedData = (await res.json().catch(() => null)) as {
+        entry?: QuestionMasteryEntry | null;
+      } | null;
+      if (masteryReqSeqRef.current[q.id] !== reqToken) return;
+      if (savedData && 'entry' in savedData) {
+        setMasteryMap((prev) => {
+          const copy = { ...prev };
+          if (!savedData.entry) {
+            delete copy[q.id];
+          } else {
+            copy[q.id] = savedData.entry;
+          }
+          return copy;
+        });
       }
     } catch {
-      await loadQuestions();
+      if (masteryReqSeqRef.current[q.id] === reqToken) {
+        await loadQuestions();
+      }
     } finally {
-      setSavingId(null);
+      if (masteryReqSeqRef.current[q.id] === reqToken) {
+        setSavingById((prev) => {
+          const copy = { ...prev };
+          delete copy[q.id];
+          return copy;
+        });
+      }
     }
   };
 
@@ -823,6 +1055,192 @@ export function QuizPanel({
     }
   };
 
+  const handleCropStemImage = async (q: Question, page: number, blob: Blob) => {
+    if (!canMutateQuestions) return;
+    const form = new FormData();
+    form.append('target', 'stem');
+    form.append('image', new File([blob], `stem-p${page}.png`, { type: 'image/png' }));
+    const res = await fetch(
+      `/api/courses/${encodeURIComponent(courseId)}/questions/${encodeURIComponent(q.id)}/images`,
+      {
+        method: 'POST',
+        body: form,
+      },
+    );
+    const data = (await res.json()) as {
+      imageId?: string;
+      question?: Question;
+      error?: string;
+    };
+    if (!res.ok || !data.question) {
+      throw new Error(data.error || '保存裁剪题图失败');
+    }
+    setQuestions((prev) => prev.map((item) => (item.id === q.id ? data.question! : item)));
+  };
+
+  const handleDeleteStemImage = async (q: Question, imageId: string) => {
+    if (!canMutateQuestions) return;
+    const key = `${q.id}:${imageId}`;
+    setDeletingStemImgKey(key);
+    setStemImageErrors((prev) => {
+      if (!prev[q.id]) return prev;
+      const copy = { ...prev };
+      delete copy[q.id];
+      return copy;
+    });
+    try {
+      const res = await fetch(
+        `/api/courses/${encodeURIComponent(courseId)}/questions/${encodeURIComponent(q.id)}/images?imageId=${encodeURIComponent(imageId)}&target=stem`,
+        { method: 'DELETE' },
+      );
+      const data = (await res.json().catch(() => ({}))) as { question?: Question; error?: string };
+      if (!res.ok || !data.question) {
+        throw new Error(data.error || '删除原书裁剪题图失败');
+      }
+      setQuestions((prev) => prev.map((item) => (item.id === q.id ? data.question! : item)));
+    } catch (err) {
+      setStemImageErrors((prev) => ({
+        ...prev,
+        [q.id]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      setDeletingStemImgKey(null);
+    }
+  };
+
+  const toggleTutorDrawer = (q: Question, defaultIncludeImg: boolean) => {
+    if (readOnlyDemo) return;
+    setTutorOpenMap((prev) => {
+      const nextOpen = !prev[q.id];
+      if (nextOpen && tutorIncludeImageMap[q.id] === undefined) {
+        setTutorIncludeImageMap((m) => ({ ...m, [q.id]: defaultIncludeImg }));
+      }
+      return { ...prev, [q.id]: nextOpen };
+    });
+  };
+
+  const handleSendTutorAsk = async (q: Question, canAttachImage: boolean) => {
+    if (readOnlyDemo || tutorAskingMap[q.id]) return;
+    const rawMsg = (tutorInputs[q.id] ?? '').trim();
+    if (!rawMsg) return;
+
+    const priorTurns = tutorThreads[q.id] ?? [];
+    const history = buildTutorHistoryPayload(priorTurns);
+    const userTurnId = `u_${Date.now()}_${priorTurns.length}`;
+    const wantImage = canAttachImage && Boolean(tutorIncludeImageMap[q.id]);
+
+    setTutorInputs((prev) => ({ ...prev, [q.id]: '' }));
+    setTutorErrors((prev) => {
+      const copy = { ...prev };
+      delete copy[q.id];
+      return copy;
+    });
+    setTutorThreads((prev) => ({
+      ...prev,
+      [q.id]: [...(prev[q.id] ?? []), { id: userTurnId, role: 'user', content: rawMsg }],
+    }));
+    setTutorAskingMap((prev) => ({ ...prev, [q.id]: true }));
+
+    try {
+      const res = await fetch(
+        `/api/courses/${encodeURIComponent(courseId)}/questions/${encodeURIComponent(q.id)}/ask`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: rawMsg,
+            history,
+            includeImage: wantImage,
+            useMock,
+            ...(useMock && wantImage ? { mockVlm: true } : {}),
+          }),
+        },
+      );
+      const data = (await res.json()) as {
+        reply?: string;
+        model?: string;
+        usedVision?: boolean;
+        fallbackNotice?: string;
+        turnToken?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.reply) {
+        throw new Error(data.error || 'AI 助教追问失败');
+      }
+      const aiTurn: TutorChatTurn = {
+        id: `a_${Date.now()}_${priorTurns.length + 1}`,
+        role: 'assistant',
+        content: data.reply,
+        pairedQuestion: rawMsg,
+        turnToken: data.turnToken,
+        usedVision: data.usedVision,
+        fallbackNotice: data.fallbackNotice,
+        model: data.model,
+      };
+      setTutorThreads((prev) => ({
+        ...prev,
+        [q.id]: [...(prev[q.id] ?? []), aiTurn],
+      }));
+    } catch (err) {
+      // Roll back unpaired optimistic user turn on error so failed requests never leave orphan history entries
+      setTutorThreads((prev) => ({
+        ...prev,
+        [q.id]: (prev[q.id] ?? []).filter((t) => t.id !== userTurnId),
+      }));
+      setTutorInputs((prev) => ((prev[q.id] ?? '').trim() ? prev : { ...prev, [q.id]: rawMsg }));
+      setTutorErrors((prev) => ({
+        ...prev,
+        [q.id]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      setTutorAskingMap((prev) => {
+        const copy = { ...prev };
+        delete copy[q.id];
+        return copy;
+      });
+    }
+  };
+
+  const handleSaveTutorTurnToNote = async (q: Question, turn: TutorChatTurn) => {
+    if (!canMutateQuestions || turn.role !== 'assistant' || turn.savedToNote) return;
+    setSavingTutorNoteTurnId(turn.id);
+    setTutorErrors((prev) => {
+      const copy = { ...prev };
+      delete copy[q.id];
+      return copy;
+    });
+    try {
+      const appendBlock = formatTutorReplyNoteBlock(turn.pairedQuestion, turn.content);
+      const res = await fetch(
+        `/api/courses/${encodeURIComponent(courseId)}/questions/${encodeURIComponent(q.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ appendUserNote: appendBlock }),
+        },
+      );
+      const data = (await res.json()) as { question?: Question; error?: string };
+      if (!res.ok || !data.question) {
+        throw new Error(data.error || '存入本题笔记失败');
+      }
+      setQuestions((prev) => prev.map((item) => (item.id === q.id ? data.question! : item)));
+      if (editingId === q.id) {
+        setEditDraft((prev) => ({ ...prev, userNote: data.question!.userNote ?? prev.userNote }));
+      }
+      setTutorThreads((prev) => ({
+        ...prev,
+        [q.id]: (prev[q.id] ?? []).map((t) => (t.id === turn.id ? { ...t, savedToNote: true } : t)),
+      }));
+    } catch (err) {
+      setTutorErrors((prev) => ({
+        ...prev,
+        [q.id]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      setSavingTutorNoteTurnId(null);
+    }
+  };
+
   const runGenerateMore = async (targetChId: string) => {
     if (!targetChId || !canMutateQuestions) return;
     setGeneratingMore(true);
@@ -935,7 +1353,11 @@ export function QuizPanel({
       <div className="print-only print-doc-head">
         <h1>
           {courseTitle ? `${courseTitle} · ` : ''}
-          {masteryFilter === 'needs_review' ? '错题与待复习讲义' : '章节题库与解析'}
+          {masteryFilter === 'due_today'
+            ? '当前到期复习题单'
+            : masteryFilter === 'needs_review'
+              ? '错题与待复习讲义'
+              : '章节题库与解析'}
         </h1>
         <p>
           共 {visibleQuestions.length} 题
@@ -1040,6 +1462,18 @@ export function QuizPanel({
             >
               <span>全部</span>
               <span className="seg-count">{summary.total}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={masteryFilter === 'due_today'}
+              className={`seg-btn${masteryFilter === 'due_today' ? ' active' : ''}`}
+              onClick={() => setMasteryFilter('due_today')}
+              title="按艾宾浩斯遗忘曲线筛选当前时刻已到期的待复习与间隔巩固题目（按 24 小时滚动间隔与紧急度排序）"
+              data-testid="quiz-filter-due-today"
+            >
+              <span>当前已到期</span>
+              <span className="seg-count">{dueSummary.totalDue}</span>
             </button>
             <button
               type="button"
@@ -1259,11 +1693,13 @@ export function QuizPanel({
               ? `未找到与「${searchQuery.trim()}」匹配的题目。`
               : sourceFilter !== 'all'
                 ? '当前答案状态 / 题型筛选下暂无匹配题目。'
-                : masteryFilter === 'needs_review'
-                  ? '当前范围内暂无标记为「不会（错题）」或「再看一遍」的题目。'
-                  : masteryFilter === 'unmarked'
-                    ? '当前范围内全部题目均已标记状态，没有剩余未做新题。'
-                    : '当前范围内暂无标记为「已掌握」的题目。'}
+                : masteryFilter === 'due_today'
+                  ? '当前范围内已到期复习题目已全部完成，暂无待复习项。'
+                  : masteryFilter === 'needs_review'
+                    ? '当前范围内暂无标记为「不会（错题）」或「再看一遍」的题目。'
+                    : masteryFilter === 'unmarked'
+                      ? '当前范围内全部题目均已标记状态，没有剩余未做新题。'
+                      : '当前范围内暂无标记为「已掌握」的题目。'}
           </span>
           <button
             type="button"
@@ -1293,6 +1729,9 @@ export function QuizPanel({
           const isExerciseChapter = chObj?.kind === 'exercise';
           const masteryEntry = resolveQuestionMastery(q, masteryMap, hashIndex);
           const currentStatus = masteryEntry?.status;
+          const reviewHint = formatQuestionReviewHint(masteryEntry, nowMs);
+          const isSavingThisMastery = Boolean(savingById[q.id]);
+          const stemImgError = stemImageErrors[q.id];
           const choiceAnsweredWrong =
             hasAnswerText && q.type === 'choice' && Boolean(picked) && !isRight(q, picked);
 
@@ -1310,11 +1749,18 @@ export function QuizPanel({
           const solvingMode = solvingMap[q.id];
           const solveErr = solveErrors[q.id];
           const canVisionSolve = Boolean(questionPdf);
+          const stemImages = q.stemImageIds ?? [];
           const hasUserOverride =
             ansStatus === 'user_edited' ||
             Boolean(q.solvedBy) ||
             Boolean(q.userNote?.trim()) ||
-            Boolean(q.userImageIds?.length);
+            Boolean(q.userImageIds?.length) ||
+            stemImages.length > 0;
+          const isTutorOpen = Boolean(tutorOpenMap[q.id]);
+          const tutorTurns = tutorThreads[q.id] ?? [];
+          const isAskingTutor = Boolean(tutorAskingMap[q.id]);
+          const tutorError = tutorErrors[q.id];
+          const canAttachTutorImage = Boolean(questionPdf) && Boolean(hasVlm);
 
           return (
             <article
@@ -1353,6 +1799,15 @@ export function QuizPanel({
                       {MASTERY_BADGE[currentStatus].label}
                     </span>
                   )}
+                  {reviewHint && (
+                    <span
+                      className={reviewHint.isDue ? 'tag tag-amber mono num' : 'muted mono num'}
+                      style={{ fontSize: 11.5 }}
+                      data-testid="quiz-review-schedule-hint"
+                    >
+                      {reviewHint.label}
+                    </span>
+                  )}
                   {chTitle && (
                     <span className="muted" style={{ fontSize: 12.5 }}>
                       {chTitle}
@@ -1372,6 +1827,62 @@ export function QuizPanel({
                 <MathText text={q.stem} />
               </div>
 
+              {/* Clean Cropped Original-Book Stem Figures (Visible BEFORE Revealing Answer, Zero Spoiler) */}
+              {stemImages.length > 0 && (
+                <div className="quiz-stem-figures" data-testid="quiz-stem-images-display">
+                  {stemImages.map((imgId, imgIdx) => {
+                    const url = `/api/courses/${encodeURIComponent(courseId)}/question-images/${encodeURIComponent(imgId)}`;
+                    const deletingThis = deletingStemImgKey === `${q.id}:${imgId}`;
+                    return (
+                      <div key={imgId} className="quiz-stem-figure-item">
+                        <button
+                          type="button"
+                          className="quiz-stem-figure-btn"
+                          title="点击全屏放大查看题图"
+                          onClick={() =>
+                            setZoomedUserImage({
+                              url,
+                              title: `${q.sourceNumber || `第 ${idx + 1} 题`} · 题图 ${imgIdx + 1}`,
+                            })
+                          }
+                          data-testid="quiz-stem-image-zoom-btn"
+                        >
+                          <img
+                            src={url}
+                            alt={`本题裁剪题图 ${imgIdx + 1}`}
+                            className="quiz-stem-figure-img"
+                            loading="lazy"
+                          />
+                        </button>
+                        {canMutateQuestions && (
+                          <button
+                            type="button"
+                            className="quiz-stem-figure-remove no-print"
+                            disabled={deletingThis}
+                            aria-label={`删除题图 ${imgIdx + 1}`}
+                            title="删除此裁剪题图"
+                            onClick={() => void handleDeleteStemImage(q, imgId)}
+                            data-testid="quiz-stem-image-delete-btn"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {stemImgError && (
+                <div
+                  className="notice-strip notice-danger no-print"
+                  style={{ padding: '5px 10px', fontSize: 12 }}
+                  data-testid="quiz-stem-image-error"
+                >
+                  <span>{stemImgError}</span>
+                </div>
+              )}
+
               {/* Inline Original Book Figure / Page Preview (collapsed by default; exercise chapters & on-demand only) */}
               {questionPdf &&
                 (isStemPdfOpen ? (
@@ -1389,6 +1900,16 @@ export function QuizPanel({
                     badgeText={questionPdf.sourceName}
                     onJumpToReader={() => onJump(questionPdf.citation)}
                     onCollapse={() => setStemPdfExpanded((prev) => ({ ...prev, [q.id]: false }))}
+                    onCropToStemImage={
+                      canMutateQuestions
+                        ? (blob) => handleCropStemImage(q, questionPdf.page, blob)
+                        : undefined
+                    }
+                    cropDisabledReason={
+                      stemImages.length >= MAX_STEM_IMAGES_PER_CARD
+                        ? `单题最多支持 ${MAX_STEM_IMAGES_PER_CARD} 张题图，请先悬停已有题图删除后再裁剪`
+                        : undefined
+                    }
                     testId="quiz-stem-pdf-preview"
                   />
                 ) : isExerciseChapter || revealed ? (
@@ -1402,11 +1923,13 @@ export function QuizPanel({
                     >
                       <IconPage />
                       <span>
-                        {figInfo.hasFigure
-                          ? `展开原书题图（p.${questionPdf.page}）`
-                          : isExerciseChapter
-                            ? `展开原书 p.${questionPdf.page}`
-                            : `查看原书讲义 p.${questionPdf.page}`}
+                        {stemImages.length > 0
+                          ? `展开原书 p.${questionPdf.page}${canMutateQuestions ? '（补裁题图）' : ''}`
+                          : figInfo.hasFigure
+                            ? `展开原书题图（p.${questionPdf.page}）`
+                            : isExerciseChapter
+                              ? `展开原书 p.${questionPdf.page}`
+                              : `查看原书讲义 p.${questionPdf.page}`}
                       </span>
                     </button>
                     {figInfo.hasFigure && (
@@ -1576,44 +2099,66 @@ export function QuizPanel({
                             本题当前仅拆出原题（尚无参考答案），可按需发起单题 AI
                             求解、录入个人答案，或在构建页导入配套答案册一键回填。
                           </span>
-                          {canMutateQuestions && (
+                          {!readOnlyDemo && (
                             <div className="row no-print" style={{ gap: 6 }}>
                               <button
                                 type="button"
-                                className="btn btn-sm btn-primary"
-                                disabled={Boolean(solvingMode)}
+                                className={`btn btn-sm ${isTutorOpen ? 'btn-primary' : 'btn-ghost'}`}
+                                style={{ height: 26, padding: '0 9px', fontSize: 12 }}
                                 onClick={() =>
-                                  handleSolveQuestion(
-                                    q,
-                                    figInfo.hasFigure && canVisionSolve ? 'vision' : 'text',
-                                  )
+                                  toggleTutorDrawer(q, canAttachTutorImage && figInfo.hasFigure)
                                 }
-                                data-testid="quiz-sheet-ai-solve-btn"
+                                data-testid="quiz-tutor-toggle-btn"
                               >
-                                {solvingMode
-                                  ? 'AI 求解中…'
-                                  : figInfo.hasFigure && canVisionSolve
-                                    ? '看原图 AI 求解'
-                                    : 'AI 求解'}
+                                <IconChat />
+                                <span>
+                                  {isTutorOpen
+                                    ? '收起追问'
+                                    : tutorTurns.length > 0
+                                      ? `追问 AI (${Math.ceil(tutorTurns.length / 2)})`
+                                      : '追问 AI'}
+                                </span>
                               </button>
-                              {figInfo.hasFigure && canVisionSolve && (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  disabled={Boolean(solvingMode)}
-                                  onClick={() => handleSolveQuestion(q, 'text')}
-                                >
-                                  纯文本求解
-                                </button>
+                              {canMutateQuestions && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-primary"
+                                    disabled={Boolean(solvingMode)}
+                                    onClick={() =>
+                                      handleSolveQuestion(
+                                        q,
+                                        figInfo.hasFigure && canVisionSolve ? 'vision' : 'text',
+                                      )
+                                    }
+                                    data-testid="quiz-sheet-ai-solve-btn"
+                                  >
+                                    {solvingMode
+                                      ? 'AI 求解中…'
+                                      : figInfo.hasFigure && canVisionSolve
+                                        ? '看原图 AI 求解'
+                                        : 'AI 求解'}
+                                  </button>
+                                  {figInfo.hasFigure && canVisionSolve && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm"
+                                      disabled={Boolean(solvingMode)}
+                                      onClick={() => handleSolveQuestion(q, 'text')}
+                                    >
+                                      纯文本求解
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => openInlineEditor(q)}
+                                  >
+                                    <IconEdit />
+                                    <span>编辑答案</span>
+                                  </button>
+                                </>
                               )}
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => openInlineEditor(q)}
-                              >
-                                <IconEdit />
-                                <span>编辑答案</span>
-                              </button>
                             </div>
                           )}
                         </div>
@@ -1638,55 +2183,77 @@ export function QuizPanel({
                               )}
                             </div>
 
-                            {canMutateQuestions && (
+                            {!readOnlyDemo && (
                               <div className="row no-print" style={{ gap: 6 }}>
                                 <button
                                   type="button"
-                                  className="btn btn-sm btn-ghost"
-                                  style={{ height: 26, padding: '0 8px', fontSize: 12 }}
-                                  disabled={Boolean(solvingMode)}
-                                  onClick={() => handleSolveQuestion(q, 'diagram_only')}
-                                  data-testid="quiz-diagram-only-btn"
-                                  title="保留当前答案与解析不变，仅针对本题绘制专属数图结合示意图"
+                                  className={`btn btn-sm ${isTutorOpen ? 'btn-primary' : 'btn-ghost'}`}
+                                  style={{ height: 26, padding: '0 9px', fontSize: 12 }}
+                                  onClick={() =>
+                                    toggleTutorDrawer(q, canAttachTutorImage && figInfo.hasFigure)
+                                  }
+                                  data-testid="quiz-tutor-toggle-btn"
                                 >
-                                  {solvingMode === 'diagram_only'
-                                    ? '绘图中…'
-                                    : q.diagram
-                                      ? '重画解析图'
-                                      : '补画解析图'}
+                                  <IconChat />
+                                  <span>
+                                    {isTutorOpen
+                                      ? '收起追问'
+                                      : tutorTurns.length > 0
+                                        ? `追问 AI (${Math.ceil(tutorTurns.length / 2)})`
+                                        : '追问 AI'}
+                                  </span>
                                 </button>
-                                {canVisionSolve && (
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm btn-ghost"
-                                    style={{ height: 26, padding: '0 8px', fontSize: 12 }}
-                                    disabled={Boolean(solvingMode)}
-                                    onClick={() => handleSolveQuestion(q, 'vision')}
-                                    data-testid="quiz-vision-resolve-btn"
-                                  >
-                                    {solvingMode === 'vision' ? '看图重解中…' : '看原图重解'}
-                                  </button>
+                                {canMutateQuestions && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost"
+                                      style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                      disabled={Boolean(solvingMode)}
+                                      onClick={() => handleSolveQuestion(q, 'diagram_only')}
+                                      data-testid="quiz-diagram-only-btn"
+                                      title="保留当前答案与解析不变，仅针对本题绘制专属数图结合示意图"
+                                    >
+                                      {solvingMode === 'diagram_only'
+                                        ? '绘图中…'
+                                        : q.diagram
+                                          ? '重画解析图'
+                                          : '补画解析图'}
+                                    </button>
+                                    {canVisionSolve && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm btn-ghost"
+                                        style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                        disabled={Boolean(solvingMode)}
+                                        onClick={() => handleSolveQuestion(q, 'vision')}
+                                        data-testid="quiz-vision-resolve-btn"
+                                      >
+                                        {solvingMode === 'vision' ? '看图重解中…' : '看原图重解'}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost"
+                                      style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                      disabled={Boolean(solvingMode)}
+                                      onClick={() => handleSolveQuestion(q, 'text')}
+                                      data-testid="quiz-text-resolve-btn"
+                                    >
+                                      {solvingMode === 'text' ? '求解中…' : '重新求解'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost"
+                                      style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                      onClick={() => openInlineEditor(q)}
+                                      data-testid="quiz-edit-answer-btn"
+                                    >
+                                      <IconEdit />
+                                      <span>编辑答案</span>
+                                    </button>
+                                  </>
                                 )}
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-ghost"
-                                  style={{ height: 26, padding: '0 8px', fontSize: 12 }}
-                                  disabled={Boolean(solvingMode)}
-                                  onClick={() => handleSolveQuestion(q, 'text')}
-                                  data-testid="quiz-text-resolve-btn"
-                                >
-                                  {solvingMode === 'text' ? '求解中…' : '重新求解'}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-ghost"
-                                  style={{ height: 26, padding: '0 8px', fontSize: 12 }}
-                                  onClick={() => openInlineEditor(q)}
-                                  data-testid="quiz-edit-answer-btn"
-                                >
-                                  <IconEdit />
-                                  <span>编辑答案</span>
-                                </button>
                               </div>
                             )}
                           </div>
@@ -1969,16 +2536,20 @@ export function QuizPanel({
                       <button
                         type="button"
                         className={`mastery-btn${currentStatus === 'mastered' ? ' is-mastered' : ''}`}
-                        disabled={savingId === q.id}
+                        disabled={isSavingThisMastery}
                         onClick={() => handleSetMastery(q, 'mastered')}
+                        data-testid="quiz-mastery-btn-mastered"
                       >
-                        已掌握
+                        {currentStatus === 'mastered' && reviewHint?.isDue
+                          ? '巩固已掌握'
+                          : '已掌握'}
                       </button>
                       <button
                         type="button"
                         className={`mastery-btn${currentStatus === 'review' ? ' is-review' : ''}`}
-                        disabled={savingId === q.id}
+                        disabled={isSavingThisMastery}
                         onClick={() => handleSetMastery(q, 'review')}
+                        data-testid="quiz-mastery-btn-review"
                       >
                         再看一遍
                       </button>
@@ -1991,21 +2562,230 @@ export function QuizPanel({
                               ? ' is-recommended'
                               : ''
                         }`}
-                        disabled={savingId === q.id}
+                        disabled={isSavingThisMastery}
                         onClick={() => handleSetMastery(q, 'wrong')}
+                        data-testid="quiz-mastery-btn-wrong"
                       >
                         不会（入错题）
                       </button>
+                      {currentStatus && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          style={{ height: 28, padding: '0 8px', fontSize: 12 }}
+                          disabled={isSavingThisMastery}
+                          onClick={() => handleSetMastery(q, null)}
+                          data-testid="quiz-clear-mastery-btn"
+                        >
+                          取消标记
+                        </button>
+                      )}
                     </div>
                     <span className="muted" style={{ fontSize: 12 }}>
                       {choiceAnsweredWrong && !currentStatus
                         ? '答错建议标记「不会（入错题）」'
                         : readOnlyDemo
                           ? '进度暂存于当前浏览器'
-                          : currentStatus
-                            ? '再次点击可取消标记'
-                            : '标记后自动同步至错题筛选与闪卡'}
+                          : currentStatus && reviewHint?.isDue
+                            ? '本题已到期，点击对应掌握状态即可推进下一轮艾宾浩斯间隔'
+                            : currentStatus
+                              ? '可随时切换状态或点击「取消标记」清除记录'
+                              : '标记后自动同步至错题筛选与闪卡'}
                     </span>
+                  </div>
+                </div>
+              )}
+
+              {open && isTutorOpen && !readOnlyDemo && (
+                <div className="quiz-tutor-drawer no-print" data-testid="quiz-tutor-drawer">
+                  <div className="row-between">
+                    <div className="row" style={{ gap: 8 }}>
+                      <strong style={{ fontSize: 13 }}>追问 AI 助教</strong>
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        紧扣本题题干与当前解析分步答疑（支持多轮对话与公式渲染）
+                      </span>
+                    </div>
+                    <div className="row" style={{ gap: 6 }}>
+                      {tutorTurns.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          style={{ height: 24, padding: '0 7px', fontSize: 12 }}
+                          disabled={isAskingTutor}
+                          onClick={() => setTutorThreads((prev) => ({ ...prev, [q.id]: [] }))}
+                        >
+                          清空记录
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        style={{ height: 24, padding: '0 7px', fontSize: 12 }}
+                        onClick={() => setTutorOpenMap((prev) => ({ ...prev, [q.id]: false }))}
+                      >
+                        收起
+                      </button>
+                    </div>
+                  </div>
+
+                  {tutorTurns.length > 0 && (
+                    <div className="quiz-tutor-thread" data-testid="quiz-tutor-thread">
+                      {tutorTurns.map((turn) =>
+                        turn.role === 'user' ? (
+                          <div
+                            key={turn.id}
+                            className="quiz-tutor-user"
+                            data-testid="quiz-tutor-msg-user"
+                          >
+                            <MathText text={turn.content} />
+                          </div>
+                        ) : (
+                          <div
+                            key={turn.id}
+                            className="quiz-tutor-ai"
+                            data-testid="quiz-tutor-msg-ai"
+                          >
+                            {turn.fallbackNotice && (
+                              <div
+                                className="notice-strip notice-amber"
+                                style={{ padding: '4px 9px', fontSize: 12 }}
+                              >
+                                <span>{turn.fallbackNotice}</span>
+                              </div>
+                            )}
+                            <div>
+                              <MathText text={turn.content} />
+                            </div>
+                            <div className="quiz-tutor-ai-foot">
+                              <span className="muted mono" style={{ fontSize: 11.5 }}>
+                                AI 助教{turn.usedVision ? ' · 已附原书页图' : ''}
+                              </span>
+                              {canMutateQuestions ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  style={{
+                                    height: 25,
+                                    padding: '0 9px',
+                                    fontSize: 12,
+                                    ...(turn.savedToNote
+                                      ? {
+                                          color: 'var(--green)',
+                                          borderColor: 'var(--green-border)',
+                                          background: 'var(--green-soft)',
+                                        }
+                                      : {}),
+                                  }}
+                                  disabled={
+                                    Boolean(turn.savedToNote) || savingTutorNoteTurnId === turn.id
+                                  }
+                                  onClick={() => void handleSaveTutorTurnToNote(q, turn)}
+                                  data-testid="quiz-tutor-save-note-btn"
+                                >
+                                  {turn.savedToNote
+                                    ? '✓ 已存入本题笔记'
+                                    : savingTutorNoteTurnId === turn.id
+                                      ? '存入中…'
+                                      : '存入本题笔记'}
+                                </button>
+                              ) : (
+                                <span className="muted" style={{ fontSize: 11.5 }}>
+                                  示例课只读，自建课程可一键存入笔记
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ),
+                      )}
+                      {isAskingTutor && (
+                        <div className="muted" style={{ fontSize: 12.5, padding: '2px 4px' }}>
+                          AI 助教正在结合本题推导答疑…
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {tutorTurns.length === 0 && isAskingTutor && (
+                    <div className="muted" style={{ fontSize: 12.5, padding: '2px 4px' }}>
+                      AI 助教正在结合本题推导答疑…
+                    </div>
+                  )}
+
+                  {tutorError && (
+                    <div
+                      className="notice-strip notice-danger"
+                      style={{ padding: '6px 10px', fontSize: 12.5 }}
+                      data-testid="quiz-tutor-error"
+                    >
+                      <span>{tutorError}</span>
+                    </div>
+                  )}
+
+                  <div className="quiz-tutor-compose">
+                    <textarea
+                      className="textarea"
+                      rows={2}
+                      style={{ minHeight: 56, fontSize: 13.5 }}
+                      placeholder="输入卡壳的步骤或疑问（如：为什么这一步可以直接代入泰勒展开？Enter 发送，Shift+Enter 换行）…"
+                      value={tutorInputs[q.id] ?? ''}
+                      disabled={isAskingTutor}
+                      onChange={(e) =>
+                        setTutorInputs((prev) => ({ ...prev, [q.id]: e.target.value }))
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleSendTutorAsk(q, canAttachTutorImage);
+                        }
+                      }}
+                      data-testid="quiz-tutor-input"
+                    />
+                    <div className="row-between">
+                      <label
+                        className="row"
+                        style={{
+                          gap: 6,
+                          fontSize: 12.5,
+                          color: canAttachTutorImage ? 'var(--ink-2)' : 'var(--muted)',
+                          cursor: canAttachTutorImage ? 'pointer' : 'not-allowed',
+                        }}
+                        title={
+                          !questionPdf
+                            ? '本题暂无原书 PDF 页码出处'
+                            : !hasVlm
+                              ? '需先在模型设置页配置支持视觉的 VLM 后方可选用'
+                              : `将原书第 ${questionPdf.page} 页高清截图一并发送给视觉助教`
+                        }
+                      >
+                        <input
+                          type="checkbox"
+                          style={{ accentColor: 'var(--brand)' }}
+                          checked={canAttachTutorImage && Boolean(tutorIncludeImageMap[q.id])}
+                          disabled={!canAttachTutorImage || isAskingTutor}
+                          onChange={(e) =>
+                            setTutorIncludeImageMap((prev) => ({
+                              ...prev,
+                              [q.id]: e.target.checked,
+                            }))
+                          }
+                          data-testid="quiz-tutor-include-image-checkbox"
+                        />
+                        <span>
+                          附带原书页图{questionPdf ? ` (p.${questionPdf.page})` : ''}
+                          {!questionPdf ? '（无 PDF 来源）' : !hasVlm ? '（需配置 VLM）' : ''}
+                        </span>
+                      </label>
+
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={isAskingTutor || !(tutorInputs[q.id] ?? '').trim()}
+                        onClick={() => void handleSendTutorAsk(q, canAttachTutorImage)}
+                        data-testid="quiz-tutor-send-btn"
+                      >
+                        {isAskingTutor ? '答疑中…' : '发送追问'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}

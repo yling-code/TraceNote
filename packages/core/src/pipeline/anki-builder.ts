@@ -140,13 +140,16 @@ export function buildAnkiCards(params: BuildAnkiCardsParams): AnkiCard[] {
     const inferredSuffix =
       ansStatus === 'inferred' ? '（模型解答）' : ansStatus === 'user_edited' ? '（自订答案）' : '';
     const noteSuffix = q.userNote?.trim() ? `\n个人笔记：${q.userNote.trim()}` : '';
+    const stemImgSuffix = q.stemImageIds?.length
+      ? `\n[含原书题图：${q.stemImageIds.length} 张]`
+      : '';
     add({
       courseId: params.courseId,
       chapterId: q.chapterId,
       questionId: q.id,
       questionDedupeHash: q.dedupeHash,
       kind: 'question',
-      front: `[${prefixNum}${TYPE_LABELS[q.type]} · ${q.difficulty}]\n${q.stem}${q.options?.length ? `\n${q.options.join('\n')}` : ''}`,
+      front: `[${prefixNum}${TYPE_LABELS[q.type]} · ${q.difficulty}]\n${q.stem}${stemImgSuffix}${q.options?.length ? `\n${q.options.join('\n')}` : ''}`,
       back: `答案：${q.answer}${inferredSuffix}\n解析：${q.explanation}${noteSuffix}`,
       tags: ['course-notes', q.chapterId, 'question', q.type, ...extraTags],
       citations: q.citations,

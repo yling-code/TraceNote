@@ -9,8 +9,8 @@
 **PDF Handouts / Problem Books / Solution Manuals + Lecture Transcripts → Source-Linked 3-Layer Notes + Full Exercise Mistake Queue + 3D Flashcards (100% Local-First)**
 
 - **Zero-Install Launch**: [**Download Windows Portable ZIP (GitHub Releases)**](https://github.com/yling-code/TraceNote/releases) — extract and double-click to launch silently in a standalone app window with a built-in zero-API-key Calculus demo course
-- **Built for Whole Textbooks & Problem Workbooks**: Stream 200 MB+ PDFs page-by-page, pick specific chapters to build, backfill official answers from a separate solution manual PDF by problem number, and cleanly separate **Original Book Exercises** from **AI Practice Questions**
-- **Traceable Study Loop & Local Privacy**: Every formula, takeaway, and question links back to exact pages (`pdf:p2` / `答案册·p12` / `transcript:03:46`), with visual Mermaid/SVG explanation diagrams, 3D flashcards, Anki (CSV) / Excel (`.xlsx`) / Markdown export, and white-paper exam printing
+- **Built for Whole Textbooks & Problem Workbooks**: Stream 200 MB+ PDFs page-by-page, pick specific chapters to build, backfill official answers from a separate solution manual PDF by problem number, separate **Original Book Exercises** from **AI Practice Questions**, and **crop crisp high-res figures** directly beneath each problem stem
+- **Complete Study & Sharing Loop, 100% Local Privacy**: Every formula and solution links back to exact pages (`pdf:p2` / `答案册·p12` / `transcript:03:46`), paired with a **Single-Question AI Tutor**, **SM-2 Spaced Repetition Scheduling**, **one-click `.tracenote.zip` shareable course bundles**, 3D flashcards, Anki / Excel / Markdown exports, and white-paper exam printing
 
 [Screenshots](#screenshots) · [Quick Start](#quick-start) · [Key Features](#key-features) · [Models & Estimated Cost](#models--estimated-cost) · [FAQ](#faq) · [Changelog](./CHANGELOG.md) · [For Developers](#for-developers)
 
@@ -104,16 +104,22 @@ Open **Settings (`/settings`) → Version & Updates** and click **Check for Upda
 2. **Full Problem-Book Extraction + Companion Solution Manual Auto-Backfill**
    - Automatically detect or manually mark exercise pages to extract every original problem losslessly (with an **Extract-Only** fast mode that skips blind AI guessing);
    - Import any standalone **Companion Answer Book (`answer_key`)** PDF (whole-book or per-chapter, text or scanned) to stitch multi-page proofs, strip leading difficulty/tag metadata lines from brief answers, backfill official solutions by problem number, attach `答案册·pN` page jumps, and skip re-running finished chapters.
-3. **Original Book Exercises vs. AI Practice Separation + On-Demand Page Previews & Visual Diagrams**
-   - Top-level quiz switcher separates **All / Original Book Exercises / AI Practice Questions** with honest badges, paired with a 3-state mistake queue (**Mastered / Review Again / Missed**) and instant search;
-   - **Collapsed by default (no spoilers)**: expand original figure pages or companion answer-book pages inline on click with a fullscreen zoom Lightbox without leaving the quiz;
+3. **Original Book Exercises vs. AI Practice Separation + High-Res Stem Figure Cropping & Visual Diagrams**
+   - Top-level quiz switcher separates **All / Original Book Exercises / AI Practice Questions** with honest badges, paired with explicit rating & clear buttons (**Mastered / Review Again / Missed / Clear**) and instant search;
+   - **Collapsed by default (no spoilers) + High-Res Figure Cropper**: expand original figure pages inline on click and drag a rectangle to crop clean textbook diagrams at high DPI directly beneath the question stem (up to 4 clean stem figures per question, visible before revealing the answer);
    - **All-discipline visual explanations**: renders adaptive Mermaid and whitelist-sanitized geometric SVG diagrams, plus a one-click **"Draw Diagram Only"** button per question that generates a tailored diagram while preserving official or edited answers untouched.
-4. **On-Demand Single-Question AI / Vision Solve + Inline Editing & `Ctrl+V` Image Paste**
-   - Solve unanswered or diagram-heavy problems on demand by sending the original PDF page image directly to your Vision LLM;
-   - Edit answers, explanations, and personal notes inline, paste clipboard screenshots directly via **`Ctrl+V`**, and protect your edits permanently from rebuilds and backfills.
-5. **Selective Chapter Build, Incremental Appending & Crash-Resilient Resume**
+4. **Single-Question AI Tutor + On-Demand Vision Solve + Inline Editing & `Ctrl+V` Image Paste**
+   - Built-in **"Ask AI Tutor"** multi-turn drawer on every question card: automatically attaches the stem, effective solution, and exact cited source pages (with optional original PDF page image for VLM vision tutoring and graceful text fallback), and supports one-click atomic **"Save to Question Note"**;
+   - Solve unanswered or diagram-heavy problems on demand via Vision LLM, or edit answers/explanations/notes inline and paste screenshots via **`Ctrl+V`** (permanently protected from rebuilds and backfills).
+5. **Ebbinghaus / SM-2 Spaced Repetition Scheduling**
+   - Mastery ratings automatically schedule next review intervals (`1d → 3d → growing up to 180d`) with due-date gating and idempotency protection so repeated clicks never inflate schedules;
+   - Course cards on the workbench display a lightweight **Due Review** badge with one-click jump into the urgency-sorted **"Currently Due"** filter; 100% backward-compatible with pre-v0.4.0 `mastery.jsonl` without flooding due lists on upgrade.
+6. **Whole-Course Shareable Bundles (`.tracenote.zip`) — Privacy-Safe Export & Zero-Key Import**
+   - Pure-JS streaming ZIP exporter/importer (zero native deps, UTF-8 & ZIP64 read support) lets you share a complete course with classmates or migrate machines; private personal notes, manual edits, and mastery logs are **opt-in (unchecked by default)**, and API keys / `config.json` / `.env` / `jobs/` are **never** packaged;
+   - Drag and drop any `.tracenote.zip` on the Home or Import page to restore notes, formulas, quiz banks, cropped figures, and flashcards in seconds without an API key—always allocated a brand-new `courseId` with strict Zip Slip, symlink, Zip Bomb, and SHA-256 verification.
+7. **Selective Chapter Build, Incremental Appending & Crash-Resilient Resume**
    - Drop an entire textbook in once and check only the chapters or PDFs you want to build now; append new chapters or answer books anytime with zero duplicate billing on finished chapters or cached VLM pages.
-6. **High-Signal 3D Flashcards, Anki / Excel / Markdown Exports & Exam Print**
+8. **High-Signal 3D Flashcards, Anki / Excel / Markdown Exports & Exam Print**
    - Keyboard-friendly 3D flashcard studio focused on formulas, pitfalls, and mistakes;
    - Export **Anki 2.1.55+ UTF-8 (no BOM) CSV**, **native styled Excel (`.xlsx`)** workbooks, **Markdown** notes & mistake books (Obsidian / Notion ready), or clean white-paper **Print / Save as PDF** exam sheets.
 
@@ -146,6 +152,9 @@ Use the **Original Book Exercises** tab at the top of the Quiz page — mastery 
 
 **Q: Do I need to manually split a 200 MB textbook PDF by chapter before uploading?**
 No. TraceNote streams uploads directly to disk, loads pages lazily via 256 KB HTTP Range chunks, and lets you select individual chapters to build first.
+
+**Q: Does sharing a `.tracenote.zip` course bundle expose my API keys or personal notes?**
+Never. Export uses a strict course-directory allowlist that never touches `data/config.json`, `.env`, `jobs/`, or `.lock`. Personal notes/overrides and mastery records are **unchecked by default** and only included if you explicitly opt in for personal backup.
 
 **Q: What is the difference between Anki (CSV) and Excel (`.xlsx`) export?**
 - **Anki (CSV)**: UTF-8 without BOM with Anki 2.1.55+ headers and MathJax formulas ready for Anki Desktop;

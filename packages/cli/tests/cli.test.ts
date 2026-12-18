@@ -267,8 +267,8 @@ describe('course-notes CLI (status / build / export / questions / mastery / manu
     expect(manualRes.stdout).toContain('已保存');
     expect(manualRes.stdout).toContain('已重生成章节');
 
-    // Verify CLI --help banner reports current v0.3.3 version
+    // Verify CLI --help banner reports current v0.4.0 version
     const helpRes = await execFileAsync(process.execPath, [cliBin, '--help']);
-    expect(helpRes.stdout).toContain('CLI v0.3.3');
+    expect(helpRes.stdout).toContain('CLI v0.4.0');
   });
 });

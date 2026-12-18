@@ -122,6 +122,7 @@ export function applyQuestionOverride(
     solvedBy: ov.solvedBy ?? q.solvedBy,
     userNote: ov.userNote !== undefined ? ov.userNote : q.userNote,
     userImageIds: ov.userImageIds !== undefined ? ov.userImageIds : q.userImageIds,
+    stemImageIds: ov.stemImageIds !== undefined ? ov.stemImageIds : q.stemImageIds,
   };
 }
 
@@ -239,6 +240,17 @@ export class ValidationError extends CourseNotesError {
   constructor(message: string) {
     super(message, 400, 'VALIDATION_ERROR');
     this.name = 'ValidationError';
+  }
+}
+
+export class UpstreamProviderError extends CourseNotesError {
+  constructor(
+    message: string,
+    readonly retryable = false,
+    readonly upstreamStatus?: number,
+  ) {
+    super(message, 502, 'UPSTREAM_PROVIDER_ERROR');
+    this.name = 'UpstreamProviderError';
   }
 }
 
@@ -477,7 +489,7 @@ export class FSStore {
       const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
       const courses: Course[] = [];
       for (const e of entries) {
-        if (!e.isDirectory()) continue;
+        if (!e.isDirectory() || e.name.startsWith('.')) continue;
         const c = await readJsonIfExists(
           path.join(root, e.name, 'course.json'),
           CourseSchema,
@@ -491,6 +503,30 @@ export class FSStore {
       );
       return courses;
     });
+  }
+
+  /** Sweep orphaned `.importing_*` / `.imp_*` bundle staging directories left behind by abrupt crashes. */
+  async cleanupStaleImportingDirs(maxAgeMs = 6 * 60 * 60 * 1000): Promise<number> {
+    const root = path.join(this.dataDir, 'courses');
+    const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
+    const now = Date.now();
+    let removed = 0;
+    for (const e of entries) {
+      if (!e.isDirectory() || (!e.name.startsWith('.importing_') && !e.name.startsWith('.imp_'))) {
+        continue;
+      }
+      const fullPath = path.join(root, e.name);
+      try {
+        const st = await fs.stat(fullPath);
+        if (now - st.mtimeMs >= maxAgeMs) {
+          await fs.rm(fullPath, { recursive: true, force: true });
+          removed++;
+        }
+      } catch {
+        /* ignore concurrent removal */
+      }
+    }
+    return removed;
   }
 
   private async allocateRawRelativePath(
@@ -984,7 +1020,7 @@ export class FSStore {
       const cDirs = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
       const jobs: Job[] = [];
       for (const d of cDirs) {
-        if (!d.isDirectory()) continue;
+        if (!d.isDirectory() || d.name.startsWith('.')) continue;
         const jDir = path.join(root, d.name, 'jobs');
         for (const f of await fs.readdir(jDir).catch(() => [])) {
           if (!f.endsWith('.json')) continue;

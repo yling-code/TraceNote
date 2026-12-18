@@ -21,6 +21,7 @@ export interface TextCompletionRequest {
       | 'exercise_batch'
       | 'more_questions'
       | 'solve_question'
+      | 'question_tutor'
       | 'answer_key_extract';
     exerciseSolveMode?: 'extract_only' | 'solve_all';
     unitKey?: string;
@@ -49,6 +50,8 @@ export interface VisionOcrRequest {
   /** Optional full list of 1-based page numbers represented by pngBuffer + extraPngBuffers. */
   pages?: number[];
   sourceId: string;
+  /** Optional dedicated system prompt sent as a real `role: 'system'` message separate from untrusted user content. */
+  systemPrompt?: string;
   prompt?: string;
   signal?: AbortSignal;
 }

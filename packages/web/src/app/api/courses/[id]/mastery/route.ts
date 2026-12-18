@@ -41,16 +41,41 @@ export async function PUT(req: Request, ctx: Ctx): Promise<NextResponse> {
       status?: MasteryStatus | null;
       lastAnswer?: string;
       incrementAttempt?: boolean;
+      idempotencyKey?: string;
     };
     const questionId = b.questionId?.trim();
     if (!questionId) {
       return NextResponse.json({ error: '缺少 questionId' }, { status: 400 });
     }
+    if (!('status' in b) || b.status === undefined) {
+      return NextResponse.json(
+        { error: '缺少 status 字段（允许值：mastered | review | wrong | null）' },
+        { status: 400 },
+      );
+    }
+    if (
+      b.status !== null &&
+      b.status !== 'mastered' &&
+      b.status !== 'review' &&
+      b.status !== 'wrong'
+    ) {
+      return NextResponse.json(
+        {
+          error: `无效的 status 值：${String(b.status)}（允许值：mastered | review | wrong | null）`,
+        },
+        { status: 400 },
+      );
+    }
+    const idempotencyKey =
+      typeof b.idempotencyKey === 'string' && b.idempotencyKey.trim().length > 0
+        ? b.idempotencyKey.trim().slice(0, 128)
+        : undefined;
     const res = await svc.setQuestionMastery(id, {
       questionId,
-      status: b.status ?? null,
+      status: b.status,
       lastAnswer: b.lastAnswer,
       incrementAttempt: b.incrementAttempt,
+      idempotencyKey,
     });
     return NextResponse.json(res);
   } catch (err) {

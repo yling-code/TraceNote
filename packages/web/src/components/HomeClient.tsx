@@ -1,8 +1,17 @@
 'use client';
 
 import Link from 'next/link';
-import { useState } from 'react';
-import { formatCourseUnitSummary, type Capabilities, type Course } from '@course-notes/core/shared';
+import { useEffect, useState } from 'react';
+import {
+  computeDueReviewSummary,
+  formatCourseUnitSummary,
+  type Capabilities,
+  type Course,
+  type Question,
+} from '@course-notes/core/shared';
+import { getLocalMasteryStorageKey, loadLocalMasteryMap } from '@/lib/local-mastery';
+import { IconArchive, IconClock } from './BrandIcons';
+import { BundleImportModal } from './BundleImportForm';
 
 const STATUS_TAG: Record<Course['status'], { label: string; cls: string } | null> = {
   draft: { label: '草稿', cls: 'tag' },
@@ -16,18 +25,97 @@ const STATUS_TAG: Record<Course['status'], { label: string; cls: string } | null
 
 export function HomeClient({
   initialCourses,
+  initialDueCounts = {},
   capabilities,
   readOnlyDemo = false,
 }: {
   initialCourses: Course[];
+  initialDueCounts?: Record<string, number>;
   capabilities: Capabilities;
   readOnlyDemo?: boolean;
 }) {
   const [courses, setCourses] = useState(initialCourses);
+  const [dueCounts, setDueCounts] = useState<Record<string, number>>(initialDueCounts);
+  const [bundleModalOpen, setBundleModalOpen] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [renamingBusy, setRenamingBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const syncReadOnlyDueCounts = async () => {
+      const nextDue: Record<string, number> = {};
+      await Promise.all(
+        initialCourses.map(async (c) => {
+          const localMap = loadLocalMasteryMap(c.id);
+          if (Object.keys(localMap).length === 0) {
+            nextDue[c.id] = 0;
+            return;
+          }
+          try {
+            const res = await fetch(`/api/courses/${encodeURIComponent(c.id)}?view=questions`);
+            if (!res.ok) return;
+            const d = (await res.json()) as { questions?: Question[] };
+            nextDue[c.id] = computeDueReviewSummary(d.questions ?? [], localMap).totalDue;
+          } catch {
+            /* ignore */
+          }
+        }),
+      );
+      if (active) setDueCounts(nextDue);
+    };
+
+    const refreshFromServer = async () => {
+      try {
+        const res = await fetch('/api/courses', { cache: 'no-store' });
+        if (!res.ok) return;
+        const d = (await res.json()) as {
+          courses?: Course[];
+          dueCounts?: Record<string, number>;
+        };
+        if (!active) return;
+        if (d.courses) setCourses(d.courses);
+        if (d.dueCounts) setDueCounts(d.dueCounts);
+      } catch {
+        /* ignore */
+      }
+    };
+
+    // Only fetch on mount in readonly demo (where due counts come from browser localStorage).
+    // In normal local mode, SSR already computed fresh `initialCourses` and `initialDueCounts`,
+    // eliminating the duplicate full mastery replay on every page load; refresh on tab refocus instead.
+    if (readOnlyDemo) {
+      void syncReadOnlyDueCounts();
+    }
+
+    const onVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (readOnlyDemo) {
+        void syncReadOnlyDueCounts();
+      } else {
+        void refreshFromServer();
+      }
+    };
+
+    const onStorage = (e: StorageEvent) => {
+      if (!readOnlyDemo) return;
+      const watchedKeys = new Set(initialCourses.map((c) => getLocalMasteryStorageKey(c.id)));
+      if (!e.key || watchedKeys.has(e.key)) {
+        void syncReadOnlyDueCounts();
+      }
+    };
+
+    window.addEventListener('focus', onVisibilityOrFocus);
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', onVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [readOnlyDemo, initialCourses]);
 
   const demo = courses.find((c) => c.isDemo);
   const mine = courses.filter((c) => !c.isDemo);
@@ -88,9 +176,20 @@ export function HomeClient({
               本地部署完整版
             </a>
           ) : (
-            <Link href="/import" className="btn btn-primary">
-              导入课程
-            </Link>
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setBundleModalOpen(true)}
+                data-testid="home-import-bundle-btn"
+              >
+                <IconArchive />
+                <span>导入课程包 (.zip)</span>
+              </button>
+              <Link href="/import" className="btn btn-primary">
+                导入课程
+              </Link>
+            </>
           )}
         </div>
       </div>
@@ -217,6 +316,22 @@ export function HomeClient({
                     <div className="course-progress-fill" style={{ width: `${pct}%` }} />
                   </div>
                 )}
+
+                {(dueCounts[c.id] ?? 0) > 0 && (
+                  <div>
+                    <Link
+                      href={`/courses/${encodeURIComponent(c.id)}?tab=quiz&filter=due_today`}
+                      className="course-due-link"
+                      data-testid="home-due-review-link"
+                    >
+                      <span className="row" style={{ gap: 6 }}>
+                        <IconClock />
+                        <span className="num">当前待复习 {dueCounts[c.id]} 题</span>
+                      </span>
+                      <span style={{ fontSize: 12 }}>一键直达 →</span>
+                    </Link>
+                  </div>
+                )}
               </div>
 
               <div className="course-card-foot">
@@ -311,10 +426,21 @@ export function HomeClient({
                 <Link href="/import" className="btn btn-sm">
                   上传讲义或逐字稿
                 </Link>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setBundleModalOpen(true)}
+                >
+                  导入 .tracenote.zip 课程包
+                </button>
               </div>
             </div>
           ))}
       </section>
+
+      {!readOnlyDemo && bundleModalOpen && (
+        <BundleImportModal onClose={() => setBundleModalOpen(false)} />
+      )}
     </div>
   );
 }

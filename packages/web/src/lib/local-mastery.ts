@@ -1,5 +1,9 @@
 import {
   buildMasteryHashIndex,
+  clampEaseFactor,
+  computeNextReviewState,
+  isQuestionDueForReview,
+  parseStrictIsoTimestampMs,
   resolveQuestionMastery,
   type MasteryStatus,
   type Question,
@@ -32,6 +36,9 @@ export function loadLocalMasteryMap(courseId: string): Record<string, QuestionMa
       if (!isSafeKey(k) || !v || typeof v !== 'object') continue;
       const entry = v as Partial<QuestionMasteryEntry>;
       if (entry.status === 'mastered' || entry.status === 'review' || entry.status === 'wrong') {
+        const validUpdatedAtMs = parseStrictIsoTimestampMs(entry.updatedAt);
+        const validNextReviewMs = parseStrictIsoTimestampMs(entry.nextReviewAt);
+        const validLastReviewedMs = parseStrictIsoTimestampMs(entry.lastReviewedAt);
         result[k] = {
           questionId:
             typeof entry.questionId === 'string' && isSafeKey(entry.questionId)
@@ -43,7 +50,28 @@ export function loadLocalMasteryMap(courseId: string): Record<string, QuestionMa
           attempts: typeof entry.attempts === 'number' && entry.attempts >= 0 ? entry.attempts : 1,
           lastAnswer: typeof entry.lastAnswer === 'string' ? entry.lastAnswer : undefined,
           updatedAt:
-            typeof entry.updatedAt === 'string' ? entry.updatedAt : new Date(0).toISOString(),
+            validUpdatedAtMs !== null
+              ? new Date(validUpdatedAtMs).toISOString()
+              : new Date(0).toISOString(),
+          ...(typeof entry.intervalDays === 'number' &&
+          Number.isFinite(entry.intervalDays) &&
+          entry.intervalDays >= 0
+            ? { intervalDays: entry.intervalDays }
+            : {}),
+          ...(typeof entry.easeFactor === 'number' && Number.isFinite(entry.easeFactor)
+            ? { easeFactor: clampEaseFactor(entry.easeFactor) }
+            : {}),
+          ...(typeof entry.repetitions === 'number' &&
+          Number.isFinite(entry.repetitions) &&
+          entry.repetitions >= 0
+            ? { repetitions: Math.floor(entry.repetitions) }
+            : {}),
+          ...(validNextReviewMs !== null
+            ? { nextReviewAt: new Date(validNextReviewMs).toISOString() }
+            : {}),
+          ...(validLastReviewedMs !== null
+            ? { lastReviewedAt: new Date(validLastReviewedMs).toISOString() }
+            : {}),
         };
       }
     }
@@ -72,6 +100,8 @@ export function updateLocalQuestionMasteryWithStatus(
   status: MasteryStatus | null,
   lastAnswer?: string,
   baseMap?: Record<string, QuestionMasteryEntry>,
+  nowIso: string = new Date().toISOString(),
+  options?: { incrementAttempt?: boolean },
 ): { items: Record<string, QuestionMasteryEntry>; persisted: boolean } {
   const prevMap = baseMap
     ? Object.assign(createSafeRecord(), baseMap)
@@ -86,14 +116,29 @@ export function updateLocalQuestionMasteryWithStatus(
       delete nextMap[prev.questionId];
     }
   } else if (isSafeKey(question.id)) {
+    const nowMs = parseStrictIsoTimestampMs(nowIso) ?? Date.now();
+    const sm2 = computeNextReviewState(prev, status, nowIso, options);
+    const sameStatusNotDue =
+      Boolean(prev) &&
+      prev!.status === status &&
+      prev!.nextReviewAt !== undefined &&
+      !isQuestionDueForReview(prev, nowMs);
+    const nextAttempts =
+      options?.incrementAttempt === false || sameStatusNotDue
+        ? (prev?.attempts ?? 1)
+        : (prev?.attempts ?? 0) + 1;
+    if (prev && prev.questionId !== question.id && isSafeKey(prev.questionId)) {
+      delete nextMap[prev.questionId];
+    }
     nextMap[question.id] = {
       questionId: question.id,
       chapterId: question.chapterId,
       dedupeHash: question.dedupeHash,
       status,
-      attempts: (prev?.attempts ?? 0) + 1,
+      attempts: nextAttempts,
       lastAnswer: lastAnswer !== undefined ? lastAnswer.slice(0, 500) : prev?.lastAnswer,
-      updatedAt: new Date().toISOString(),
+      updatedAt: sm2.lastReviewedAt,
+      ...sm2,
     };
   }
   const persisted = saveLocalMasteryMap(courseId, nextMap);
@@ -105,8 +150,16 @@ export function updateLocalQuestionMastery(
   question: Pick<Question, 'id' | 'chapterId' | 'dedupeHash'>,
   status: MasteryStatus | null,
   lastAnswer?: string,
+  nowIso?: string,
 ): Record<string, QuestionMasteryEntry> {
-  return updateLocalQuestionMasteryWithStatus(courseId, question, status, lastAnswer).items;
+  return updateLocalQuestionMasteryWithStatus(
+    courseId,
+    question,
+    status,
+    lastAnswer,
+    undefined,
+    nowIso,
+  ).items;
 }
 
 export function clearLocalMasteryScopeWithStatus(

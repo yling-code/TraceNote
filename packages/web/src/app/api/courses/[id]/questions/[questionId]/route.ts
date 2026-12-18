@@ -15,14 +15,18 @@ export async function PATCH(req: Request, ctx: Ctx): Promise<NextResponse> {
       explanation?: string;
       diagram?: Diagram | null;
       userNote?: string;
+      appendUserNote?: string;
       userImageIds?: string[];
+      stemImageIds?: string[];
     };
     const question = await getService().updateQuestionOverride(id, questionId, {
       answer: b.answer,
       explanation: b.explanation,
       diagram: b.diagram,
       userNote: b.userNote,
+      appendUserNote: b.appendUserNote,
       userImageIds: b.userImageIds,
+      stemImageIds: b.stemImageIds,
     });
     return NextResponse.json({ question });
   } catch (err) {

@@ -18,7 +18,15 @@ import { releaseCoursePdfDocuments } from '@/lib/pdf-doc-cache';
 import { extractFormulaIndexFromAnkiCards, filterTocGroups } from '@/lib/toc-search';
 import type { WebChapterDetail, WebCourseOverview, WebIngestResponse } from '@/lib/view-types';
 import { AnkiPanel } from './AnkiPanel';
-import { IconEdit, IconSearch, IconSidebar, ThemeToggleButton, TraceNoteMark } from './BrandIcons';
+import {
+  IconArchive,
+  IconDownload,
+  IconEdit,
+  IconSearch,
+  IconSidebar,
+  ThemeToggleButton,
+  TraceNoteMark,
+} from './BrandIcons';
 import { EstimateCard } from './EstimateCard';
 import { JobMonitor } from './JobMonitor';
 import { NotesLayerView } from './NotesLayerView';
@@ -34,6 +42,7 @@ export function CourseWorkspace({
   initialJobs,
   capabilities,
   initialTab,
+  initialQuizFilter,
   readOnlyDemo = false,
   initialFormulaIndex = {},
 }: {
@@ -42,6 +51,7 @@ export function CourseWorkspace({
   initialJobs: Job[];
   capabilities: Capabilities;
   initialTab?: string;
+  initialQuizFilter?: string;
   readOnlyDemo?: boolean;
   initialFormulaIndex?: Record<string, string[]>;
 }) {
@@ -49,7 +59,9 @@ export function CourseWorkspace({
   const [tab, setTab] = useState<MainTab>(
     initialTab === 'quiz' || initialTab === 'anki' || (initialTab === 'build' && !readOnlyDemo)
       ? initialTab
-      : 'reader',
+      : !initialTab && initialQuizFilter === 'due_today'
+        ? 'quiz'
+        : 'reader',
   );
   const [tocCollapsed, setTocCollapsed] = useState(false);
   const [tocQuery, setTocQuery] = useState('');
@@ -59,6 +71,12 @@ export function CourseWorkspace({
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState(initialOverview.course.title);
   const [renameSaving, setRenameSaving] = useState(false);
+
+  // Course shareable bundle (.tracenote.zip) export dialog state
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [bundleIncludeRawFiles, setBundleIncludeRawFiles] = useState(true);
+  const [bundleIncludeUserOverrides, setBundleIncludeUserOverrides] = useState(false);
+  const [bundleIncludeMastery, setBundleIncludeMastery] = useState(false);
 
   const { course, chapters } = overview;
   const pdfSources = course.sources.filter((s) => s.kind === 'pdf');
@@ -160,6 +178,7 @@ export function CourseWorkspace({
         chapters: d.chapters,
         questionCount: d.questionCount,
         ankiCardCount: d.ankiCardCount,
+        dueReviewCount: d.dueReviewCount,
       });
       const latestJob = d.jobs?.[0];
       if (latestJob) {
@@ -396,6 +415,62 @@ export function CourseWorkspace({
   const readyChapters = chapters.filter((c) => c.notesStatus === 'ready').length;
   const activeChapterSummary = chapters.find((c) => c.id === chapterId);
   const canRename = !readOnlyDemo && !course.isDemo;
+  const canExportBundle = !readOnlyDemo || course.isDemo;
+
+  const rawFilesTotalBytes = useMemo(
+    () => course.sources.reduce((sum, s) => sum + (s.byteSize || 0), 0),
+    [course.sources],
+  );
+
+  const rawFilesSizeLabel = useMemo(() => {
+    if (rawFilesTotalBytes <= 0) return '无原文文件';
+    if (rawFilesTotalBytes >= 1024 * 1024) {
+      return `${(rawFilesTotalBytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+    return `${Math.max(1, Math.round(rawFilesTotalBytes / 1024))} KB`;
+  }, [rawFilesTotalBytes]);
+
+  const estimatedBundleSizeLabel = useMemo(() => {
+    const baseArtifactEstimate = Math.max(64 * 1024, chapters.length * 48 * 1024);
+    const total = baseArtifactEstimate + (bundleIncludeRawFiles ? rawFilesTotalBytes : 0);
+    if (total >= 1024 * 1024 * 1024) {
+      return `约 ${(total / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    }
+    if (total >= 1024 * 1024) {
+      return `约 ${(total / (1024 * 1024)).toFixed(1)} MB`;
+    }
+    return `约 ${Math.max(1, Math.round(total / 1024))} KB`;
+  }, [chapters.length, bundleIncludeRawFiles, rawFilesTotalBytes]);
+
+  const bundleExceedsDefaultLimit =
+    bundleIncludeRawFiles && rawFilesTotalBytes > 1950 * 1024 * 1024;
+
+  const bundleDownloadHref = useMemo(() => {
+    const sp = new URLSearchParams({
+      includeRawFiles: bundleIncludeRawFiles ? '1' : '0',
+      includeUserOverrides: bundleIncludeUserOverrides ? '1' : '0',
+      includeMastery: !readOnlyDemo && bundleIncludeMastery ? '1' : '0',
+    });
+    return `/api/courses/${encodeURIComponent(course.id)}/bundle?${sp.toString()}`;
+  }, [
+    course.id,
+    bundleIncludeRawFiles,
+    bundleIncludeUserOverrides,
+    bundleIncludeMastery,
+    readOnlyDemo,
+  ]);
+
+  useEffect(() => {
+    if (!exportModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setExportModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [exportModalOpen]);
 
   const renderTocChapterButton = (ch: (typeof chapters)[number], displayTitle?: string) => {
     const active = ch.id === chapterId;
@@ -571,6 +646,18 @@ export function CourseWorkspace({
         </div>
 
         <div className="topbar-right">
+          {canExportBundle && (
+            <button
+              type="button"
+              className="btn-icon-text"
+              title="导出整课分享包 (.tracenote.zip)"
+              onClick={() => setExportModalOpen(true)}
+              data-testid="workspace-export-bundle-btn"
+            >
+              <IconArchive />
+              <span>导出分享包</span>
+            </button>
+          )}
           {readOnlyDemo ? (
             <a
               href="https://github.com/yling-code/TraceNote"
@@ -840,7 +927,9 @@ export function CourseWorkspace({
           isDemo={course.isDemo}
           readOnlyDemo={readOnlyDemo}
           useMock={useMock}
+          hasVlm={capabilities.hasVLM}
           initialChapterId={quizFocusChapterId}
+          initialMasteryFilter={initialQuizFilter}
           onJump={jump}
           onTotalCountChange={syncQuestionCount}
           onCourseStatsUpdated={refresh}
@@ -869,13 +958,24 @@ export function CourseWorkspace({
                 ）；支持追加讲义、习题册或配套答案册，已完成旧章节严格跳过、零重复计费。
               </div>
             </div>
-            <Link
-              href={`/import?mode=append&courseId=${encodeURIComponent(course.id)}`}
-              className="btn btn-primary btn-sm"
-              data-testid="build-append-sources-btn"
-            >
-              + 追加讲义 / 习题 / 答案册
-            </Link>
+            <div className="row" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setExportModalOpen(true)}
+                data-testid="build-export-bundle-btn"
+              >
+                <IconArchive />
+                <span>导出分享包 (.zip)</span>
+              </button>
+              <Link
+                href={`/import?mode=append&courseId=${encodeURIComponent(course.id)}`}
+                className="btn btn-primary btn-sm"
+                data-testid="build-append-sources-btn"
+              >
+                + 追加讲义 / 习题 / 答案册
+              </Link>
+            </div>
           </div>
           {course.estimate && (
             <EstimateCard
@@ -893,6 +993,126 @@ export function CourseWorkspace({
             />
           )}
           {activeJobId && <JobMonitor jobId={activeJobId} onJobDone={refresh} />}
+        </div>
+      )}
+
+      {exportModalOpen && (
+        <div
+          className="lightbox-backdrop no-print"
+          role="dialog"
+          aria-modal="true"
+          aria-label="导出分享包 (.zip)"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setExportModalOpen(false);
+          }}
+          data-testid="export-bundle-modal"
+        >
+          <div className="modal-shell" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <div>
+                <strong style={{ fontSize: 15 }}>导出分享包 (.tracenote.zip)</strong>
+                <div className="muted num" style={{ fontSize: 12, marginTop: 2 }}>
+                  {course.title} · {chapters.length} {unitSummary.unitLabel} ·{' '}
+                  {overview.questionCount} 题 · {overview.ankiCardCount} 卡
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setExportModalOpen(false)}
+                aria-label="关闭导出弹窗"
+              >
+                关闭
+              </button>
+            </div>
+
+            <div className="modal-body stack" style={{ gap: 10 }}>
+              <label className="bundle-check-item">
+                <input
+                  type="checkbox"
+                  checked={bundleIncludeRawFiles}
+                  onChange={(e) => setBundleIncludeRawFiles(e.target.checked)}
+                  data-testid="bundle-check-raw-files"
+                />
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 550, color: 'var(--ink)' }}>
+                    包含原书 PDF 与逐字稿
+                  </div>
+                  <div className="muted" style={{ fontSize: 12, marginTop: 2, lineHeight: 1.55 }}>
+                    当前原文共 <span className="mono num">{rawFilesSizeLabel}</span>
+                    ；勾选后包体较大，不勾则仅含笔记、题库与答案，几 MB 秒传。
+                  </div>
+                </div>
+              </label>
+
+              <label className="bundle-check-item">
+                <input
+                  type="checkbox"
+                  checked={bundleIncludeUserOverrides}
+                  onChange={(e) => setBundleIncludeUserOverrides(e.target.checked)}
+                  data-testid="bundle-check-user-overrides"
+                />
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 550, color: 'var(--ink)' }}>
+                    包含个人笔记与手改/裁剪题图（question-overrides）
+                  </div>
+                  <div className="muted" style={{ fontSize: 12, marginTop: 2, lineHeight: 1.55 }}>
+                    默认不勾选，避免分享时泄露个人手写笔记、订正答案或自传截图；个人备份或需分享裁剪题图时可勾选。
+                  </div>
+                </div>
+              </label>
+
+              <label className={`bundle-check-item${readOnlyDemo ? ' is-disabled' : ''}`}>
+                <input
+                  type="checkbox"
+                  checked={!readOnlyDemo && bundleIncludeMastery}
+                  disabled={readOnlyDemo}
+                  onChange={(e) => setBundleIncludeMastery(e.target.checked)}
+                  data-testid="bundle-check-mastery"
+                />
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 550, color: 'var(--ink)' }}>
+                    包含个人刷题与错题记录
+                  </div>
+                  <div className="muted" style={{ fontSize: 12, marginTop: 2, lineHeight: 1.55 }}>
+                    默认不勾选，方便将干净题库分享给同学；自己跨机备份迁移时建议勾选。
+                  </div>
+                </div>
+              </label>
+              {bundleExceedsDefaultLimit && (
+                <div className="notice-strip notice-amber" style={{ fontSize: 12 }}>
+                  <span>
+                    当前原文体积接近或超过默认 2 GB 课程包上限，建议取消勾选“包含原书
+                    PDF”以导出轻量包。
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="modal-foot">
+              <span className="muted num" style={{ fontSize: 12 }}>
+                预计大小 {estimatedBundleSizeLabel} · 自动剥离 API Key 与本机配置
+              </span>
+              <div className="row" style={{ gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setExportModalOpen(false)}
+                >
+                  取消
+                </button>
+                <a
+                  href={bundleDownloadHref}
+                  className="btn btn-sm btn-primary"
+                  onClick={() => setExportModalOpen(false)}
+                  data-testid="confirm-export-bundle-btn"
+                >
+                  <IconDownload />
+                  <span>下载分享包 (.zip)</span>
+                </a>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

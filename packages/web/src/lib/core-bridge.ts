@@ -265,6 +265,7 @@ export async function ensureBootstrapped(): Promise<CourseNotesService> {
       await svc.ensureDemoCourse();
       if (!readOnly) {
         void cleanupStaleUploadTempFiles().catch(() => undefined);
+        void svc.store.cleanupStaleImportingDirs().catch(() => undefined);
         await svc.resumeInterruptedJobs({ autoResume: true, awaitCompletion: false });
       }
     })().catch((err) => {

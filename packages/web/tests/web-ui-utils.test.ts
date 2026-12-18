@@ -4,9 +4,12 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
+  MS_PER_DAY,
+  computeDueReviewSummary,
   filterAndSortFlashcardsForReview,
   formatAnkiDeckName,
   type AnkiCard,
+  type Question,
   type Source,
 } from '@course-notes/core/shared';
 import { parseCardForDisplay } from '@/components/AnkiPanel';
@@ -22,10 +25,16 @@ import {
   sanitizeTexBlanks,
   upgradeBareMath,
 } from '@/components/MathText';
+import { computeCanvasCropSelection } from '@/components/PdfPageInlinePreview';
 import {
   answerMentionsFigure,
+  buildTutorHistoryPayload,
   detectFigureQuestion,
   filterQuestionsForQuizView,
+  formatQuestionReviewHint,
+  formatTutorReplyForUserNote,
+  formatTutorReplyNoteBlock,
+  parseInitialMasteryFilter,
   resolveQuestionPdfTargets,
 } from '@/components/QuizPanel';
 import { extractFormulaIndexFromAnkiCards, filterTocGroups } from '@/lib/toc-search';
@@ -692,5 +701,244 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
     expect(coursePageSrc).not.toMatch(
       /import\s*\{[^}]*extractFormulaIndexFromAnkiCards[^}]*\}\s*from\s*['"]@\/components\//,
     );
+  });
+
+  it('v0.4.0: syncs SM-2 spaced repetition in localStorage, filters due_today with review hints, computes canvas crop rects, and appends tutor notes idempotently', () => {
+    const baseNowIso = '2026-12-19T00:00:00.000Z';
+    const baseNowMs = Date.parse(baseNowIso);
+
+    const mem = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          mem.set(k, v);
+        },
+      },
+    };
+
+    try {
+      // 1. Readonly localStorage mastery records SM-2 fields via computeNextReviewState
+      updateLocalQuestionMastery(
+        'crs_demo_calculus',
+        { id: 'q_wrong', chapterId: 'ch_01', dedupeHash: 'hw' },
+        'wrong',
+        'A',
+        baseNowIso,
+      );
+      updateLocalQuestionMastery(
+        'crs_demo_calculus',
+        { id: 'q_m1', chapterId: 'ch_01', dedupeHash: 'hm1' },
+        'mastered',
+        'B',
+        baseNowIso,
+      );
+      // 2nd consecutive mastered while NOT due MUST NOT inflate repetitions/interval/attempts!
+      updateLocalQuestionMastery(
+        'crs_demo_calculus',
+        { id: 'q_m1', chapterId: 'ch_01', dedupeHash: 'hm1' },
+        'mastered',
+        'B',
+        baseNowIso,
+      );
+      const afterEarlyClick = loadLocalMasteryMap('crs_demo_calculus');
+      expect(afterEarlyClick['q_m1']?.intervalDays).toBe(1);
+      expect(afterEarlyClick['q_m1']?.repetitions).toBe(1);
+      expect(afterEarlyClick['q_m1']?.attempts).toBe(1);
+
+      // 2nd consecutive mastered AFTER due date advances intervalDays from 1 -> 3
+      updateLocalQuestionMastery(
+        'crs_demo_calculus',
+        { id: 'q_m1', chapterId: 'ch_01', dedupeHash: 'hm1' },
+        'mastered',
+        'B',
+        new Date(baseNowMs + MS_PER_DAY).toISOString(),
+      );
+
+      // Out-of-range easeFactor stored in localStorage is clamped into [1.3, 3.0] on load
+      mem.set(
+        getLocalMasteryStorageKey('crs_ef_clamp'),
+        JSON.stringify({
+          q_low: {
+            questionId: 'q_low',
+            chapterId: 'ch_01',
+            status: 'wrong',
+            attempts: 1,
+            updatedAt: baseNowIso,
+            easeFactor: 1.0,
+          },
+          q_high: {
+            questionId: 'q_high',
+            chapterId: 'ch_01',
+            status: 'mastered',
+            attempts: 1,
+            updatedAt: baseNowIso,
+            easeFactor: 5.0,
+          },
+        }),
+      );
+      const clampedMap = loadLocalMasteryMap('crs_ef_clamp');
+      expect(clampedMap['q_low']?.easeFactor).toBe(1.3);
+      expect(clampedMap['q_high']?.easeFactor).toBe(3.0);
+
+      const loaded = loadLocalMasteryMap('crs_demo_calculus');
+      expect(loaded['q_wrong']?.intervalDays).toBe(0);
+      expect(loaded['q_wrong']?.repetitions).toBe(0);
+      expect(loaded['q_wrong']?.nextReviewAt).toBe(baseNowIso);
+
+      expect(loaded['q_m1']?.intervalDays).toBe(3);
+      expect(loaded['q_m1']?.repetitions).toBe(2);
+      expect(loaded['q_m1']?.easeFactor).toBeGreaterThan(2.5);
+
+      const checkAtDay1 = baseNowMs + MS_PER_DAY;
+      expect(formatQuestionReviewHint(undefined, checkAtDay1)).toBeNull();
+      expect(formatQuestionReviewHint(loaded['q_wrong'], checkAtDay1)).toEqual({
+        label: '已到期',
+        isDue: true,
+      });
+      expect(formatQuestionReviewHint(loaded['q_m1'], checkAtDay1)).toEqual({
+        label: '3 天后复习',
+        isDue: false,
+      });
+      expect(
+        formatQuestionReviewHint(
+          {
+            status: 'review',
+            updatedAt: baseNowIso,
+            nextReviewAt: new Date(checkAtDay1 + 6 * 60 * 60 * 1000).toISOString(),
+          },
+          checkAtDay1,
+        ),
+      ).toEqual({
+        label: '6 小时后复习',
+        isDue: false,
+      });
+
+      const qs: Question[] = [
+        {
+          id: 'q_m1',
+          courseId: 'crs_demo_calculus',
+          chapterId: 'ch_01',
+          type: 'choice',
+          difficulty: 'easy',
+          stem: '求导题 1',
+          options: ['A. 1', 'B. 2'],
+          answer: 'B',
+          explanation: '解析 1',
+          citations: [],
+          inferred: false,
+          confidence: 'high',
+          dedupeHash: 'hm1',
+        },
+        {
+          id: 'q_wrong',
+          courseId: 'crs_demo_calculus',
+          chapterId: 'ch_01',
+          type: 'choice',
+          difficulty: 'medium',
+          stem: '求导题 2',
+          options: ['A. 1', 'B. 2'],
+          answer: 'B',
+          explanation: '解析 2',
+          citations: [],
+          inferred: false,
+          confidence: 'high',
+          dedupeHash: 'hw',
+        },
+      ];
+
+      expect(computeDueReviewSummary(qs, loaded, checkAtDay1).totalDue).toBe(1);
+      expect(
+        filterQuestionsForQuizView({
+          questions: qs,
+          masteryMap: loaded,
+          masteryFilter: parseInitialMasteryFilter('due_today'),
+          sourceFilter: 'all',
+          searchQuery: '',
+          nowMs: checkAtDay1,
+        }).map((q) => q.id),
+      ).toEqual(['q_wrong']);
+
+      // After 3 more days, q_m1 becomes due for consolidation (ordered after urgent wrong item)
+      const checkAtDay5 = baseNowMs + 5 * MS_PER_DAY;
+      expect(
+        filterQuestionsForQuizView({
+          questions: qs,
+          masteryMap: loaded,
+          masteryFilter: 'due_today',
+          sourceFilter: 'all',
+          searchQuery: '',
+          nowMs: checkAtDay5,
+        }).map((q) => q.id),
+      ).toEqual(['q_wrong', 'q_m1']);
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
+    }
+
+    expect(parseInitialMasteryFilter('due_today')).toBe('due_today');
+    expect(parseInitialMasteryFilter('unknown_mode')).toBe('all');
+
+    // 2. Reverse-drag & out-of-bounds clamping for PDF canvas crop selection
+    const crop = computeCanvasCropSelection({ x: 0.8, y: 0.75 }, { x: 0.2, y: 0.25 }, 1200, 1600);
+    expect(crop.sx).toBe(240);
+    expect(crop.sy).toBe(400);
+    expect(crop.sw).toBe(720);
+    expect(crop.sh).toBe(800);
+
+    const clamped = computeCanvasCropSelection({ x: -0.2, y: 1.4 }, { x: 0.5, y: 0.5 }, 1000, 1000);
+    expect(clamped.sx).toBe(0);
+    expect(clamped.sy).toBe(500);
+    expect(clamped.sw).toBe(500);
+    expect(clamped.sh).toBe(500);
+
+    // 3. Tutor reply note appending preserves prior note & guards duplicate clicks
+    const note1 = formatTutorReplyForUserNote(
+      '易错点：注意分母不为零',
+      '为什么 x=0 可去？',
+      '因为 $\\lim_{x\\to 0}\\frac{\\sin x}{x}=1$ 极限存在。',
+    );
+    expect(note1).toContain('易错点：注意分母不为零');
+    expect(note1).toContain('【追问】为什么 x=0 可去？');
+    expect(note1).toContain('【助教】因为 $\\lim_{x\\to 0}\\frac{\\sin x}{x}=1$ 极限存在。');
+    expect(
+      formatTutorReplyForUserNote(
+        note1,
+        '为什么 x=0 可去？',
+        '因为 $\\lim_{x\\to 0}\\frac{\\sin x}{x}=1$ 极限存在。',
+      ),
+    ).toBe(note1);
+
+    // 3b. Tutor history payload builder keeps ONLY complete (user, assistant) pairs with turnToken signatures (max 6)
+    const builtHistory = buildTutorHistoryPayload([
+      { role: 'user', content: '孤儿提问（上次请求失败）' },
+      { role: 'user', content: '正常提问 1' },
+      { role: 'assistant', content: '正常回答 1', turnToken: 'tok_1' },
+      { role: 'user', content: '正常提问 2' },
+      { role: 'assistant', content: '正常回答 2', turnToken: 'tok_2' },
+      { role: 'user', content: '末尾孤儿提问' },
+    ]);
+    expect(builtHistory).toEqual([
+      { role: 'user', content: '正常提问 1' },
+      { role: 'assistant', content: '正常回答 1', signature: 'tok_1' },
+      { role: 'user', content: '正常提问 2' },
+      { role: 'assistant', content: '正常回答 2', signature: 'tok_2' },
+    ]);
+    expect(formatTutorReplyNoteBlock('问', '答')).toBe('【追问】问\n【助教】答');
+
+    // 4. MathText renders inline Markdown **bold** and `code` cleanly alongside KaTeX in tutor replies
+    const tutorHtml = stripAnnotations(
+      renderToStaticMarkup(
+        React.createElement(MathText, {
+          text: "1. **核对已知前提**：确认 `f(x)` 连续，且满足 $\\frac{d}{dx}f(x)=f'(x)$。",
+        }),
+      ),
+    );
+    expect(tutorHtml).toContain('<strong>核对已知前提</strong>');
+    expect(tutorHtml).not.toContain('**核对已知前提**');
+    expect(tutorHtml).toContain('<code');
+    expect(tutorHtml).toContain('katex');
+    expect(tutorHtml).not.toContain('katex-error');
   });
 });

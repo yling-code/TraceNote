@@ -18,10 +18,11 @@ import type {
   WebCourseOverview,
   WebIngestResponse,
 } from '@/lib/view-types';
+import { BundleImportForm } from '@/components/BundleImportForm';
 import { EstimateCard, type SelectableChapterItem } from '@/components/EstimateCard';
 import { JobMonitor } from '@/components/JobMonitor';
 
-type ImportMode = 'create' | 'append';
+type ImportMode = 'create' | 'append' | 'bundle';
 
 type IngestedViewState = {
   course: Course;
@@ -48,7 +49,11 @@ export function ImportClient({
   }, [existingCourses, initialCourseId]);
 
   const [importMode, setImportMode] = useState<ImportMode>(() =>
-    initialMode === 'append' && existingCourses.length > 0 ? 'append' : initialMode,
+    initialMode === 'bundle'
+      ? 'bundle'
+      : initialMode === 'append' && existingCourses.length > 0
+        ? 'append'
+        : 'create',
   );
   const [targetCourseId, setTargetCourseId] = useState<string>(defaultTargetId);
   const [title, setTitle] = useState('');
@@ -301,6 +306,16 @@ export function ImportClient({
               <span className="seg-count">{existingCourses.length}</span>
             )}
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={importMode === 'bundle'}
+            className={`seg-btn${importMode === 'bundle' ? ' active' : ''}`}
+            onClick={() => switchMode('bundle')}
+            data-testid="import-mode-bundle"
+          >
+            导入课程包 (.zip)
+          </button>
         </div>
 
         {importMode === 'append' && selectedCourse && (
@@ -317,295 +332,330 @@ export function ImportClient({
         </div>
       )}
 
-      <div className="grid-2" style={{ alignItems: 'start' }}>
-        <form onSubmit={handleIngest} className="surface-sheet stack" style={{ gap: 15 }}>
-          {importMode === 'create' ? (
-            <>
-              <div className="field">
-                <label htmlFor="course-title">课程名称 *</label>
-                <input
-                  id="course-title"
-                  className="input"
-                  required
-                  placeholder="如：自动控制原理"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                />
+      {importMode === 'bundle' ? (
+        <div className="grid-2" style={{ alignItems: 'start' }}>
+          <BundleImportForm />
+          <div className="surface-sheet stack" style={{ gap: 12 }}>
+            <h3 style={{ fontSize: 15.5 }}>整课分享包说明 (.tracenote.zip)</h3>
+            <div className="stack" style={{ gap: 10, fontSize: 13.5, color: 'var(--ink-2)' }}>
+              <div>
+                <strong style={{ color: 'var(--ink)' }}>1. 免 API Key 开箱即读</strong>
+                <div className="muted" style={{ marginTop: 2 }}>
+                  直接还原同学或老师分享的三层精读笔记、LaTeX 公式、题库、裁剪题图与 3D
+                  闪卡，导入后立即跳转阅读。
+                </div>
               </div>
+              <div>
+                <strong style={{ color: 'var(--ink)' }}>2. 独立课程 ID，绝不覆盖现有数据</strong>
+                <div className="muted" style={{ marginTop: 2 }}>
+                  导入时自动分配全新课程目录并重写内部引用，不会影响本机已有的任何同名课程或示例课。
+                </div>
+              </div>
+              <div>
+                <strong style={{ color: 'var(--ink)' }}>3. 轻量包与完整包均兼容</strong>
+                <div className="muted" style={{ marginTop: 2 }}>
+                  无论分享包内是否附带百兆原书
+                  PDF，笔记精读、刷题与闪卡均完整可用；未含原书时后续也可在构建页追加讲义。
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="grid-2" style={{ alignItems: 'start' }}>
+          <form onSubmit={handleIngest} className="surface-sheet stack" style={{ gap: 15 }}>
+            {importMode === 'create' ? (
+              <>
+                <div className="field">
+                  <label htmlFor="course-title">课程名称 *</label>
+                  <input
+                    id="course-title"
+                    className="input"
+                    required
+                    placeholder="如：自动控制原理"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                  />
+                </div>
 
+                <div className="field">
+                  <label htmlFor="course-desc">备注（可选）</label>
+                  <input
+                    id="course-desc"
+                    className="input"
+                    placeholder="教材版本、授课老师或考试范围"
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                  />
+                </div>
+              </>
+            ) : (
               <div className="field">
-                <label htmlFor="course-desc">备注（可选）</label>
-                <input
-                  id="course-desc"
-                  className="input"
-                  placeholder="教材版本、授课老师或考试范围"
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                />
+                <label htmlFor="append-target-course">选择已有课程 *</label>
+                {existingCourses.length > 0 ? (
+                  <>
+                    <select
+                      id="append-target-course"
+                      className="select"
+                      value={targetCourseId}
+                      onChange={(e) => setTargetCourseId(e.target.value)}
+                      data-testid="append-target-course-select"
+                    >
+                      {existingCourses.map((c) => {
+                        const unit = formatCourseUnitSummary(c);
+                        return (
+                          <option key={c.id} value={c.id}>
+                            {c.title}
+                            {c.description ? ` · ${c.description}` : ''}（{unit.cardSummary}）
+                          </option>
+                        );
+                      })}
+                    </select>
+                    <span className="field-hint">
+                      新讲义 / 习题 PDF
+                      按文件名独立成组续接；若选择「配套答案册」，不会打乱原有章节，可一键按题号回填答案。
+                    </span>
+                  </>
+                ) : (
+                  <div className="notice-strip notice-amber">
+                    <span>当前尚无本地自建课程可追加，请先切换到「新建课程」导入第一份资料。</span>
+                  </div>
+                )}
               </div>
-            </>
-          ) : (
+            )}
+
             <div className="field">
-              <label htmlFor="append-target-course">选择已有课程 *</label>
-              {existingCourses.length > 0 ? (
-                <>
-                  <select
-                    id="append-target-course"
-                    className="select"
-                    value={targetCourseId}
-                    onChange={(e) => setTargetCourseId(e.target.value)}
-                    data-testid="append-target-course-select"
-                  >
-                    {existingCourses.map((c) => {
-                      const unit = formatCourseUnitSummary(c);
-                      return (
-                        <option key={c.id} value={c.id}>
-                          {c.title}
-                          {c.description ? ` · ${c.description}` : ''}（{unit.cardSummary}）
-                        </option>
-                      );
-                    })}
-                  </select>
-                  <span className="field-hint">
-                    新讲义 / 习题 PDF
-                    按文件名独立成组续接；若选择「配套答案册」，不会打乱原有章节，可一键按题号回填答案。
-                  </span>
-                </>
-              ) : (
-                <div className="notice-strip notice-amber">
-                  <span>当前尚无本地自建课程可追加，请先切换到「新建课程」导入第一份资料。</span>
+              <label htmlFor="course-files">
+                {importMode === 'append'
+                  ? '新增讲义 / 习题 / 答案册与字幕文件（.pdf / .srt / .vtt / .md / .txt）'
+                  : '讲义、习题册与字幕文件（.pdf / .srt / .vtt / .md / .txt）'}
+              </label>
+              <input
+                id="course-files"
+                type="file"
+                multiple
+                accept=".pdf,.srt,.vtt,.md,.markdown,.txt"
+                className="input"
+                style={{ height: 'auto', padding: '7px 10px' }}
+                onChange={(e) => setFiles(Array.from(e.target.files ?? []))}
+              />
+              {files.length > 0 && (
+                <div className="row" style={{ gap: 6 }}>
+                  {files.map((f, i) => (
+                    <span key={i} className="tag mono num">
+                      {f.name} · {Math.max(1, Math.round(f.size / 1024))} KB
+                    </span>
+                  ))}
                 </div>
               )}
             </div>
-          )}
 
-          <div className="field">
-            <label htmlFor="course-files">
-              {importMode === 'append'
-                ? '新增讲义 / 习题 / 答案册与字幕文件（.pdf / .srt / .vtt / .md / .txt）'
-                : '讲义、习题册与字幕文件（.pdf / .srt / .vtt / .md / .txt）'}
-            </label>
-            <input
-              id="course-files"
-              type="file"
-              multiple
-              accept=".pdf,.srt,.vtt,.md,.markdown,.txt"
-              className="input"
-              style={{ height: 'auto', padding: '7px 10px' }}
-              onChange={(e) => setFiles(Array.from(e.target.files ?? []))}
-            />
-            {files.length > 0 && (
-              <div className="row" style={{ gap: 6 }}>
-                {files.map((f, i) => (
-                  <span key={i} className="tag mono num">
-                    {f.name} · {Math.max(1, Math.round(f.size / 1024))} KB
-                  </span>
-                ))}
+            <div className="field" data-testid="import-exercise-mode-field">
+              <div className="row-between">
+                <label>PDF 解析模式</label>
+                <div className="segmented" role="group" aria-label="PDF 解析模式选择">
+                  {(
+                    [
+                      ['auto', '自动识别'],
+                      ['exercise', '习题模式'],
+                      ['lecture', '纯讲义'],
+                      ['answer_key', '配套答案册'],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`seg-btn${contentMode === mode ? ' active' : ''}`}
+                      style={{ height: 26, fontSize: 12.5, padding: '0 9px' }}
+                      onClick={() => setContentMode(mode)}
+                      data-testid={`import-content-mode-${mode}`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
-            )}
-          </div>
-
-          <div className="field" data-testid="import-exercise-mode-field">
-            <div className="row-between">
-              <label>PDF 解析模式</label>
-              <div className="segmented" role="group" aria-label="PDF 解析模式选择">
-                {(
-                  [
-                    ['auto', '自动识别'],
-                    ['exercise', '习题模式'],
-                    ['lecture', '纯讲义'],
-                    ['answer_key', '配套答案册'],
-                  ] as const
-                ).map(([mode, label]) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    className={`seg-btn${contentMode === mode ? ' active' : ''}`}
-                    style={{ height: 26, fontSize: 12.5, padding: '0 9px' }}
-                    onClick={() => setContentMode(mode)}
-                    data-testid={`import-content-mode-${mode}`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+              {contentMode === 'answer_key' ? (
+                <span className="field-hint">
+                  独立答案册不切分为正文讲义章；导入后可一键按题号执行答案回填，并在刷题页原地预览答案册高清原页。
+                </span>
+              ) : contentMode !== 'lecture' ? (
+                <>
+                  <input
+                    id="exercise-page-ranges"
+                    className="input mono"
+                    style={{ height: 33, fontSize: 13 }}
+                    placeholder={
+                      contentMode === 'exercise'
+                        ? '页码区间：留空表示整份 PDF 为习题册；或填如 12-24, 35-42'
+                        : '可选：补充指定习题页区间（如 12-24, 35-42），其余页自动检测'
+                    }
+                    value={exerciseRangeText}
+                    onChange={(e) => setExerciseRangeText(e.target.value)}
+                  />
+                  {rangeValidationError ? (
+                    <span className="field-hint" style={{ color: 'var(--danger)' }}>
+                      {rangeValidationError}
+                    </span>
+                  ) : (
+                    <span className="field-hint">
+                      {contentMode === 'exercise'
+                        ? '习题章按每 2 页分批全量拆出原题并自动匹配书末答案页，突破每章 4–6 题上限。'
+                        : '自动识别题号密集页与参考答案页，也可手工附加习题页区间。'}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span className="field-hint">
+                  整份 PDF 固定按常规讲义章节提炼三层笔记与配套练习题。
+                </span>
+              )}
             </div>
-            {contentMode === 'answer_key' ? (
-              <span className="field-hint">
-                独立答案册不切分为正文讲义章；导入后可一键按题号执行答案回填，并在刷题页原地预览答案册高清原页。
-              </span>
-            ) : contentMode !== 'lecture' ? (
-              <>
+
+            <div className="field">
+              <div className="row-between">
+                <label htmlFor="paste-body">粘贴逐字稿（可选）</label>
                 <input
-                  id="exercise-page-ranges"
+                  id="paste-name"
+                  aria-label="逐字稿文件名"
                   className="input mono"
-                  style={{ height: 33, fontSize: 13 }}
-                  placeholder={
-                    contentMode === 'exercise'
-                      ? '页码区间：留空表示整份 PDF 为习题册；或填如 12-24, 35-42'
-                      : '可选：补充指定习题页区间（如 12-24, 35-42），其余页自动检测'
-                  }
-                  value={exerciseRangeText}
-                  onChange={(e) => setExerciseRangeText(e.target.value)}
+                  style={{ width: 170, height: 26, fontSize: 12, padding: '2px 8px' }}
+                  value={pastedTextName}
+                  onChange={(e) => setPastedTextName(e.target.value)}
                 />
-                {rangeValidationError ? (
-                  <span className="field-hint" style={{ color: 'var(--danger)' }}>
-                    {rangeValidationError}
-                  </span>
-                ) : (
-                  <span className="field-hint">
-                    {contentMode === 'exercise'
-                      ? '习题章按每 2 页分批全量拆出原题并自动匹配书末答案页，突破每章 4–6 题上限。'
-                      : '自动识别题号密集页与参考答案页，也可手工附加习题页区间。'}
-                  </span>
-                )}
-              </>
+              </div>
+              <textarea
+                id="paste-body"
+                className="textarea"
+                placeholder="粘贴飞书妙记、通义听悟导出的带时间戳文本或纯文本段落…"
+                value={pastedText}
+                onChange={(e) => setPastedText(e.target.value)}
+              />
+            </div>
+
+            <div className="row-between" style={{ paddingTop: 4 }}>
+              <span className="muted">本地解析不消耗 API 额度</span>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={
+                  ingesting ||
+                  Boolean(rangeValidationError) ||
+                  (importMode === 'append' && existingCourses.length === 0)
+                }
+                data-testid="import-submit-btn"
+              >
+                {ingesting ? '解析中…' : importMode === 'append' ? '追加并解析预估' : '解析并预估'}
+              </button>
+            </div>
+          </form>
+
+          <div className="stack">
+            {!ingested ? (
+              <div className="surface-sheet stack" style={{ gap: 12 }}>
+                <h3 style={{ fontSize: 15.5 }}>
+                  {importMode === 'append' ? '增量追加说明' : '构建流程说明'}
+                </h3>
+                <div className="stack" style={{ gap: 10, fontSize: 13.5, color: 'var(--ink-2)' }}>
+                  {importMode === 'append' ? (
+                    <>
+                      <div>
+                        <strong style={{ color: 'var(--ink)' }}>
+                          1. 老章节严格跳过，零重复计费
+                        </strong>
+                        <div className="muted" style={{ marginTop: 2 }}>
+                          仅解析本次新增的 PDF 或逐字稿，原有 PDF、VLM 缓存、已生成笔记与
+                          mastery.jsonl 错题进度完整保留。
+                        </div>
+                      </div>
+                      <div>
+                        <strong style={{ color: 'var(--ink)' }}>
+                          2. 支持独立「配套答案册」回填
+                        </strong>
+                        <div className="muted" style={{ marginTop: 2 }}>
+                          习题册无答案时可先按「仅拆原题」极速建库，随后追加答案册 PDF
+                          一键按题号回填并关联答案册原页图。
+                        </div>
+                      </div>
+                      <div>
+                        <strong style={{ color: 'var(--ink)' }}>3. 按份 / 按章精准勾选构建</strong>
+                        <div className="muted" style={{ marginTop: 2 }}>
+                          支持展开章节清单自由勾选待构建章节或某一份讲义，精准控制 Token 消耗。
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div>
+                        <strong style={{ color: 'var(--ink)' }}>1. 本地解析与四档来源模式</strong>
+                        <div className="muted" style={{ marginTop: 2 }}>
+                          支持自动识别、习题册全量拆题、纯讲义与独立配套答案册，流式导入 200 MB+
+                          整本教材。
+                        </div>
+                      </div>
+                      <div>
+                        <strong style={{ color: 'var(--ink)' }}>2. 选章构建与极速仅拆原题</strong>
+                        <div className="muted" style={{ marginTop: 2 }}>
+                          可先试跑或勾选目标章节构建；无答案习题支持仅拆原题，后续按需单题 AI
+                          求解或答案册回填。
+                        </div>
+                      </div>
+                      <div>
+                        <strong style={{ color: 'var(--ink)' }}>3. 当前环境状态</strong>
+                        <div className="muted" style={{ marginTop: 2 }}>
+                          {initialCapabilities.mode === 'multimodal'
+                            ? `多模态已就绪（${initialCapabilities.vlmModel || initialCapabilities.llmModel}），支持扫描页识图与看原图解题。`
+                            : initialCapabilities.mode === 'text_only'
+                              ? `纯文本模型已就绪（${initialCapabilities.llmModel}），扫描页支持手动补录文字并单章重建。`
+                              : '尚未配置 API Key，解析后可勾选「离线演练」体验完整任务流。'}
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
             ) : (
-              <span className="field-hint">
-                整份 PDF 固定按常规讲义章节提炼三层笔记与配套练习题。
-              </span>
+              <EstimateCard
+                estimate={ingested.estimate}
+                chapterCount={ingested.chapters.length}
+                courseId={ingested.course.id}
+                course={ingested.course}
+                chapters={ingested.chapters}
+                useMock={useMock}
+                addedChapterCount={addedChapterIds.length}
+                onToggleMock={setUseMock}
+                onStartBuild={(mode, explicitIds, solveMode) =>
+                  startBuild(mode, explicitIds, solveMode)
+                }
+                onStartBackfill={startBackfill}
+                onBuildAddedChapters={
+                  addedChapterIds.length > 0
+                    ? (solveMode) => startBuild('full', addedChapterIds, solveMode)
+                    : undefined
+                }
+                onReconfigureSources={reconfigureIngestedSources}
+                showOpenLink
+              />
+            )}
+
+            {job && ingested && (
+              <div className="stack" style={{ gap: 12 }}>
+                <JobMonitor
+                  jobId={job.id}
+                  onJobDone={() => {
+                    void hydrateCourseOverview(ingested.course.id, ingested);
+                  }}
+                />
+                <div className="row" style={{ justifyContent: 'flex-end' }}>
+                  <Link href={`/courses/${ingested.course.id}`} className="btn btn-primary">
+                    进入课程
+                  </Link>
+                </div>
+              </div>
             )}
           </div>
-
-          <div className="field">
-            <div className="row-between">
-              <label htmlFor="paste-body">粘贴逐字稿（可选）</label>
-              <input
-                id="paste-name"
-                aria-label="逐字稿文件名"
-                className="input mono"
-                style={{ width: 170, height: 26, fontSize: 12, padding: '2px 8px' }}
-                value={pastedTextName}
-                onChange={(e) => setPastedTextName(e.target.value)}
-              />
-            </div>
-            <textarea
-              id="paste-body"
-              className="textarea"
-              placeholder="粘贴飞书妙记、通义听悟导出的带时间戳文本或纯文本段落…"
-              value={pastedText}
-              onChange={(e) => setPastedText(e.target.value)}
-            />
-          </div>
-
-          <div className="row-between" style={{ paddingTop: 4 }}>
-            <span className="muted">本地解析不消耗 API 额度</span>
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={
-                ingesting ||
-                Boolean(rangeValidationError) ||
-                (importMode === 'append' && existingCourses.length === 0)
-              }
-              data-testid="import-submit-btn"
-            >
-              {ingesting ? '解析中…' : importMode === 'append' ? '追加并解析预估' : '解析并预估'}
-            </button>
-          </div>
-        </form>
-
-        <div className="stack">
-          {!ingested ? (
-            <div className="surface-sheet stack" style={{ gap: 12 }}>
-              <h3 style={{ fontSize: 15.5 }}>
-                {importMode === 'append' ? '增量追加说明' : '构建流程说明'}
-              </h3>
-              <div className="stack" style={{ gap: 10, fontSize: 13.5, color: 'var(--ink-2)' }}>
-                {importMode === 'append' ? (
-                  <>
-                    <div>
-                      <strong style={{ color: 'var(--ink)' }}>1. 老章节严格跳过，零重复计费</strong>
-                      <div className="muted" style={{ marginTop: 2 }}>
-                        仅解析本次新增的 PDF 或逐字稿，原有 PDF、VLM 缓存、已生成笔记与
-                        mastery.jsonl 错题进度完整保留。
-                      </div>
-                    </div>
-                    <div>
-                      <strong style={{ color: 'var(--ink)' }}>2. 支持独立「配套答案册」回填</strong>
-                      <div className="muted" style={{ marginTop: 2 }}>
-                        习题册无答案时可先按「仅拆原题」极速建库，随后追加答案册 PDF
-                        一键按题号回填并关联答案册原页图。
-                      </div>
-                    </div>
-                    <div>
-                      <strong style={{ color: 'var(--ink)' }}>3. 按份 / 按章精准勾选构建</strong>
-                      <div className="muted" style={{ marginTop: 2 }}>
-                        支持展开章节清单自由勾选待构建章节或某一份讲义，精准控制 Token 消耗。
-                      </div>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div>
-                      <strong style={{ color: 'var(--ink)' }}>1. 本地解析与四档来源模式</strong>
-                      <div className="muted" style={{ marginTop: 2 }}>
-                        支持自动识别、习题册全量拆题、纯讲义与独立配套答案册，流式导入 200 MB+
-                        整本教材。
-                      </div>
-                    </div>
-                    <div>
-                      <strong style={{ color: 'var(--ink)' }}>2. 选章构建与极速仅拆原题</strong>
-                      <div className="muted" style={{ marginTop: 2 }}>
-                        可先试跑或勾选目标章节构建；无答案习题支持仅拆原题，后续按需单题 AI
-                        求解或答案册回填。
-                      </div>
-                    </div>
-                    <div>
-                      <strong style={{ color: 'var(--ink)' }}>3. 当前环境状态</strong>
-                      <div className="muted" style={{ marginTop: 2 }}>
-                        {initialCapabilities.mode === 'multimodal'
-                          ? `多模态已就绪（${initialCapabilities.vlmModel || initialCapabilities.llmModel}），支持扫描页识图与看原图解题。`
-                          : initialCapabilities.mode === 'text_only'
-                            ? `纯文本模型已就绪（${initialCapabilities.llmModel}），扫描页支持手动补录文字并单章重建。`
-                            : '尚未配置 API Key，解析后可勾选「离线演练」体验完整任务流。'}
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
-            </div>
-          ) : (
-            <EstimateCard
-              estimate={ingested.estimate}
-              chapterCount={ingested.chapters.length}
-              courseId={ingested.course.id}
-              course={ingested.course}
-              chapters={ingested.chapters}
-              useMock={useMock}
-              addedChapterCount={addedChapterIds.length}
-              onToggleMock={setUseMock}
-              onStartBuild={(mode, explicitIds, solveMode) =>
-                startBuild(mode, explicitIds, solveMode)
-              }
-              onStartBackfill={startBackfill}
-              onBuildAddedChapters={
-                addedChapterIds.length > 0
-                  ? (solveMode) => startBuild('full', addedChapterIds, solveMode)
-                  : undefined
-              }
-              onReconfigureSources={reconfigureIngestedSources}
-              showOpenLink
-            />
-          )}
-
-          {job && ingested && (
-            <div className="stack" style={{ gap: 12 }}>
-              <JobMonitor
-                jobId={job.id}
-                onJobDone={() => {
-                  void hydrateCourseOverview(ingested.course.id, ingested);
-                }}
-              />
-              <div className="row" style={{ justifyContent: 'flex-end' }}>
-                <Link href={`/courses/${ingested.course.id}`} className="btn btn-primary">
-                  进入课程
-                </Link>
-              </div>
-            </div>
-          )}
         </div>
-      </div>
+      )}
     </div>
   );
 }

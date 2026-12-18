@@ -1,3 +1,4 @@
+import { UpstreamProviderError } from '../storage/fs-store.js';
 import { VLM_OCR_DEFAULT_PROMPT } from '../types/constants.js';
 import type { ProviderConfig } from '../types/schemas.js';
 import type {
@@ -18,13 +19,13 @@ interface OpenAIChatResp {
   usage?: { prompt_tokens?: number; completion_tokens?: number };
 }
 
-class ProviderRequestError extends Error {
+class ProviderRequestError extends UpstreamProviderError {
   constructor(
     message: string,
-    readonly retryable: boolean,
+    retryable: boolean,
     readonly status?: number,
   ) {
-    super(message);
+    super(message, retryable, status);
     this.name = 'ProviderRequestError';
   }
 }
@@ -144,26 +145,29 @@ export class OpenAICompatProvider implements LLMProvider, VLMProvider {
   async ocrPage(req: VisionOcrRequest): Promise<VisionOcrResponse> {
     const allBuffers = [req.pngBuffer, ...(req.extraPngBuffers ?? [])];
     const pageCount = allBuffers.length;
+    const messages: Array<Record<string, unknown>> = [];
+    if (req.systemPrompt?.trim()) {
+      messages.push({ role: 'system', content: req.systemPrompt.trim() });
+    }
+    messages.push({
+      role: 'user',
+      content: [
+        {
+          type: 'text',
+          text: req.prompt ?? VLM_OCR_DEFAULT_PROMPT,
+        },
+        ...allBuffers.map((buf) => ({
+          type: 'image_url',
+          image_url: { url: `data:image/png;base64,${buf.toString('base64')}` },
+        })),
+      ],
+    });
     const data = await this.postChat(
       {
         model: this.config.model,
         temperature: 0.1,
         max_tokens: Math.min(6144, this.config.maxOutputTokens),
-        messages: [
-          {
-            role: 'user',
-            content: [
-              {
-                type: 'text',
-                text: req.prompt ?? VLM_OCR_DEFAULT_PROMPT,
-              },
-              ...allBuffers.map((buf) => ({
-                type: 'image_url',
-                image_url: { url: `data:image/png;base64,${buf.toString('base64')}` },
-              })),
-            ],
-          },
-        ],
+        messages,
       },
       req.signal,
     );

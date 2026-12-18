@@ -368,6 +368,30 @@ export class MockProvider implements LLMProvider, VLMProvider {
       };
     }
 
+    if (meta?.taskKind === 'question_tutor') {
+      const xmlMatch = /<student_question>\s*([\s\S]*?)\s*<\/student_question>/.exec(
+        req.userPrompt,
+      );
+      const mdMatch = /##\s*学生本轮追问\s*\n([\s\S]+)$/.exec(req.userPrompt);
+      const followUp = (xmlMatch?.[1] ?? mdMatch?.[1] ?? '本题关键步骤').trim().slice(0, 80);
+      const reply = [
+        `针对你在「${t}」本题中的追问（${followUp}），我们按当前解析的核心步骤拆解如下：`,
+        '',
+        '1. **核对已知前提**：保持当前有效参考答案不变，先确认题干给出的区间与边界条件。',
+        "2. **关键推导依据**：利用核心关系式 $\\frac{d}{dx}f(x)=f'(x)$ 逐步化简中间项，避免漏掉符号或系数。",
+        '3. **结论复核**：将结果代回原式检验即可确认无推导矛盾。',
+      ].join('\n');
+      return {
+        content: reply,
+        model: this.modelName,
+        finishReason: 'stop',
+        inputTokens: Math.ceil(req.userPrompt.length / 1.6),
+        outputTokens: Math.ceil(reply.length / 1.6),
+        estimatedCost: 0,
+        currency: 'CNY',
+      };
+    }
+
     if (meta?.taskKind === 'answer_key_extract') {
       const lines = req.userPrompt
         .split(/\r?\n/)
@@ -575,6 +599,25 @@ export class MockProvider implements LLMProvider, VLMProvider {
       unitKey: `vlm:${req.sourceId}:p${req.page}`,
       page: req.page,
     });
+    if (req.prompt?.includes('单题看图追问')) {
+      const pageLabel =
+        req.pages && req.pages.length > 1 ? `p.${req.pages.join(', p.')}` : `p.${req.page}`;
+      const text = [
+        `结合原书页面截图（${pageLabel}）中的图示与标注，针对你的追问分步说明：`,
+        '',
+        '1. **读图定位**：原书图示给出的结构参数与当前有效解析一致，无需推翻官方结论。',
+        '2. **公式对应**：结合图中标注可得关键关系 $$y = f(x) + C$$，注意坐标方向与边界标号。',
+      ].join('\n');
+      return {
+        text,
+        model: this.modelName,
+        finishReason: 'stop',
+        inputTokens: 1200 * (1 + (req.extraPngBuffers?.length ?? 0)),
+        outputTokens: Math.ceil(text.length / 1.6),
+        estimatedCost: 0,
+        currency: 'CNY',
+      };
+    }
     if (req.prompt?.includes('单题看图求解')) {
       const pageLabel =
         req.pages && req.pages.length > 1 ? `p.${req.pages.join(', p.')}` : `p.${req.page}`;

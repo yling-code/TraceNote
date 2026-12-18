@@ -12,6 +12,13 @@ import type {
   QuestionMasteryEntry,
 } from '../types/schemas.js';
 
+import {
+  dueStatusUrgencyRank,
+  isQuestionDueForReview,
+  parseStrictIsoTimestampMs,
+  resolveEntryNextReviewAtMs,
+} from './spaced-repetition.js';
+
 const CHOICE_PREFIX_RE = /^([A-Ha-h])\s*[.、)）:：]\s*(.*)$/;
 
 /** Shared delimiter normalizer used by both Anki export and web MathText rendering. */
@@ -136,9 +143,23 @@ export interface MasterySummary {
 }
 
 export type MasteryFilterMode =
-  'all' | 'needs_review' | 'unmarked' | 'unmastered' | 'mastered' | 'wrong' | 'review';
+  | 'all'
+  | 'due_today'
+  | 'needs_review'
+  | 'unmarked'
+  | 'unmastered'
+  | 'mastered'
+  | 'wrong'
+  | 'review';
 
 export type FlashcardReviewMode = 'all' | 'needs_review' | 'unmarked' | 'unmastered';
+
+function parseTimestampMsForSort(iso: string): number {
+  const strict = parseStrictIsoTimestampMs(iso);
+  if (strict !== null) return strict;
+  const fallback = Date.parse(iso);
+  return Number.isFinite(fallback) ? fallback : Number.NEGATIVE_INFINITY;
+}
 
 export function buildMasteryHashIndex(
   masteryMap: Record<string, QuestionMasteryEntry>,
@@ -147,7 +168,10 @@ export function buildMasteryHashIndex(
   for (const entry of Object.values(masteryMap)) {
     if (!entry.dedupeHash) continue;
     const prev = byHash.get(entry.dedupeHash);
-    if (!prev || entry.updatedAt > prev.updatedAt) {
+    if (
+      !prev ||
+      parseTimestampMsForSort(entry.updatedAt) > parseTimestampMsForSort(prev.updatedAt)
+    ) {
       byHash.set(entry.dedupeHash, entry);
     }
   }
@@ -203,9 +227,27 @@ export function filterQuestionsByMastery<T extends Pick<Question, 'id' | 'dedupe
   questions: T[],
   masteryMap: Record<string, QuestionMasteryEntry>,
   filter: MasteryFilterMode,
+  nowMs: number = Date.now(),
 ): T[] {
   if (filter === 'all') return questions;
   const hashIndex = buildMasteryHashIndex(masteryMap);
+  if (filter === 'due_today') {
+    return questions
+      .map((q, idx) => {
+        const entry = resolveQuestionMastery(q, masteryMap, hashIndex);
+        if (!entry || !isQuestionDueForReview(entry, nowMs)) return null;
+        const dueMs = resolveEntryNextReviewAtMs(entry) ?? nowMs;
+        return {
+          q,
+          idx,
+          rank: dueStatusUrgencyRank(entry.status),
+          overdueMs: Math.max(0, nowMs - dueMs),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => a.rank - b.rank || b.overdueMs - a.overdueMs || a.idx - b.idx)
+      .map((x) => x.q);
+  }
   if (filter === 'needs_review') {
     return questions
       .map((q, idx) => ({

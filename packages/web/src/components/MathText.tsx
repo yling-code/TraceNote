@@ -147,6 +147,34 @@ export function upgradeBareMath(plain: string): string {
     .join('');
 }
 
+const INLINE_MD_RE = /(\*\*[^*\n]+?\*\*|`[^`\n]+?`)/g;
+
+function renderBoldAndCode(line: string) {
+  if (!line.includes('**') && !line.includes('`')) return line;
+  return line.split(INLINE_MD_RE).map((seg, idx) => {
+    if (!seg) return null;
+    if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
+      return <strong key={idx}>{seg.slice(2, -2)}</strong>;
+    }
+    if (seg.startsWith('`') && seg.endsWith('`') && seg.length > 2) {
+      return (
+        <code key={idx} className="mono" style={{ fontSize: '0.92em' }}>
+          {seg.slice(1, -1)}
+        </code>
+      );
+    }
+    return <Fragment key={idx}>{seg}</Fragment>;
+  });
+}
+
+function renderProseLine(line: string) {
+  const headingMatch = /^(#{1,4})\s+(.+)$/.exec(line);
+  if (headingMatch) {
+    return <strong>{renderBoldAndCode(headingMatch[2]!)}</strong>;
+  }
+  return renderBoldAndCode(line);
+}
+
 export function MathText({ text, className }: { text: string; className?: string }) {
   const normalized = normalizeMalformedDisplayBlocks(text);
 
@@ -202,7 +230,7 @@ export function MathText({ text, className }: { text: string; className?: string
                     {sub.split('\n').map((line, li) => (
                       <Fragment key={li}>
                         {li > 0 && <br />}
-                        {line}
+                        {renderProseLine(line)}
                       </Fragment>
                     ))}
                   </Fragment>
@@ -217,7 +245,7 @@ export function MathText({ text, className }: { text: string; className?: string
             {part.split('\n').map((line, li) => (
               <Fragment key={li}>
                 {li > 0 && <br />}
-                {line}
+                {renderProseLine(line)}
               </Fragment>
             ))}
           </Fragment>

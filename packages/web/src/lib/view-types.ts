@@ -16,6 +16,7 @@ export type WebCourseOverview = {
   chapters: WebChapterSummary[];
   questionCount: number;
   ankiCardCount: number;
+  dueReviewCount?: number;
 };
 export type WebMissingScanPageInfo = {
   sourceId: string;

@@ -191,7 +191,7 @@ pre,
 
 .topbar-workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1.55fr) auto minmax(0, 0.75fr);
+  grid-template-columns: minmax(0, 1.35fr) auto minmax(0, 1fr);
   padding: 0 16px;
 }
 
@@ -2239,6 +2239,315 @@ button.cite-chip:hover {
 
 .chapter-pick-row:hover {
   background: var(--surface-subtle);
+}
+
+/* ==================== V0.4.0 SPACED REPETITION, BUNDLE, CROP & AI TUTOR ==================== */
+.course-due-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--amber-border);
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 12.5px;
+  font-weight: 550;
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+
+.course-due-link:hover {
+  border-color: var(--amber);
+}
+
+/* Compact Modal Shell & Course Bundle Export / Import */
+.modal-shell {
+  width: min(520px, 94vw);
+  max-height: 90vh;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+}
+
+.modal-head {
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.modal-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+}
+
+.modal-foot {
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.bundle-check-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+
+.bundle-check-item:hover:not(.is-disabled) {
+  border-color: var(--line-strong);
+  background: var(--surface-subtle);
+}
+
+.bundle-check-item.is-disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+.bundle-check-item input[type='checkbox'] {
+  margin-top: 3px;
+  accent-color: var(--brand);
+  flex-shrink: 0;
+}
+
+.bundle-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px 18px;
+  border: 1.5px dashed var(--line-strong);
+  border-radius: 7px;
+  background: var(--bg);
+  text-align: center;
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+
+.bundle-dropzone:hover,
+.bundle-dropzone.is-dragover {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+
+/* PDF Canvas Interactive Crop Overlay */
+.inline-pdf-body.is-cropping {
+  cursor: crosshair;
+  user-select: none;
+}
+
+.inline-pdf-canvas-wrap {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+  overflow: hidden;
+}
+
+.inline-pdf-canvas-wrap.is-cropping {
+  cursor: crosshair;
+  user-select: none;
+  touch-action: none;
+}
+
+.pdf-crop-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-subtle);
+  font-size: 12.5px;
+  color: var(--ink-2);
+  flex-wrap: wrap;
+}
+
+.pdf-crop-selection {
+  position: absolute;
+  border: 1.5px solid var(--brand);
+  box-shadow: 0 0 0 9999px rgba(15, 23, 35, 0.34);
+  pointer-events: none;
+}
+
+.pdf-crop-preview-thumb {
+  height: 34px;
+  max-width: 110px;
+  object-fit: contain;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+  background: #ffffff;
+}
+
+/* Cropped Stem Figures (Visible Before Answer Reveal, Zero Spoiler) */
+.quiz-stem-figures {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.quiz-stem-figure-item {
+  position: relative;
+  display: inline-flex;
+  max-width: 100%;
+}
+
+.quiz-stem-figure-btn {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  cursor: zoom-in;
+  transition: border-color 0.14s ease;
+}
+
+[data-theme='dark'] .quiz-stem-figure-btn {
+  border-color: var(--line-strong);
+  background: #f8fafc;
+}
+
+.quiz-stem-figure-btn:hover {
+  border-color: var(--brand);
+}
+
+.quiz-stem-figure-img {
+  display: block;
+  max-width: min(100%, 480px);
+  max-height: 240px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.quiz-stem-figure-remove {
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--danger);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--shadow-xs);
+  opacity: 0;
+  transition:
+    opacity 0.14s ease,
+    background 0.14s ease;
+}
+
+.quiz-stem-figure-item:hover .quiz-stem-figure-remove,
+.quiz-stem-figure-item:focus-within .quiz-stem-figure-remove {
+  opacity: 1;
+}
+
+.quiz-stem-figure-remove:hover {
+  background: var(--danger-soft);
+}
+
+@media (hover: none) {
+  .quiz-stem-figure-remove {
+    opacity: 1;
+  }
+}
+
+/* Single-Question AI Tutor Drawer */
+.quiz-tutor-drawer {
+  margin-top: 2px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.quiz-tutor-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  max-height: 380px;
+  overflow-y: auto;
+}
+
+.quiz-tutor-user {
+  align-self: flex-end;
+  max-width: 88%;
+  padding: 7px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.62;
+}
+
+.quiz-tutor-ai {
+  padding: 10px 13px;
+  border-radius: 0 6px 6px 0;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--brand);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13.8px;
+  line-height: 1.72;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quiz-tutor-ai-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+
+.quiz-tutor-compose {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 /* Print-only Helpers & Clean Exam Handout Print Stylesheet */

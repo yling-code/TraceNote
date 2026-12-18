@@ -11,7 +11,15 @@ export default async function HomePage() {
     svc.checkCapabilities(),
   ]);
   const courses = readOnlyDemo ? allCourses.filter((c) => c.isDemo) : allCourses;
+  const initialDueCounts: Record<string, number> = readOnlyDemo
+    ? {}
+    : await svc.getCoursesDueReviewCounts(courses.map((c) => c.id));
   return (
-    <HomeClient initialCourses={courses} capabilities={capabilities} readOnlyDemo={readOnlyDemo} />
+    <HomeClient
+      initialCourses={courses}
+      initialDueCounts={initialDueCounts}
+      capabilities={capabilities}
+      readOnlyDemo={readOnlyDemo}
+    />
   );
 }

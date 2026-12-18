@@ -1607,6 +1607,7 @@ export class JobEngine {
                 const hasResidual =
                   cleaned.userNote !== undefined ||
                   (cleaned.userImageIds && cleaned.userImageIds.length > 0) ||
+                  (cleaned.stemImageIds && cleaned.stemImageIds.length > 0) ||
                   cleaned.diagram !== undefined;
                 if (hasResidual) {
                   ovMap[key] = cleaned;
