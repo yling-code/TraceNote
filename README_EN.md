@@ -4,28 +4,29 @@
 [![Windows Portable Release](https://github.com/yling-code/TraceNote/actions/workflows/release-portable.yml/badge.svg)](https://github.com/yling-code/TraceNote/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-155e5f.svg)](./LICENSE)
 
-[简体中文](./README.md) · **English** · [Changelog](./CHANGELOG.md)
+[简体中文](./README.md) · **English** · [Zero-API Agent Skill](./docs/AGENT_SKILL.md) · [Changelog](./CHANGELOG.md)
 
 **PDF Handouts / Problem Books / Solution Manuals + Lecture Transcripts → Source-Linked 3-Layer Notes + Full Exercise Mistake Queue + 3D Flashcards (100% Local-First)**
 
 - **Zero-Install Launch**: [**Download Windows Portable ZIP (GitHub Releases)**](https://github.com/yling-code/TraceNote/releases) — extract and double-click to launch silently in a standalone app window with a built-in zero-API-key Calculus demo course
+- **Zero API Key Required (New in v0.5.0)**: Build entire books with $0 in API fees using your existing local coding agent subscription (Antigravity / Claude Code / Codex CLI / Cursor / Windsurf / Kimi CLI) via the compliant CLI bridge, or copy/paste single chapters & questions with web AI (ChatGPT / Gemini / Claude / DeepSeek) — zero unofficial proxies or token scraping
 - **Built for Whole Textbooks & Problem Workbooks**: Stream 200 MB+ PDFs page-by-page, pick specific chapters to build, backfill official answers from a separate solution manual PDF by problem number, separate **Original Book Exercises** from **AI Practice Questions**, and **crop crisp high-res figures** directly beneath each problem stem
 - **Complete Study & Sharing Loop, 100% Local Privacy**: Every formula and solution links back to exact pages (`pdf:p2` / `答案册·p12` / `transcript:03:46`), paired with a **Single-Question AI Tutor**, **SM-2 Spaced Repetition Scheduling**, **one-click `.tracenote.zip` shareable course bundles**, 3D flashcards, Anki / Excel / Markdown exports, and white-paper exam printing
 
-[Screenshots](#screenshots) · [Quick Start](#quick-start) · [Key Features](#key-features) · [Models & Estimated Cost](#models--estimated-cost) · [FAQ](#faq) · [Changelog](./CHANGELOG.md) · [For Developers](#for-developers)
+[Screenshots](#screenshots) · [Quick Start](#quick-start) · [Zero-API Free Mode](#no-api-key-build-full-books-free-with-your-ai-subscription) · [Key Features](#key-features) · [Models & Estimated Cost](#models--estimated-cost) · [FAQ](#faq) · [Changelog](./CHANGELOG.md) · [For Developers](#for-developers)
 
 ---
 
 ## Screenshots
 
-![TraceNote v0.4.0 Walkthrough: SM-2 Due Review → Reader pdf:p2 Jump → Book Exercise Preview & Mistake Queue → Dark 3D Flashcard Flip](./docs/screenshots/demo-walkthrough.gif)
+![TraceNote Walkthrough: SM-2 Due Review → Reader pdf:p2 Jump → Book Exercise Preview & Mistake Queue → Dark 3D Flashcard Flip](./docs/screenshots/demo-walkthrough.gif)
 
 | Split Traceable Reader (KaTeX Formulas + Click Citations to Jump to PDF Page) | Dark Graphite Theme · Built-In 3D Focus Flashcard Studio & Dual Export |
 | :---: | :---: |
 | ![Three-Layer Reader and PDF Jump](./docs/screenshots/02-reader-pdf-jump.png) | ![Dark Theme 3D Focus Flashcard Studio](./docs/screenshots/06b-dark-anki-studio.png) |
 
 <details>
-<summary>Show more v0.4.0 HD screenshots (Workbench Due Review / Quiz & AI Tutor / Light Flashcards / Scanned Page Paste / Import Estimator / Settings & Updates)</summary>
+<summary>Show more HD screenshots (Workbench Due Review / Quiz & AI Tutor / Light Flashcards / Scanned Page Paste / Import Estimator / Settings & Updates)</summary>
 
 | Course Workbench (SM-2 Due Badges + `.tracenote.zip` Bundle Import) | Quiz & Mistake Queue (Book/AI Split · Diagrams · 3-State Mastery · AI Tutor) |
 | :---: | :---: |
@@ -35,9 +36,9 @@
 | :---: | :---: |
 | ![Light Anki 3D Flashcard Studio](./docs/screenshots/05-anki-csv-preview.png) | ![Dark Theme Reader and Scan Warning](./docs/screenshots/06-dark-theme-scan-warning.png) |
 
-| Import Hub (Lecture / Exercise / Answer Book Modes + `.zip` Bundle + Estimator) | Settings (LLM / VLM Connection Test + v0.4.0 Version & Updates) |
+| Import Hub (Lecture / Exercise / Answer Book Modes + `.zip` Bundle + Estimator) | Settings (LLM / VLM Connection Test + Version & Updates) |
 | :---: | :---: |
-| ![Import Modes, Bundle Tab and Cost Estimator](./docs/screenshots/07-import-estimate-job.png) | ![Model Connection Test and v0.4.0 Update Checker](./docs/screenshots/08-settings-advanced.png) |
+| ![Import Modes, Bundle Tab and Cost Estimator](./docs/screenshots/07-import-estimate-job.png) | ![Model Connection Test and Update Checker](./docs/screenshots/08-settings-advanced.png) |
 
 </details>
 
@@ -99,6 +100,31 @@ Open **Settings (`/settings`) → Version & Updates** and click **Check for Upda
 
 ---
 
+## No API Key? Build Full Books Free with Your AI Subscription
+
+Don't have an OpenAI-compatible API key? Starting in **v0.5.0**, TraceNote ships a **100% compliant Zero-API Subscription Bridge** (zero unofficial proxies, zero cookie scraping) that produces artifacts identical to the official API pipeline — and seamlessly interoperates if you later configure a paid API key to resume remaining chapters.
+
+### Path A: Whole-Book Automation via Your Local Coding Agent (Recommended)
+
+Works with **Antigravity, Claude Code, Codex CLI, Cursor, Windsurf, Kimi CLI**, or any local coding agent with terminal and file access:
+
+1. Upload your PDF / transcript in the web UI (no API key needed) and open the course's **Build** tab;
+2. Expand the **Zero-API Subscription Mode** panel and click **Copy Agent Command**, or tell your agent:
+   > Read `docs/AGENT_SKILL.md` in this repo and use your active subscription model to parse, backfill answers, and finalize course `<courseId>` (or ingest `/path/to/book.pdf` first) with zero API keys.
+3. Your agent drives the full CLI loop automatically:
+   `pnpm cli ingest` (free offline parsing & chaptering) → `bridge list --json` (dependency-ordered queue with automatic sharding for oversized chapters) → `bridge export --render-png` (prompts + rendered PNGs for multimodal reading) → `bridge import --snapshot <hash>` (strict schema/citation/diagram validation + transactional rollback) → `bridge finalize` (post-OCR exercise reclassification + offline answer-key backfill + Anki flashcard rebuild).
+
+See the complete agent playbook, strict JSON schemas, and self-correction guide in **[`docs/AGENT_SKILL.md`](./docs/AGENT_SKILL.md)**.
+
+### Path B: Lightweight Copy/Paste with Web AI (ChatGPT / Gemini / Claude / DeepSeek)
+
+Zero CLI required — works right inside the Windows Portable ZIP:
+
+- **Single Chapter / Exercise Batch**: Open **Build** tab → **Manual Web AI Bridge** modal → copy the structured prompt & allowed citation refs → paste into your web AI → paste the JSON reply back to validate and import straight into the Reader & Quiz views (with automatic `<think>` stripping, LaTeX backslash repair, and field-path diagnostics);
+- **Single-Question Solve / Diagram Only**: Click **Web AI** on any quiz card to either solve an unanswered problem (official and user-edited answers are strictly protected against accidental overwrite) or generate a tailored SVG/Mermaid diagram only without touching existing answer text.
+
+---
+
 ## Key Features
 
 1. **Three-Layer Source-Linked Lecture Notes (Summary / Formula Sheet / Full Notes)**
@@ -129,10 +155,11 @@ Open **Settings (`/settings`) → Version & Updates** and click **Check for Upda
 
 ## Models & Estimated Cost
 
-Configure keys in **Settings** (`/settings`, stored locally in `data/config.json`) and click **Test Connection** to verify in seconds:
+Configure keys in **Settings** (`/settings`, stored locally in `data/config.json`) and click **Test Connection** to verify in seconds — **or run completely keyless via the Zero-API Subscription Bridge**:
 
 | Setup | Best For | How to Configure | Typical Cost |
 | :--- | :--- | :--- | :--- |
+| **Zero-API Subscription Bridge (v0.5.0 · Free)** | Users with a **local Coding Agent** (Antigravity / Claude Code / Codex / Cursor) or **web AI** (ChatGPT / Gemini / Claude / DeepSeek) | No API key needed: follow [`docs/AGENT_SKILL.md`](./docs/AGENT_SKILL.md) with your agent, or copy/paste single chapters & questions in the Build / Quiz UI | **$0 (Zero API fees)** |
 | **Text-Only LLM (Lowest Barrier)** | Text-layer PDFs & transcripts | Configure DeepSeek or any OpenAI-compatible text endpoint; leave VLM empty | ~¥0.5–¥2 per 200-page text PDF |
 | **Text LLM + Vision LLM (Recommended)** | Scanned PDFs & dense formula/figure books | DeepSeek for text + separate Vision LLM (e.g., Qwen-VL / Gemini) | ~¥0.015 / scanned page (permanently cached once scanned) |
 | **Single Multimodal LLM** | One vision-capable API key | Fill text endpoint and select "Reuse Text Model" for VLM | Provider standard rates |
@@ -143,8 +170,11 @@ Configure keys in **Settings** (`/settings`, stored locally in `data/config.json
 
 ## FAQ
 
-**Q: Can I try TraceNote without installing Node.js or paying for an API key?**
-Yes. Download the Windows Portable ZIP from Releases and double-click `启动溯记.vbs` to explore the built-in Calculus demo course immediately.
+**Q: Can I use TraceNote without installing Node.js or paying for an API key?**
+Yes. Download the Windows Portable ZIP from Releases and double-click `启动溯记.vbs` to explore the built-in Calculus demo immediately, or import your own textbooks and use the built-in **Zero-API Subscription Mode** copy/paste modals with ChatGPT / Gemini / Claude / DeepSeek web apps. If you run from source with a local coding agent (Claude Code / Codex / Antigravity / Cursor), hand it [`docs/AGENT_SKILL.md`](./docs/AGENT_SKILL.md) to process an entire book automatically.
+
+**Q: If I import some chapters with the Zero-API Bridge and later add a paid API key, will finished chapters be re-billed or overwritten?**
+No. Bridge artifacts share a unified canonical cache identity with the standard build engine, so resuming with real LLM/VLM API keys later automatically skips completed bridge chapters and cached VLM pages without duplicate billing or overwriting.
 
 **Q: I have a separate Solution Manual PDF. Will adding it re-run my finished chapters?**
 No. Open your course → **Build** tab → **Append Sources**, mark the solution PDF as **Companion Answer Book (`answer_key`)**, and run **Backfill Answers**. Existing chapters and VLM caches are skipped with zero duplicate billing.
@@ -180,6 +210,13 @@ Set `COURSE_NOTES_READONLY_DEMO=1` for public read-only demo deployments (all mu
 ### CLI Commands
 
 ```bash
+# Zero-API Subscription Bridge workflow (full spec in docs/AGENT_SKILL.md)
+pnpm cli -- ingest --title "Calculus I" --pdf ./lecture.pdf --content-mode auto --json
+pnpm cli -- bridge list --course <courseId> --json
+pnpm cli -- bridge export --course <courseId> --task lecture_chapter:ch_01 --render-png --out ./tmp-task.json --json
+pnpm cli -- bridge import --course <courseId> --task lecture_chapter:ch_01 --file ./tmp-result.json --snapshot <snapshotHash> --json
+pnpm cli -- bridge finalize --course <courseId> --json
+
 pnpm cli status --seed-demo
 pnpm cli status crs_demo_calculus
 pnpm cli build --title "Calculus Workbook" --pdf ./workbook.pdf --content-mode exercise --exercise-pages "5-20" --estimate-only

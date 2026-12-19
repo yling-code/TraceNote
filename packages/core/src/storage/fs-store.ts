@@ -89,11 +89,14 @@ export function applyQuestionOverride(
   overrides: Record<string, QuestionOverrideEntry>,
   hashIndex?: Map<string, QuestionOverrideEntry>,
 ): Question {
-  const ov =
-    overrides[q.id] ??
-    (q.dedupeHash
+  const direct = overrides[q.id];
+  const directMatches =
+    direct && (!direct.dedupeHash || !q.dedupeHash || direct.dedupeHash === q.dedupeHash);
+  const ov = directMatches
+    ? direct
+    : q.dedupeHash
       ? (hashIndex ?? buildQuestionOverrideHashIndex(overrides)).get(q.dedupeHash)
-      : undefined);
+      : undefined;
   if (!ov) {
     const status = resolveQuestionAnswerStatus(q);
     return q.answerStatus === status ? q : { ...q, answerStatus: status };
@@ -446,6 +449,33 @@ export class FSStore {
   private artifactPath(courseId: string, ...parts: string[]): string {
     return path.join(this.courseDir(courseId), 'artifacts', ...parts);
   }
+
+  courseFilePath = (cid: string) => path.join(this.courseDir(cid), 'course.json');
+  chaptersPath = (cid: string) => this.artifactPath(cid, 'chapters.json');
+  vlmPagePath = (cid: string, sid: string, page: number) => {
+    assertSafeId(sid, 'sourceId');
+    return this.artifactPath(cid, 'vlm', `${sid}-p${page}.json`);
+  };
+  chapterNotesPath = (cid: string, chId: string) => {
+    assertSafeId(chId, 'chapterId');
+    return this.artifactPath(cid, 'notes', `${chId}.json`);
+  };
+  chapterQuestionsPath = (cid: string, chId: string) => {
+    assertSafeId(chId, 'chapterId');
+    return this.artifactPath(cid, 'questions', `${chId}.json`);
+  };
+  chapterExtraQuestionsPath = (cid: string, chId: string) => {
+    assertSafeId(chId, 'chapterId');
+    return this.artifactPath(cid, 'questions-extra', `${chId}.json`);
+  };
+  exerciseBatchPath = (cid: string, chId: string, batchIndex: number) => {
+    assertSafeId(chId, 'chapterId');
+    const tag = `${chId}_b${String(batchIndex).padStart(2, '0')}`;
+    return this.artifactPath(cid, 'exercise-batches', `${tag}.json`);
+  };
+  ankiCardsPath = (cid: string) => this.artifactPath(cid, 'anki-cards.json');
+  ankiCsvPath = (cid: string) => path.join(this.courseDir(cid), 'exports', 'anki.csv');
+  bridgePartsDir = (cid: string) => this.artifactPath(cid, 'bridge-parts');
 
   async saveCourse(course: Course): Promise<void> {
     const valid = CourseSchema.parse(course);
@@ -1089,11 +1119,15 @@ export class FSStore {
     throw new Error(`Unable to acquire lock for course ${courseId}`);
   }
 
-  touchCourseLock = (cid: string, info: CourseLockInfo) =>
-    writeJsonAtomic(path.join(this.courseDir(cid), '.lock'), {
+  async touchCourseLock(cid: string, info: CourseLockInfo): Promise<void> {
+    const lp = path.join(this.courseDir(cid), '.lock');
+    const ex = await this.readCourseLock(cid);
+    if (ex?.bootId !== info.bootId) return;
+    await writeJsonAtomic(lp, {
       ...info,
       heartbeatAt: new Date().toISOString(),
     });
+  }
 
   async releaseCourseLock(cid: string, bootId: string): Promise<void> {
     const lp = path.join(this.courseDir(cid), '.lock');
@@ -1118,14 +1152,27 @@ export class FSStore {
       heartbeatAt: now,
     };
     await this.acquireCourseLock(cid, info, staleMs);
+    let released = false;
+    let inFlightTouch: Promise<void> | null = null;
     const hb = setInterval(() => {
-      this.touchCourseLock(cid, info).catch(() => undefined);
+      if (released || inFlightTouch) return;
+      inFlightTouch = (async () => {
+        if (!released) await this.touchCourseLock(cid, info);
+      })()
+        .catch(() => undefined)
+        .finally(() => {
+          inFlightTouch = null;
+        });
     }, 5_000);
     hb.unref();
     try {
       return await fn();
     } finally {
+      released = true;
       clearInterval(hb);
+      if (inFlightTouch) {
+        await inFlightTouch;
+      }
       await this.releaseCourseLock(cid, bootId);
     }
   }

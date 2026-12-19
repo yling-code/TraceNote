@@ -4,28 +4,29 @@
 [![Windows Portable Release](https://github.com/yling-code/TraceNote/actions/workflows/release-portable.yml/badge.svg)](https://github.com/yling-code/TraceNote/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-155e5f.svg)](./LICENSE)
 
-**简体中文** · [English](./README_EN.md) · [更新日志](./CHANGELOG.md)
+**简体中文** · [English](./README_EN.md) · [Agent 零 API 指南](./docs/AGENT_SKILL.md) · [更新日志](./CHANGELOG.md)
 
 **PDF 讲义 / 习题册 / 答案册 + 课堂逐字稿 → 可跳页溯源的三层笔记 + 原书错题刷题库 + 3D 翻卡（纯本地运行）**
 
 - **0 门槛开箱即用**：[**下载 Windows 免安装便携版（GitHub Releases）**](https://github.com/yling-code/TraceNote/releases)，解压双击即以独立窗口启动，内置免 API Key 高数示例课，不用装任何开发环境
+- **没有 API Key 也能 0 费用跑整本书（v0.5.0 新增）**：100% 合规对接你已有的本地订阅 Agent（Antigravity / Claude Code / Codex CLI / Cursor / Windsurf / Kimi CLI 等）自动全书入库，或直接在网页端复制提示词到 ChatGPT / Gemini / Claude / DeepSeek 网页版粘贴导入，绝不碰任何非官方反代或抓包协议
 - **专治大部头教材与考研习题册**：支持 200 MB+ 整本 PDF 秒开、选章构建、整本「配套答案册」按题号自动回填、原书习题与 AI 巩固题彻底分离，并支持**原书题图框选高清裁剪**直显题干下方
 - **完整学习与分享闭环，数据全留本机**：公式与解析附原文页码（`pdf:p2` / `答案册·p12` / `transcript:03:46`），内置**单题多轮追问 AI 助教**、**艾宾浩斯遗忘曲线（SM-2）到期复习调度**、**`.tracenote.zip` 整课脱敏分享包一键导出/导入**，以及 3D 翻卡、Anki / Excel / Markdown 导出与考前白底打印
 
-[界面速览](#界面速览) · [快速上手](#快速上手) · [核心功能](#核心功能) · [模型与费用说明](#模型与费用说明) · [常见问题](#常见问题) · [更新日志](./CHANGELOG.md) · [开发者与命令行](#开发者与命令行)
+[界面速览](#界面速览) · [快速上手](#快速上手) · [零 API 免费跑书](#没有-api-key用你的本地订阅-agent-或网页-ai-免费跑书) · [核心功能](#核心功能) · [模型与费用说明](#模型与费用说明) · [常见问题](#常见问题) · [更新日志](./CHANGELOG.md) · [开发者与命令行](#开发者与命令行)
 
 ---
 
 ## 界面速览
 
-![溯记 TraceNote v0.4.0 核心闭环演示：首页待复习入口 → 阅读器点击 pdf:p2 跳页 → 原书习题展图与三态错题 → 暗色 3D 翻卡](./docs/screenshots/demo-walkthrough.gif)
+![溯记 TraceNote 核心闭环演示：首页待复习入口 → 阅读器点击 pdf:p2 跳页 → 原书习题展图与三态错题 → 暗色 3D 翻卡](./docs/screenshots/demo-walkthrough.gif)
 
 | 三栏溯源阅读器（KaTeX 公式速查 + 点击引用直达 PDF 物理页） | 暗色石墨夜读台 · 内置 3D 专注翻卡与 Anki / Excel 双导出 |
 | :---: | :---: |
 | ![三栏溯源阅读器与公式速查](./docs/screenshots/02-reader-pdf-jump.png) | ![暗色主题 3D 闪卡专注翻面](./docs/screenshots/06b-dark-anki-studio.png) |
 
 <details>
-<summary>展开查看更多 v0.4.0 高清界面截图（工作台待复习 / 刷题与追问 AI / 亮色翻卡 / 扫描页补录 / 导入预估 / 设置与更新检查）</summary>
+<summary>展开查看更多高清界面截图（工作台待复习 / 刷题与追问 AI / 亮色翻卡 / 扫描页补录 / 导入预估 / 设置与更新检查）</summary>
 
 | 课程工作台（SM-2 待复习徽章 + `.tracenote.zip` 导入入口） | 刷题错题本（原书/AI 分离 · 数图解析 · 三态标记 · 追问 AI 助教） |
 | :---: | :---: |
@@ -35,9 +36,9 @@
 | :---: | :---: |
 | ![亮色 Anki 闪卡工作台](./docs/screenshots/05-anki-csv-preview.png) | ![暗色主题阅读器与扫描页提示](./docs/screenshots/06-dark-theme-scan-warning.png) |
 
-| 导入页（讲义/习题/答案册模式 + 课程包导入 + 切章预估） | 设置页（LLM / VLM 测试连接 + v0.4.0 版本与更新） |
+| 导入页（讲义/习题/答案册模式 + 课程包导入 + 切章预估） | 设置页（LLM / VLM 测试连接 + 版本与更新检查） |
 | :---: | :---: |
-| ![导入习题模式预估与课程包入口](./docs/screenshots/07-import-estimate-job.png) | ![模型测试连接与 v0.4.0 版本更新设置页](./docs/screenshots/08-settings-advanced.png) |
+| ![导入习题模式预估与课程包入口](./docs/screenshots/07-import-estimate-job.png) | ![模型测试连接与版本更新设置页](./docs/screenshots/08-settings-advanced.png) |
 
 </details>
 
@@ -99,6 +100,31 @@ docker compose up -d --build
 
 ---
 
+## 没有 API Key？用你的本地订阅 Agent 或网页 AI 免费跑书
+
+如果你没有购买 OpenAI 兼容 API Key，但已经订阅了任意本地 Coding Agent 或网页版 AI，**溯记 v0.5.0 起提供 100% 合规的零 API 桥接生态**（绝不触碰任何非官方反代或抓包协议），产物与官方 API 跑出的结构 100% 一致，且日后配置付费 API 续跑也能自动复用已有章节零重复扣费。
+
+### 路径一：整本书自动入库 — 交给你的本地订阅 Agent（强烈推荐）
+
+适用于 **Antigravity / Claude Code / Codex CLI / Cursor / Windsurf / Kimi CLI** 等任意能读写本地文件与终端的订阅 Agent：
+
+1. 在网页端免费上传 PDF / 逐字稿建课（无需配 Key），进入课程 **「构建」Tab**；
+2. 展开 **「零 API 订阅模式」** 面板，点击 **「复制给 Agent 的整书指令」**，或直接对你的 Agent 说：
+   > 请阅读仓库中的 `docs/AGENT_SKILL.md`，用你当前订阅模型帮我免费完成课程 `<courseId>`（或把 `/path/to/book.pdf` 导入后）的全部章节解析、答案册回填与收尾。
+3. Agent 会全自动执行标准 CLI 闭环：
+   `pnpm cli ingest`（免费离线切章）→ `bridge list --json`（按依赖拉取待办，超长章自动分片）→ `bridge export --render-png`（导出提示词与扫描页 PNG 供多模态看图）→ `bridge import --snapshot <hash>`（强校验 + 事务回滚落盘）→ `bridge finalize`（扫描习题重分类 + 答案册离线回填 + 重建 Anki 闪卡）。
+
+完整命令契约、JSON 字段约束、分片与自纠规则见 **[`docs/AGENT_SKILL.md`](./docs/AGENT_SKILL.md)**。
+
+### 路径二：单章 / 单题零配置 — 配合网页版 AI 复制粘贴
+
+适用于只用网页版 **ChatGPT / Gemini / Claude / DeepSeek** 的用户（免安装任何命令行工具，Windows 便携版直接可用）：
+
+- **单章 / 单批生成**：在课程 **「构建」Tab** 打开 **「用网页 AI 手动生成（单章 / 习题批次）」** 弹窗 → 一键复制完整提示词与允许引用编号 → 粘贴到网页版 AI → 把返回的 JSON 粘贴回来点击导入，内置 `<think>` 剥离、LaTeX 反斜杠修复与字段级校验，导入完成立即可在阅读器与刷题页查看；
+- **单题求解 / 补画解析图**：在刷题页任意题卡片上点击 **「网页 AI」**，可自由切换 **「求解答案」**（自动保护已有官方/手改答案不被误覆盖）或 **「仅补画解析图」**（仅追加 SVG / Mermaid 示意图，不动原答案一字）。
+
+---
+
 ## 核心功能
 
 1. **三层可溯源讲义笔记（精简提要 / 公式速查 / 完整笔记）**
@@ -130,10 +156,11 @@ docker compose up -d --build
 
 ## 模型与费用说明
 
-在网页右上角 **「设置」** 页面填写 API Key（仅保存在本地 `data/config.json`，不会上传任何第三方服务器），填完后点击 **「测试连接」** 即可 2 秒验证配置是否正确：
+在网页右上角 **「设置」** 页面填写 API Key（仅保存在本地 `data/config.json`，不会上传任何第三方服务器），填完后点击 **「测试连接」** 即可 2 秒验证配置是否正确；**没有 API Key 也可直接用零 API 订阅桥接**：
 
 | 方案 | 适合谁 | 配置方法 | 费用参考 |
 | :--- | :--- | :--- | :--- |
+| **零 API 订阅桥接（v0.5.0 · 免费）** | 已有 **本地 Coding Agent**（Antigravity / Claude Code / Codex / Cursor 等）或 **网页版 AI**（ChatGPT / Gemini / Claude / DeepSeek） | 无需配任何 Key：交给本地 Agent 按 [`docs/AGENT_SKILL.md`](./docs/AGENT_SKILL.md) 跑全书，或在网页「构建/刷题」页复制粘贴单章/单题 | **¥0（零 API 费用）** |
 | **仅文本模型（最省钱）** | 资料为**可复制文字的 PDF** 或逐字稿 | 文本模型选 DeepSeek / 任意 OpenAI 兼容接口并填 Key；视觉模型留空 | 整本 200 页文字教材约 **¥0.5 ～ ¥2** |
 | **文本 + 视觉模型（推荐）** | 资料含**纯图片扫描 PDF / 复杂公式** | 文本模型填 DeepSeek 等；视觉模型选「独立视觉模型」并填阿里云 Qwen-VL / Gemini 等 | 扫描识图约 **¥0.015 / 页**（450 页扫描书约 **¥6 ～ ¥7**，识图后永久缓存不重复扣费） |
 | **单一多模态模型** | 只有一个支持看图的模型 Key | 文本模型填好后，视觉模型选「复用当前模型」 | 按对应服务商计费 |
@@ -144,8 +171,11 @@ docker compose up -d --build
 
 ## 常见问题
 
-**Q：没有安装 Node.js、也没有 API Key 可以先试用吗？**
-可以。下载 Windows 免安装便携包解压双击 `启动溯记.vbs` 即可直接体验内置高数示例课（阅读跳页、三层笔记、错题刷题、3D 翻卡与导出全部可用）。
+**Q：没有安装 Node.js、也没有 API Key 可以用吗？**
+完全可以。下载 Windows 免安装便携包解压双击 `启动溯记.vbs` 即可直接体验内置高数示例课；处理自己的教材时，也可以零 API Key 使用课程内的「零 API 订阅模式」弹窗配合网页版 ChatGPT / Gemini / Claude / DeepSeek 免费跑章或补图，或者在源码目录里把整本书交给你的本地订阅 Agent 自动跑完（详见 [`docs/AGENT_SKILL.md`](./docs/AGENT_SKILL.md)）。
+
+**Q：用零 API 桥接跑完一部分章节后，以后再配付费 API Key 会重新扣费覆盖吗？**
+不会。桥接导入产物与官方 API 流水线共用统一规范缓存标识，日后填写真实 LLM / VLM Key 点击继续构建时会自动识别并跳过已完成章节与扫描页，绝不重复扣费、绝不覆盖已导入笔记和手改答案。
 
 **Q：我有单独的《答案解析 PDF》，怎么导入？会把之前跑好的章节重跑扣费吗？**
 不会。进入课程 →「构建」Tab → 点击「+ 追加资料」，把整本或分章答案 PDF 的模式选为 **「配套答案册」** 上传，再点「执行答案回填」即可。已完成的所有讲义和原题 0 重跑，只解析答案册并按题号回填覆盖。
@@ -181,6 +211,13 @@ Monorepo 三层解耦：`packages/core`（解析/切章/任务引擎/答案回�
 ### CLI 常用命令
 
 ```bash
+# 零 API 订阅桥接全流程（完整规范见 docs/AGENT_SKILL.md）
+pnpm cli -- ingest --title "高等数学上册" --pdf ./lecture.pdf --content-mode auto --json
+pnpm cli -- bridge list --course <courseId> --json
+pnpm cli -- bridge export --course <courseId> --task lecture_chapter:ch_01 --render-png --out ./tmp-task.json --json
+pnpm cli -- bridge import --course <courseId> --task lecture_chapter:ch_01 --file ./tmp-result.json --snapshot <snapshotHash> --json
+pnpm cli -- bridge finalize --course <courseId> --json
+
 # 种子示例课与状态查询
 pnpm cli status --seed-demo
 pnpm cli status crs_demo_calculus

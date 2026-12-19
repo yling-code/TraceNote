@@ -156,7 +156,7 @@ export function computeExerciseChapterInputHash(
   );
 }
 
-const EXERCISE_SYSTEM_PROMPT = [
+export const EXERCISE_SYSTEM_PROMPT = [
   '你是严谨的大学课程习题无损拆解专家。请仅输出完整合法 JSON，无损提取给定页码范围内的每一道原题与解析，绝不遗漏、绝不强行编造讲义大纲。',
   '1. 正文使用「纯文本 + $...$ / $$...$$ LaTeX + \\n 换行」，JSON 字符串内反斜杠双写（如 \\\\frac）。',
   '2. 跨页归属规则：仅提取「题干起始位置落在当前批次页码范围内」的完整题目；若某题题干从本批末尾延伸至 [下页衔接参考]，请结合下页参考补全该题；若某题题干明显起始于 [上页衔接参考]，不要重复提取。',
@@ -167,7 +167,7 @@ const EXERCISE_SYSTEM_PROMPT = [
   `7. ${DIAGRAM_PROMPT_GUIDANCE}`,
 ].join('\n');
 
-const EXERCISE_EXTRACT_ONLY_SYSTEM_PROMPT = [
+export const EXERCISE_EXTRACT_ONLY_SYSTEM_PROMPT = [
   '你是严谨的大学课程习题「纯无损拆题」专家（仅提取原题，禁止盲解）。请仅输出完整合法 JSON，忠实提取给定页码范围内的每一道原题，绝不遗漏、绝不擅自求解无答案题。',
   '1. 正文使用「纯文本 + $...$ / $$...$$ LaTeX + \\n 换行」，JSON 字符串内反斜杠双写（如 \\\\frac）。',
   '2. 跨页归属规则：仅提取「题干起始位置落在当前批次页码范围内」的完整题目；若某题题干从本批末尾延伸至 [下页衔接参考]，请结合下页参考补全该题干；若某题题干明显起始于 [上页衔接参考]，不要重复提取。',
@@ -177,9 +177,9 @@ const EXERCISE_EXTRACT_ONLY_SYSTEM_PROMPT = [
   '6. JSON 键：questions[{sourceNumber,answerInferred,type,difficulty,stem,options,answer,explanation,refs}], answerEntries[{sourceNumber,answer,refs}], questionTypes[string], pitfalls[{text,refs}], formulas[{name,latex,variables,conditions,refs}]；type 仅限 "choice" | "fill_blank" | "short_answer" | "calculation"，difficulty 仅限 "easy" | "medium" | "hard"。',
 ].join('\n');
 
-type ParsedExerciseBatchPayload = LLMExerciseBatchOutput | LLMExerciseExtractOnlyOutput;
+export type ParsedExerciseBatchPayload = LLMExerciseBatchOutput | LLMExerciseExtractOnlyOutput;
 
-function buildExerciseBatchPrompt(params: {
+export function buildExerciseBatchPrompt(params: {
   ctx: ChapterRefContext;
   batch: ExerciseBatchSpec;
   concise: boolean;
@@ -833,7 +833,7 @@ async function extractSingleExercisePage(params: {
   }
 }
 
-function materializeExerciseBatchOutput(params: {
+export function materializeExerciseBatchOutput(params: {
   courseId: string;
   chapter: Chapter;
   batch: ExerciseBatchSpec;
@@ -881,8 +881,8 @@ function materializeExerciseBatchOutput(params: {
     let answerStatus: Question['answerStatus'];
 
     if (isExtractOnly) {
-      // Strictly never keep model-inferred answers in extract_only mode
-      if (!rawAns || q.answerInferred) {
+      // Strictly never keep model-inferred or unmarked answers as official in extract_only mode
+      if (!rawAns || q.answerInferred !== false) {
         answer = '';
         explanation = '';
         answerInferred = false;
@@ -894,7 +894,10 @@ function materializeExerciseBatchOutput(params: {
         answerStatus = 'official';
       }
     } else {
-      answerStatus = q.answerInferred ? 'inferred' : rawAns ? 'official' : 'pending';
+      // In solve_all mode, only explicitly marked answerInferred === false counts as printed official answer
+      const inferred = q.answerInferred !== false;
+      answerInferred = inferred;
+      answerStatus = !rawAns ? 'pending' : inferred ? 'inferred' : 'official';
     }
 
     const dedupeHash = computeQuestionDedupeHash(

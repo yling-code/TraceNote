@@ -2550,6 +2550,83 @@ button.cite-chip:hover {
   gap: 8px;
 }
 
+/* ==================== V0.5.0 ZERO-API SUBSCRIPTION BRIDGE ==================== */
+.bridge-modal-shell {
+  width: min(600px, 95vw);
+}
+
+.bridge-panel-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  color: var(--ink);
+  flex-wrap: wrap;
+}
+
+.bridge-panel-toggle:hover .bridge-panel-title {
+  color: var(--brand);
+}
+
+.bridge-panel-title {
+  font-size: 14.5px;
+  font-weight: 650;
+  transition: color 0.14s ease;
+}
+
+.bridge-path-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 15px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.bridge-path-card.is-recommended {
+  border-color: var(--brand-border);
+  background: color-mix(in srgb, var(--brand-soft) 52%, var(--surface));
+}
+
+.bridge-cmd-well {
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.58;
+  color: var(--ink-2);
+  word-break: break-word;
+  user-select: all;
+}
+
+.bridge-step-box {
+  padding: 11px 13px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bridge-error-pre {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* Print-only Helpers & Clean Exam Handout Print Stylesheet */
 .print-only {
   display: none;

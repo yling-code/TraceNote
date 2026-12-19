@@ -332,7 +332,12 @@ function resolveEntryWithHashFallback(
   hashIndex: Map<string, QuestionMasteryEntry>,
 ): QuestionMasteryEntry | undefined {
   const direct = masteryMap[question.id];
-  if (direct) return direct;
+  if (
+    direct &&
+    (!direct.dedupeHash || !question.dedupeHash || direct.dedupeHash === question.dedupeHash)
+  ) {
+    return direct;
+  }
   if (!question.dedupeHash) return undefined;
   return hashIndex.get(question.dedupeHash);
 }

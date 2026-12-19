@@ -178,14 +178,19 @@ export function buildMasteryHashIndex(
   return byHash;
 }
 
-/** Resolve mastery entry for a question: exact questionId first, dedupeHash fallback for rebuild resilience. */
+/** Resolve mastery entry for a question: exact questionId (verified against dedupeHash) first, dedupeHash fallback for rebuild resilience. */
 export function resolveQuestionMastery(
   question: Pick<Question, 'id' | 'dedupeHash'>,
   masteryMap: Record<string, QuestionMasteryEntry>,
   hashIndex?: Map<string, QuestionMasteryEntry>,
 ): QuestionMasteryEntry | undefined {
   const direct = masteryMap[question.id];
-  if (direct) return direct;
+  if (
+    direct &&
+    (!direct.dedupeHash || !question.dedupeHash || direct.dedupeHash === question.dedupeHash)
+  ) {
+    return direct;
+  }
   if (!question.dedupeHash) return undefined;
   const idx = hashIndex ?? buildMasteryHashIndex(masteryMap);
   return idx.get(question.dedupeHash);

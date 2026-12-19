@@ -12,7 +12,11 @@ import {
   type QuestionSolvedBy,
   type UsageStats,
 } from '../types/schemas.js';
-import { detectFigureQuestion, sanitizeDiagramSvg } from '../utils/diagram-utils.js';
+import {
+  detectFigureQuestion,
+  sanitizeDiagramSvg,
+  validateMermaidSyntax,
+} from '../utils/diagram-utils.js';
 import { repairAndParseJson } from '../utils/json-repair.js';
 
 export type QuestionSolveMode = 'auto' | 'text' | 'vision' | 'diagram_only';
@@ -54,7 +58,7 @@ export interface SolveSingleQuestionResult {
   usage: UsageStats;
 }
 
-const TEXT_SOLVE_SYSTEM_PROMPT = [
+export const TEXT_SOLVE_SYSTEM_PROMPT = [
   '你是严谨的全学科大学课程解题助教。请针对给定单道题目给出准确答案与清晰分步解析，仅输出完整合法 JSON。',
   '1. 正文使用「纯文本 + $...$ / $$...$$ LaTeX + \\n 换行」，JSON 字符串内反斜杠双写（如 \\\\frac）。',
   '2. 选择题 answer 须明确给出正确选项字母（如 "B"）；填空/计算/简答题给出简洁准确的最终答案，explanation 写出完整推导步骤与核验依据。',
@@ -63,7 +67,7 @@ const TEXT_SOLVE_SYSTEM_PROMPT = [
   `5. ${DIAGRAM_PROMPT_GUIDANCE}`,
 ].join('\n');
 
-const DIAGRAM_ONLY_SYSTEM_PROMPT = [
+export const DIAGRAM_ONLY_SYSTEM_PROMPT = [
   '你是严谨的全学科数图结合教学可视化专家。请仅针对给定的一道题目及其已有答案/解析，绘制一张「直击本题几何/结构/原理的清晰示意图」，仅输出完整合法 JSON。',
   '1. 严禁修改或复述整段文字解析，只输出：{"diagram":{"kind":"svg"|"mermaid","code":"...","caption":"简短中文图题"}}。',
   '2. 选型原则（全学科通用）：',
@@ -72,7 +76,7 @@ const DIAGRAM_ONLY_SYSTEM_PROMPT = [
   '3. 图中数值、零极点、坐标、方向与结论必须与题目及已有答案 100% 一致，绝不凭空编造冲突数据；严禁输出 ASCII 字符画。',
 ].join('\n');
 
-function extractValidatedDiagram(rawObj: unknown): Diagram {
+export function extractValidatedDiagram(rawObj: unknown): Diagram {
   const candidate =
     rawObj && typeof rawObj === 'object' && 'diagram' in rawObj
       ? (rawObj as { diagram?: unknown }).diagram
@@ -85,10 +89,11 @@ function extractValidatedDiagram(rawObj: unknown): Diagram {
     }
     return { ...parsed, code: clean };
   }
-  if (!parsed.code.trim()) {
-    throw new Error('生成的 Mermaid 示意图代码为空');
+  const checkedMermaid = validateMermaidSyntax(parsed.code);
+  if (!checkedMermaid.ok) {
+    throw new Error(checkedMermaid.error);
   }
-  return parsed;
+  return { ...parsed, code: checkedMermaid.code };
 }
 
 const EXPLICIT_ANSWER_INLINE_RE =
@@ -179,7 +184,7 @@ export function extractExplicitPlainTextAnswer(
   return { answer, explanation };
 }
 
-function buildQuestionPromptBody(params: {
+export function buildQuestionPromptBody(params: {
   question: Question;
   chapterTitle?: string;
   pageTextContext?: string;
@@ -222,6 +227,31 @@ function buildQuestionPromptBody(params: {
   return lines.join('\n');
 }
 
+export function buildDiagramOnlyPrompt(params: {
+  question: Question;
+  chapterTitle?: string;
+}): string {
+  const promptLines = [
+    `# 为单道题目绘制「数图结合」解析示意图${params.chapterTitle ? `（${params.chapterTitle}）` : ''}`,
+  ];
+  if (params.question.sourceNumber) promptLines.push(`题号：${params.question.sourceNumber}`);
+  promptLines.push(`题型：${params.question.type}`);
+  promptLines.push(`题干：\n${params.question.stem}`);
+  if (params.question.options?.length) {
+    promptLines.push(`选项：\n${params.question.options.join('\n')}`);
+  }
+  if (params.question.answer?.trim()) {
+    promptLines.push(`已有答案：\n${params.question.answer.trim()}`);
+  }
+  if (params.question.explanation?.trim()) {
+    promptLines.push(`已有解析：\n${params.question.explanation.trim().slice(0, 3000)}`);
+  }
+  promptLines.push(
+    '\n请严格依据上述题目与答案，绘制一张最直观的专属解析示意图（SVG 或 Mermaid），并仅输出合法 JSON：{"diagram":{"kind":"svg"|"mermaid","code":"...","caption":"..."}}。',
+  );
+  return promptLines.join('\n');
+}
+
 export async function solveSingleQuestion(
   params: SolveSingleQuestionParams,
 ): Promise<SolveSingleQuestionResult> {
@@ -232,25 +262,10 @@ export async function solveSingleQuestion(
     if (!params.llm) {
       throw new ValidationError('尚未配置文本 LLM API Key，请先在设置页配置模型后再生成解析图。');
     }
-    const promptLines = [
-      `# 为单道题目绘制「数图结合」解析示意图${params.chapter?.title ? `（${params.chapter.title}）` : ''}`,
-    ];
-    if (params.question.sourceNumber) promptLines.push(`题号：${params.question.sourceNumber}`);
-    promptLines.push(`题型：${params.question.type}`);
-    promptLines.push(`题干：\n${params.question.stem}`);
-    if (params.question.options?.length) {
-      promptLines.push(`选项：\n${params.question.options.join('\n')}`);
-    }
-    if (params.question.answer?.trim()) {
-      promptLines.push(`已有答案：\n${params.question.answer.trim()}`);
-    }
-    if (params.question.explanation?.trim()) {
-      promptLines.push(`已有解析：\n${params.question.explanation.trim().slice(0, 3000)}`);
-    }
-    promptLines.push(
-      '\n请严格依据上述题目与答案，绘制一张最直观的专属解析示意图（SVG 或 Mermaid），并仅输出合法 JSON：{"diagram":{"kind":"svg"|"mermaid","code":"...","caption":"..."}}。',
-    );
-    const basePrompt = promptLines.join('\n');
+    const basePrompt = buildDiagramOnlyPrompt({
+      question: params.question,
+      chapterTitle: params.chapter?.title,
+    });
 
     let totalIn = 0;
     let totalOut = 0;

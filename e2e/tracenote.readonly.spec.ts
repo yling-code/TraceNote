@@ -7,7 +7,7 @@ const DEMO_COURSE_TITLE = '高等数学核心专题：微分中值定理与泰�
 
 let server: IsolatedServerHandle;
 
-test.describe('TraceNote v0.4.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=1)', () => {
+test.describe('TraceNote v0.5.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=1)', () => {
   test.beforeAll(async () => {
     server = await startIsolatedWebServer({
       preferredPort: 3101,
@@ -73,11 +73,14 @@ test.describe('TraceNote v0.4.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=
     await page.locator('.notes-sheet button.cite-chip', { hasText: 'pdf:p2' }).first().click();
     await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.2 / 6');
 
-    // 3. Quiz: localStorage mastery + SM-2 due scheduling persistence
+    // 3. Quiz: localStorage mastery + SM-2 due scheduling persistence (zero mutation / bridge UI exposed)
+    await expect(page.getByRole('tab', { name: '构建' })).toHaveCount(0);
     await page.getByRole('tab', { name: /刷题/ }).click();
     const firstCard = page.getByTestId('quiz-question-card').first();
     await expect(firstCard).toBeVisible();
     await firstCard.locator('button.quiz-opt').first().click();
+    await expect(firstCard.getByTestId('quiz-manual-bridge-btn')).toHaveCount(0);
+    await expect(firstCard.getByTestId('quiz-more-actions-toggle')).toHaveCount(0);
     await firstCard.getByTestId('quiz-mastery-btn-wrong').click();
     await expect(firstCard.getByTestId('quiz-mastery-btn-wrong')).toHaveClass(/is-wrong/);
     await expect(page.getByTestId('quiz-filter-due-today').locator('.seg-count')).toHaveText('1');

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { sanitizeDiagramSvg } from '../utils/diagram-utils.js';
-import { SCHEMA_VERSION } from './constants.js';
+import { CHAPTER_LIMITS, SCHEMA_VERSION } from './constants.js';
 
 export const CurrencySchema = z.enum(['CNY', 'USD']);
 export const ProviderPresetSchema = z.enum(['deepseek', 'qwen', 'gemini', 'openai', 'custom']);
@@ -26,6 +26,13 @@ export const ExportFormatSchema = z.enum([
   'mistakes_md',
 ]);
 export const ExerciseSolveModeSchema = z.enum(['auto', 'extract_only', 'solve_all']);
+export const BridgeTaskKindSchema = z.enum([
+  'vlm_page',
+  'lecture_chapter',
+  'exercise_batch',
+  'question_solve',
+]);
+export const BridgeQuestionSolveModeSchema = z.enum(['solve', 'diagram_only']);
 export const DiagramKindSchema = z.enum(['mermaid', 'svg']);
 export const QuestionAnswerStatusSchema = z.enum([
   'official',
@@ -209,6 +216,7 @@ export const CourseSchema = z.object({
   isDemo: z.boolean().default(false),
   chapterizerVersion: z.number().int().positive().optional(),
   demoSeedVersion: z.number().int().positive().optional(),
+  exerciseBatchSize: z.number().int().min(1).max(CHAPTER_LIMITS.maxExerciseBatchPages).optional(),
   modality: CourseModalitySchema,
   status: CourseStatusSchema,
   sources: z.array(SourceSchema),
@@ -578,6 +586,7 @@ export const ManualPageOverrideSchema = z.object({
 export const VlmPageArtifactSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
   inputHash: z.string(),
+  hashModel: z.string().optional(),
   sourceId: z.string(),
   page: z.number().int().positive(),
   providerModel: z.string(),
@@ -1040,6 +1049,8 @@ export type ChapterKind = z.infer<typeof ChapterKindSchema>;
 export type MasteryStatus = z.infer<typeof MasteryStatusSchema>;
 export type ExportFormat = z.infer<typeof ExportFormatSchema>;
 export type ExerciseSolveMode = z.infer<typeof ExerciseSolveModeSchema>;
+export type BridgeTaskKind = z.infer<typeof BridgeTaskKindSchema>;
+export type BridgeQuestionSolveMode = z.infer<typeof BridgeQuestionSolveModeSchema>;
 export type DiagramKind = z.infer<typeof DiagramKindSchema>;
 export type Diagram = z.infer<typeof DiagramSchema>;
 export type QuestionAnswerStatus = z.infer<typeof QuestionAnswerStatusSchema>;

@@ -1,10 +1,13 @@
 import type {
   AnkiCard,
+  BridgeQuestionSolveMode,
+  BridgeTaskKind,
   Chapter,
   ChapterNotesJSON,
   CostEstimate,
   Course,
   ManualPageOverride,
+  PageKind,
   Question,
   Segment,
   Source,
@@ -45,3 +48,106 @@ export type WebAppendSourcesResponse = WebIngestResponse & {
   addedSources: Source[];
   addedChapters: Chapter[];
 };
+
+export interface WebBridgeTaskItem {
+  taskId: string;
+  kind: BridgeTaskKind;
+  status: 'pending' | 'completed';
+  title: string;
+  estimatedChars: number;
+  requiresVision: boolean;
+  dependsOn: string[];
+  sourceId?: string;
+  sourceName?: string;
+  page?: number;
+  pageKind?: PageKind;
+  chapterId?: string;
+  chapterTitle?: string;
+  batchIndex?: number;
+  totalBatches?: number;
+  partIndex?: number;
+  totalParts?: number;
+  pageStart?: number;
+  pageEnd?: number;
+  solveMode?: 'extract_only' | 'solve_all';
+  questionId?: string;
+  questionMode?: BridgeQuestionSolveMode;
+  questionSourceNumber?: string;
+}
+
+export interface WebBridgeExportedTask {
+  courseId: string;
+  taskId: string;
+  kind: BridgeTaskKind;
+  title: string;
+  status: 'pending' | 'completed';
+  snapshotHash: string;
+  systemPrompt: string;
+  userPrompt: string;
+  combinedPrompt: string;
+  expectedFormatHint: string;
+  allowedRefs: string[];
+  estimatedChars: number;
+  requiresVision: boolean;
+  imagePaths: string[];
+  warnings: string[];
+  budget?: {
+    estimatedChars: number;
+    estimatedTokens: number;
+    maxRecommendedChars: number;
+    status: 'ok' | 'dense_concise' | 'too_large';
+    splitPlan?: Array<{
+      partIndex: number;
+      totalParts: number;
+      label: string;
+      taskId: string;
+      estimatedChars: number;
+    }>;
+  };
+  meta: {
+    sourceId?: string;
+    sourceName?: string;
+    page?: number;
+    chapterId?: string;
+    chapterTitle?: string;
+    batchIndex?: number;
+    totalBatches?: number;
+    partIndex?: number;
+    totalParts?: number;
+    pageStart?: number;
+    pageEnd?: number;
+    solveMode?: 'extract_only' | 'solve_all';
+    exerciseBatchSize?: number;
+    questionId?: string;
+    questionMode?: BridgeQuestionSolveMode;
+  };
+}
+
+export interface WebBridgeImportResult {
+  courseId: string;
+  taskId: string;
+  kind: BridgeTaskKind;
+  providerModel: string;
+  importedAt: string;
+  warnings: string[];
+  courseStatus: Course['status'];
+  stats: Course['stats'];
+  details: {
+    sourceId?: string;
+    page?: number;
+    charCount?: number;
+    chapterId?: string;
+    formulaCount?: number;
+    supplementCount?: number;
+    questionCount?: number;
+    batchIndex?: number;
+    totalBatches?: number;
+    completedBatches?: number;
+    assembledChapter?: boolean;
+    answerEntryCount?: number;
+    solveMode?: 'extract_only' | 'solve_all';
+    questionId?: string;
+    questionMode?: BridgeQuestionSolveMode;
+    hasDiagram?: boolean;
+  };
+}

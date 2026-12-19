@@ -23,6 +23,8 @@ import {
   resolveQuestionMastery,
   resolveQuestionOrigin,
   summarizeMastery,
+  type BridgeQuestionSolveMode,
+  type Capabilities,
   type Chapter,
   type Citation,
   type Course,
@@ -41,6 +43,7 @@ import {
   updateLocalQuestionMasteryWithStatus,
 } from '@/lib/local-mastery';
 import { IconChat, IconDownload, IconEdit, IconPage, IconPrint, IconSearch } from './BrandIcons';
+import { QuestionBridgeModal } from './BridgeModals';
 import { CitationBadgeList } from './CitationBadge';
 import { DiagramBlock } from './DiagramBlock';
 import { MathText } from './MathText';
@@ -350,6 +353,7 @@ export function QuizPanel({
   readOnlyDemo = false,
   useMock = false,
   hasVlm = false,
+  capabilitiesMode = 'unconfigured',
   initialChapterId = null,
   initialMasteryFilter = null,
   onJump,
@@ -364,6 +368,7 @@ export function QuizPanel({
   readOnlyDemo?: boolean;
   useMock?: boolean;
   hasVlm?: boolean;
+  capabilitiesMode?: Capabilities['mode'];
   initialChapterId?: string | null;
   initialMasteryFilter?: string | null;
   onJump: (c: Citation) => void;
@@ -428,6 +433,15 @@ export function QuizPanel({
   const [tutorAskingMap, setTutorAskingMap] = useState<Record<string, boolean>>({});
   const [tutorErrors, setTutorErrors] = useState<Record<string, string>>({});
   const [savingTutorNoteTurnId, setSavingTutorNoteTurnId] = useState<string | null>(null);
+
+  // Zero-API manual single-question bridge states
+  const isApiConfigured = capabilitiesMode !== 'unconfigured';
+  const [moreMenuOpenMap, setMoreMenuOpenMap] = useState<Record<string, boolean>>({});
+  const [bridgeModalTarget, setBridgeModalTarget] = useState<{
+    question: Question;
+    label: string;
+    initialMode: BridgeQuestionSolveMode;
+  } | null>(null);
 
   // Print mode expands visible answers cleanly during window.print()
   const [isPrinting, setIsPrinting] = useState(false);
@@ -527,6 +541,36 @@ export function QuizPanel({
   useEffect(() => {
     void loadQuestions();
   }, [loadQuestions]);
+
+  const reloadQuestionsSilently = useCallback(async () => {
+    const params = new URLSearchParams({ view: 'questions' });
+    if (parsedScope.chapterId) params.set('chapterId', parsedScope.chapterId);
+    if (parsedScope.parentTitle) params.set('parentTitle', parsedScope.parentTitle);
+    try {
+      const r = await fetch(`/api/courses/${encodeURIComponent(courseId)}?${params.toString()}`);
+      if (!r.ok) return;
+      const d = (await r.json()) as {
+        questions?: Question[];
+        mastery?: Record<string, QuestionMasteryEntry>;
+      };
+      const list = d.questions ?? [];
+      setQuestions(list);
+      if (!readOnlyDemo && !localFallbackActive && d.mastery) {
+        setMasteryMap(d.mastery);
+      }
+      if (scope === 'all') onTotalCountChange?.(list.length);
+    } catch {
+      /* ignore */
+    }
+  }, [
+    courseId,
+    parsedScope.chapterId,
+    parsedScope.parentTitle,
+    readOnlyDemo,
+    localFallbackActive,
+    scope,
+    onTotalCountChange,
+  ]);
 
   // Keep default target chapter for "再来一组" aligned with current scope
   useEffect(() => {
@@ -867,6 +911,21 @@ export function QuizPanel({
   };
 
   const canMutateQuestions = !readOnlyDemo && !isDemo;
+
+  const openQuestionBridgeModal = (
+    q: Question,
+    idx: number,
+    initialMode: BridgeQuestionSolveMode,
+  ) => {
+    if (!canMutateQuestions) return;
+    const baseNum = `#${String(idx + 1).padStart(2, '0')}`;
+    const label = q.sourceNumber ? `${baseNum} · ${q.sourceNumber}` : baseNum;
+    setBridgeModalTarget({ question: q, label, initialMode });
+  };
+
+  const toggleMoreActionsMenu = (qId: string) => {
+    setMoreMenuOpenMap((prev) => ({ ...prev, [qId]: !prev[qId] }));
+  };
 
   const handleSolveQuestion = async (q: Question, mode: 'text' | 'vision' | 'diagram_only') => {
     if (!canMutateQuestions || solvingMap[q.id]) return;
@@ -2157,6 +2216,42 @@ export function QuizPanel({
                                     <IconEdit />
                                     <span>编辑答案</span>
                                   </button>
+                                  {!isApiConfigured ? (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost"
+                                      style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                      onClick={() => openQuestionBridgeModal(q, idx, 'solve')}
+                                      data-testid="quiz-manual-bridge-btn"
+                                    >
+                                      无 API？手动复制/粘贴
+                                    </button>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm btn-ghost"
+                                        style={{ height: 26, padding: '0 7px', fontSize: 12 }}
+                                        aria-expanded={Boolean(moreMenuOpenMap[q.id])}
+                                        title="展开无 API 手动桥接选项"
+                                        onClick={() => toggleMoreActionsMenu(q.id)}
+                                        data-testid="quiz-more-actions-toggle"
+                                      >
+                                        ···
+                                      </button>
+                                      {moreMenuOpenMap[q.id] && (
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm btn-ghost"
+                                          style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                          onClick={() => openQuestionBridgeModal(q, idx, 'solve')}
+                                          data-testid="quiz-manual-bridge-btn"
+                                        >
+                                          无 API？手动复制/粘贴
+                                        </button>
+                                      )}
+                                    </>
+                                  )}
                                 </>
                               )}
                             </div>
@@ -2252,6 +2347,54 @@ export function QuizPanel({
                                       <IconEdit />
                                       <span>编辑答案</span>
                                     </button>
+                                    {!isApiConfigured ? (
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm btn-ghost"
+                                        style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                        onClick={() =>
+                                          openQuestionBridgeModal(
+                                            q,
+                                            idx,
+                                            ansStatus === 'official' ? 'diagram_only' : 'solve',
+                                          )
+                                        }
+                                        data-testid="quiz-manual-bridge-btn"
+                                      >
+                                        无 API？手动复制/粘贴
+                                      </button>
+                                    ) : (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm btn-ghost"
+                                          style={{ height: 26, padding: '0 7px', fontSize: 12 }}
+                                          aria-expanded={Boolean(moreMenuOpenMap[q.id])}
+                                          title="展开无 API 手动桥接选项"
+                                          onClick={() => toggleMoreActionsMenu(q.id)}
+                                          data-testid="quiz-more-actions-toggle"
+                                        >
+                                          ···
+                                        </button>
+                                        {moreMenuOpenMap[q.id] && (
+                                          <button
+                                            type="button"
+                                            className="btn btn-sm btn-ghost"
+                                            style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                            onClick={() =>
+                                              openQuestionBridgeModal(
+                                                q,
+                                                idx,
+                                                ansStatus === 'official' ? 'diagram_only' : 'solve',
+                                              )
+                                            }
+                                            data-testid="quiz-manual-bridge-btn"
+                                          >
+                                            无 API？手动复制/粘贴
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
                                   </>
                                 )}
                               </div>
@@ -2792,6 +2935,24 @@ export function QuizPanel({
             </article>
           );
         })
+      )}
+
+      {bridgeModalTarget && canMutateQuestions && (
+        <QuestionBridgeModal
+          courseId={courseId}
+          question={bridgeModalTarget.question}
+          questionLabel={bridgeModalTarget.label}
+          initialMode={bridgeModalTarget.initialMode}
+          onClose={() => setBridgeModalTarget(null)}
+          onImported={async (questionId) => {
+            await reloadQuestionsSilently();
+            setRevealed((prev) => ({ ...prev, [questionId]: true }));
+            if (editingId === questionId) {
+              setEditingId(null);
+            }
+            await onCourseStatsUpdated?.();
+          }}
+        />
       )}
 
       {zoomedUserImage && (

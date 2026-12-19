@@ -18,7 +18,7 @@ import {
   parseAnkiCsv,
   parseExcelCsv,
 } from '@course-notes/core/shared';
-import { getService } from '@/lib/core-bridge';
+import { getService, jsonError } from '@/lib/core-bridge';
 import {
   cleanupStaleUploadTempFiles,
   parseCourseUploadRequest,
@@ -65,6 +65,13 @@ import { GET as getQuestionImage } from '@/app/api/courses/[id]/question-images/
 import { GET as getJob } from '@/app/api/jobs/[jobId]/route';
 import { POST as postServerShutdown } from '@/app/api/server/shutdown/route';
 import { POST as postServerUpdateCheck } from '@/app/api/server/update-check/route';
+import {
+  GET as getBridgeTasks,
+  POST as postBridgeTasks,
+} from '@/app/api/courses/[id]/bridge/tasks/route';
+import { POST as postBridgeExport } from '@/app/api/courses/[id]/bridge/export/route';
+import { POST as postBridgeImport } from '@/app/api/courses/[id]/bridge/import/route';
+import { POST as postBridgeFinalize } from '@/app/api/courses/[id]/bridge/finalize/route';
 
 async function findAllApiRouteFiles(dir: string): Promise<string[]> {
   const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -2241,6 +2248,439 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
           params: Promise.resolve({ id: delId }),
         },
       );
+    }
+  });
+
+  it('covers v0.5.0 Web Bridge APIs: tasks/export/import/finalize flow, 2 MiB streaming cap (413), field-level 400 validation, CSRF (403) & READONLY_DEMO (403)', async () => {
+    const pdfBuf = buildSyntheticPdf({
+      bookmarks: [
+        { title: '第一章 信号基础', page: 1, level: 0 },
+        { title: '第二章 课后习题', page: 2, level: 0 },
+      ],
+      pages: [
+        {
+          lines: [
+            { text: '第一章 信号基础', size: 16, bold: true },
+            { text: '傅里叶变换将时域信号映射到频域表示 X(jw) = int x(t) e^{-jwt} dt。', size: 11 },
+          ],
+        },
+        {
+          lines: [
+            { text: '习题2-1 求冲激函数 delta(t) 的傅里叶变换。', size: 11 },
+            { text: '答：1', size: 11 },
+          ],
+        },
+      ],
+    });
+
+    const createRes = await createCourse(
+      new Request('http://localhost/api/courses', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'v0.5 Web 桥接测试课',
+          contentMode: 'auto',
+          exercisePageRanges: '2-2',
+          files: [{ name: 'signals.pdf', kind: 'pdf', base64: pdfBuf.toString('base64') }],
+        }),
+      }),
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { course: { id: string } };
+    const cid = created.course.id;
+
+    try {
+      // 1. GET & POST /bridge/tasks
+      const getTasksRes = await getBridgeTasks(
+        new Request(`http://localhost/api/courses/${cid}/bridge/tasks`),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(getTasksRes.status).toBe(200);
+      const tasksBody = (await getTasksRes.json()) as {
+        tasks: Array<{ taskId: string; kind: string }>;
+        summary: { pending: number };
+      };
+      expect(tasksBody.summary.pending).toBe(2);
+      expect(tasksBody.tasks.map((t) => t.taskId)).toEqual([
+        'lecture_chapter:ch_01',
+        'exercise_batch:ch_02:b1',
+      ]);
+
+      const postTasksRes = await postBridgeTasks(
+        new Request(`http://localhost/api/courses/${cid}/bridge/tasks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kinds: ['lecture_chapter'] }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(postTasksRes.status).toBe(200);
+      const filteredTasks = (await postTasksRes.json()) as {
+        tasks: Array<{ taskId: string }>;
+      };
+      expect(filteredTasks.tasks.map((t) => t.taskId)).toEqual(['lecture_chapter:ch_01']);
+
+      // 2. POST /bridge/export (prompt-only, never leaks host filesystem imagePaths)
+      const expRes = await postBridgeExport(
+        new Request(`http://localhost/api/courses/${cid}/bridge/export`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ taskId: 'lecture_chapter:ch_01' }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(expRes.status).toBe(200);
+      const exported = (await expRes.json()) as {
+        taskId: string;
+        snapshotHash: string;
+        allowedRefs: string[];
+        combinedPrompt: string;
+        imagePaths: string[];
+      };
+      expect(exported.taskId).toBe('lecture_chapter:ch_01');
+      expect(exported.snapshotHash).toMatch(/^[a-f0-9]{16}$/);
+      expect(exported.allowedRefs).toEqual(['P1']);
+      expect(exported.combinedPrompt).toContain('傅里叶变换');
+      expect(exported.imagePaths).toEqual([]);
+
+      // 2b. [D-P1-7] Stale expectedSnapshotHash rejected with 400 VALIDATION_ERROR
+      const staleSnapRes = await postBridgeImport(
+        new Request(`http://localhost/api/courses/${cid}/bridge/import`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            taskId: 'lecture_chapter:ch_01',
+            expectedSnapshotHash: 'deadbeefdeadbeef',
+            rawText: '{}',
+          }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(staleSnapRes.status).toBe(400);
+      expect(((await staleSnapRes.json()) as { error: string }).error).toContain('快照已过期');
+
+      // 3. POST /bridge/import field-level 400 validation error
+      const badImpRes = await postBridgeImport(
+        new Request(`http://localhost/api/courses/${cid}/bridge/import`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            taskId: 'lecture_chapter:ch_01',
+            rawText: JSON.stringify({
+              summary: { keyTakeaways: [] },
+              formulas: [],
+              full: {},
+              supplements: [],
+              questions: [],
+            }),
+          }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(badImpRes.status).toBe(400);
+      const badImpBody = (await badImpRes.json()) as { error: string; code: string };
+      expect(badImpBody.code).toBe('VALIDATION_ERROR');
+      expect(badImpBody.error).toContain('summary.overview');
+
+      // 4. POST /bridge/import valid lecture_chapter + exercise_batch + question_solve (diagram_only)
+      const ch1ImpRes = await postBridgeImport(
+        new Request(`http://localhost/api/courses/${cid}/bridge/import`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            taskId: 'lecture_chapter:ch_01',
+            providerLabel: 'chatgpt-web-paste',
+            rawText:
+              '```json\n' +
+              JSON.stringify({
+                summary: { overview: '傅里叶变换概述', keyTakeaways: [], examFocus: [] },
+                formulas: [
+                  {
+                    name: '傅里叶变换',
+                    latex: 'X(j\\omega)=\\int_{-\\infty}^{\\infty}x(t)e^{-j\\omega t}dt',
+                    variables: 't:时间',
+                    refs: ['P1'],
+                  },
+                ],
+                full: { concepts: [], derivations: [], examples: [], pitfalls: [] },
+                supplements: [],
+                questions: [
+                  {
+                    type: 'short_answer',
+                    difficulty: 'easy',
+                    stem: '简述傅里叶变换的物理意义。',
+                    answer: '将时域信号分解为不同频率正弦分量的叠加。',
+                    explanation: '由频域定义直接说明。',
+                    refs: ['P1'],
+                  },
+                ],
+              }) +
+              '\n```',
+          }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(ch1ImpRes.status).toBe(200);
+
+      const exImpRes = await postBridgeImport(
+        new Request(`http://localhost/api/courses/${cid}/bridge/import`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            taskId: 'exercise_batch:ch_02:b1',
+            providerLabel: 'gemini-web-paste',
+            rawText: JSON.stringify({
+              questions: [
+                {
+                  sourceNumber: '习题2-1',
+                  answerInferred: false,
+                  type: 'calculation',
+                  difficulty: 'easy',
+                  stem: '求冲激函数 $\\delta(t)$ 的傅里叶变换。',
+                  answer: '1',
+                  explanation: '利用筛选性质 $\\int \\delta(t)e^{-j\\omega t}dt = 1$。',
+                  refs: ['P2'],
+                },
+              ],
+              answerEntries: [],
+              questionTypes: ['傅里叶变换计算'],
+              pitfalls: [],
+              formulas: [],
+            }),
+          }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(exImpRes.status).toBe(200);
+      const exImpBody = (await exImpRes.json()) as {
+        courseStatus: string;
+        details: { assembledChapter: boolean };
+      };
+      expect(exImpBody.details.assembledChapter).toBe(true);
+      expect(exImpBody.courseStatus).toBe('ready');
+
+      // diagram_only via web bridge preserves official answer "1"
+      const qsAfter = await getService().getCourseQuestions(cid, { chapterId: 'ch_02' });
+      const targetQ = qsAfter[0]!;
+      const diagImpRes = await postBridgeImport(
+        new Request(`http://localhost/api/courses/${cid}/bridge/import`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            taskId: `question_solve:${targetQ.id}`,
+            questionMode: 'diagram_only',
+            rawText: JSON.stringify({
+              diagram: {
+                kind: 'mermaid',
+                code: 'flowchart LR\n  A[delta_t] --> B[FT_equals_1]',
+                caption: '冲激函数频谱',
+              },
+            }),
+          }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(diagImpRes.status).toBe(200);
+      const targetQAfter = (await getService().getCourseQuestions(cid, { chapterId: 'ch_02' }))[0]!;
+      expect(targetQAfter.answer).toBe('1');
+      expect(targetQAfter.answerStatus).toBe('official');
+      expect(targetQAfter.diagram?.kind).toBe('mermaid');
+
+      // [C-P0-1] Web bridge solve mode refuses overwriting official answer unless force: true
+      const protectedSolveRes = await postBridgeImport(
+        new Request(`http://localhost/api/courses/${cid}/bridge/import`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            taskId: `question_solve:${targetQ.id}`,
+            questionMode: 'solve',
+            rawText: JSON.stringify({ answer: '错误覆写', explanation: '不应写入' }),
+          }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(protectedSolveRes.status).toBe(400);
+      expect(((await protectedSolveRes.json()) as { error: string }).error).toContain('official');
+
+      // [C-P2-1] Unknown internal errors sanitize to 500 INTERNAL_ERROR without leaking host paths
+      const leakErrRes = jsonError(
+        new Error("ENOENT: no such file or directory, open 'C:\\Users\\secret\\raw\\book.pdf'"),
+        400,
+      );
+      expect(leakErrRes.status).toBe(500);
+      const leakErrBody = (await leakErrRes.json()) as { error: string; code: string };
+      expect(leakErrBody.code).toBe('INTERNAL_ERROR');
+      expect(leakErrBody.error).not.toContain('C:\\Users');
+      expect(leakErrBody.error).not.toContain('book.pdf');
+
+      // [C-P3-3] GET /bridge/tasks blocks non-loopback Host (DNS rebinding) & cross-site reads
+      const prevPortable = process.env.TRACENOTE_PORTABLE;
+      process.env.TRACENOTE_PORTABLE = '1';
+      try {
+        const rebindRes = await getBridgeTasks(
+          new Request(`http://evil.example:3000/api/courses/${cid}/bridge/tasks`, {
+            headers: { Host: 'evil.example:3000' },
+          }),
+          { params: Promise.resolve({ id: cid }) },
+        );
+        expect(rebindRes.status).toBe(403);
+        expect(((await rebindRes.json()) as { code: string }).code).toBe('FORBIDDEN_HOST');
+
+        const crossSiteGetRes = await getBridgeTasks(
+          new Request(`http://localhost:3000/api/courses/${cid}/bridge/tasks`, {
+            headers: { Host: 'localhost:3000', 'Sec-Fetch-Site': 'cross-site' },
+          }),
+          { params: Promise.resolve({ id: cid }) },
+        );
+        expect(crossSiteGetRes.status).toBe(403);
+        expect(((await crossSiteGetRes.json()) as { code: string }).code).toBe('FORBIDDEN_ORIGIN');
+      } finally {
+        if (prevPortable === undefined) delete process.env.TRACENOTE_PORTABLE;
+        else process.env.TRACENOTE_PORTABLE = prevPortable;
+      }
+
+      // 5. POST /bridge/finalize
+      const finRes = await postBridgeFinalize(
+        new Request(`http://localhost/api/courses/${cid}/bridge/finalize`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(finRes.status).toBe(200);
+      const finBody = (await finRes.json()) as {
+        course: { status: string };
+        remainingTasks: { pending: number };
+      };
+      expect(finBody.course.status).toBe('ready');
+      expect(finBody.remainingTasks.pending).toBe(0);
+
+      // 6. Oversized > 2 MiB chunked stream WITHOUT Content-Length MUST be rejected with 413!
+      const hugeBridgeStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const chunk = new Uint8Array(256 * 1024).fill(0x61); // 256 KiB
+          for (let i = 0; i < 10; i++) controller.enqueue(chunk); // 2.5 MiB chunked
+          controller.close();
+        },
+      });
+      const hugeImpRes = await postBridgeImport(
+        new Request(`http://localhost/api/courses/${cid}/bridge/import`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: hugeBridgeStream,
+          duplex: 'half',
+        } as RequestInit),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(hugeImpRes.status).toBe(413);
+
+      // 7. CSRF (Origin / Sec-Fetch-Site) & Content-Type guards
+      const csrfExport = await postBridgeExport(
+        new Request(`http://localhost:3000/api/courses/${cid}/bridge/export`, {
+          method: 'POST',
+          headers: {
+            Host: 'localhost:3000',
+            Origin: 'https://evil.example',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ taskId: 'lecture_chapter:ch_01' }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(csrfExport.status).toBe(403);
+      expect(((await csrfExport.json()) as { code?: string }).code).toBe('FORBIDDEN_ORIGIN');
+
+      const csrfImport = await postBridgeImport(
+        new Request(`http://localhost:3000/api/courses/${cid}/bridge/import`, {
+          method: 'POST',
+          headers: {
+            Host: 'localhost:3000',
+            'Sec-Fetch-Site': 'cross-site',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ taskId: 'lecture_chapter:ch_01', rawText: '{}' }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(csrfImport.status).toBe(403);
+      expect(((await csrfImport.json()) as { code?: string }).code).toBe('FORBIDDEN_ORIGIN');
+
+      const badCtImport = await postBridgeImport(
+        new Request(`http://localhost:3000/api/courses/${cid}/bridge/import`, {
+          method: 'POST',
+          headers: {
+            Host: 'localhost:3000',
+            'Content-Type': 'text/plain',
+          },
+          body: 'plain text',
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(badCtImport.status).toBe(415);
+
+      // 8. COURSE_NOTES_READONLY_DEMO=1 blocks GET tasks AND all POST bridge routes with 403 READONLY_DEMO
+      const prevRo = process.env.COURSE_NOTES_READONLY_DEMO;
+      process.env.COURSE_NOTES_READONLY_DEMO = '1';
+      try {
+        const roGetTasks = await getBridgeTasks(
+          new Request(`http://localhost/api/courses/${cid}/bridge/tasks`),
+          { params: Promise.resolve({ id: cid }) },
+        );
+        expect(roGetTasks.status).toBe(403);
+        expect(((await roGetTasks.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+
+        const roPostTasks = await postBridgeTasks(
+          new Request(`http://localhost/api/courses/${cid}/bridge/tasks`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          }),
+          { params: Promise.resolve({ id: cid }) },
+        );
+        expect(roPostTasks.status).toBe(403);
+        expect(((await roPostTasks.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+
+        const roExport = await postBridgeExport(
+          new Request(`http://localhost/api/courses/${cid}/bridge/export`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ taskId: 'lecture_chapter:ch_01' }),
+          }),
+          { params: Promise.resolve({ id: cid }) },
+        );
+        expect(roExport.status).toBe(403);
+        expect(((await roExport.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+
+        const roImport = await postBridgeImport(
+          new Request(`http://localhost/api/courses/${cid}/bridge/import`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ taskId: 'lecture_chapter:ch_01', rawText: '{}' }),
+          }),
+          { params: Promise.resolve({ id: cid }) },
+        );
+        expect(roImport.status).toBe(403);
+        expect(((await roImport.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+
+        const roFinalize = await postBridgeFinalize(
+          new Request(`http://localhost/api/courses/${cid}/bridge/finalize`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          }),
+          { params: Promise.resolve({ id: cid }) },
+        );
+        expect(roFinalize.status).toBe(403);
+        expect(((await roFinalize.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+      } finally {
+        if (prevRo === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
+        else process.env.COURSE_NOTES_READONLY_DEMO = prevRo;
+      }
+    } finally {
+      await deleteCourse(new Request(`http://localhost/api/courses/${cid}`, { method: 'DELETE' }), {
+        params: Promise.resolve({ id: cid }),
+      }).catch(() => undefined);
     }
   });
 });

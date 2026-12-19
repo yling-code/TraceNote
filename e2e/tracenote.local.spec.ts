@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import {
   startIsolatedWebServer,
@@ -8,10 +10,15 @@ import { attachErrorGuard } from './helpers/page-errors';
 
 const DEMO_COURSE_ID = 'crs_demo_calculus';
 const DEMO_COURSE_TITLE = '高等数学核心专题：微分中值定理与泰勒展开';
+const ROOT_PKG_VERSION = (
+  JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8')) as {
+    version: string;
+  }
+).version;
 
 let server: IsolatedServerHandle;
 
-test.describe('TraceNote v0.4.0 Local Mode E2E Regression', () => {
+test.describe('TraceNote v0.5.0 Local Mode E2E Regression', () => {
   test.beforeAll(async () => {
     server = await startIsolatedWebServer({
       preferredPort: 3100,
@@ -303,16 +310,16 @@ test.describe('TraceNote v0.4.0 Local Mode E2E Regression', () => {
     errors.assertNoErrors();
   });
 
-  test('e) Settings v0.4.0 & Check Update button + Export Share Bundle modal privacy defaults', async ({
+  test('e) Settings v0.5.0 & Check Update button + Export Share Bundle modal privacy defaults', async ({
     page,
   }) => {
     const errors = attachErrorGuard(page);
 
-    // /settings page checks
+    // /settings page checks (dynamically matched against root package.json version)
     await page.goto(`${server.url}/settings`, { waitUntil: 'networkidle' });
     const versionSection = page.getByTestId('version-update-section');
     await expect(versionSection).toBeVisible();
-    await expect(versionSection).toContainText('v0.4.0');
+    await expect(versionSection).toContainText(`v${ROOT_PKG_VERSION}`);
     const checkUpdateBtn = page.getByTestId('check-update-btn');
     await expect(checkUpdateBtn).toBeVisible();
     await expect(checkUpdateBtn).toBeEnabled();
@@ -331,6 +338,217 @@ test.describe('TraceNote v0.4.0 Local Mode E2E Regression', () => {
 
     await modal.getByRole('button', { name: '关闭导出弹窗' }).click();
     await expect(modal).toBeHidden();
+
+    errors.assertNoErrors();
+  });
+
+  test('f) Zero-API subscription bridge: Agent command copy, single-chapter prompt export & JSON import, reader/quiz sync, and single-question diagram bridge', async ({
+    page,
+  }) => {
+    const errors = attachErrorGuard(page);
+
+    // 1. Ingest a fresh unbuilt course in keyless isolated mode
+    await page.goto(`${server.url}/import`, { waitUntil: 'networkidle' });
+    const courseTitle = '自动控制原理：拉普拉斯变换零API桥接课';
+    await page.locator('#course-title').fill(courseTitle);
+    await page
+      .locator('#paste-body')
+      .fill(
+        [
+          '第一章 拉普拉斯变换与传递函数',
+          '1.1 单边拉普拉斯变换定义：设函数 f(t) 在 t >= 0 上有定义，则其拉氏变换定义为 F(s) = \\int_0^{\\infty} f(t) e^{-st} dt。',
+          '1.2 微分性质与传递函数：在零初始条件下，时域一阶导数对应复频域乘以复变量 s，由此可将常系数线性微分方程化为代数方程，求得系统传递函数 G(s) = C(s) / R(s)。',
+          '1.3 一阶惯性环节典型形式：微分方程 T dc(t)/dt + c(t) = r(t) 在零初值下的传递函数为 G(s) = 1 / (Ts + 1)。',
+        ].join('\n\n'),
+      );
+    await page.getByTestId('import-submit-btn').click();
+
+    const openCourseLink = page.getByRole('link', { name: '查看课程' });
+    await expect(openCourseLink).toBeVisible();
+    const href = await openCourseLink.getAttribute('href');
+    const idMatch = /\/courses\/(crs_[a-zA-Z0-9_-]+)/.exec(href ?? '');
+    expect(idMatch?.[1]).toBeTruthy();
+    const bridgeCourseId = idMatch![1]!;
+
+    // 2. Open Build tab and verify Zero-API Subscription Mode panel is expanded by default
+    await page.goto(`${server.url}/courses/${bridgeCourseId}?tab=build`, {
+      waitUntil: 'networkidle',
+    });
+    const zeroApiPanel = page.getByTestId('zero-api-subscription-panel');
+    await expect(zeroApiPanel).toBeVisible();
+    await expect(page.getByTestId('zero-api-panel-toggle')).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
+    await expect(page.getByTestId('zero-api-panel-body')).toBeVisible();
+
+    const agentCmdBox = page.getByTestId('zero-api-agent-command');
+    await expect(agentCmdBox).toBeVisible();
+    await expect(agentCmdBox).toContainText(bridgeCourseId);
+    await expect(agentCmdBox).toContainText('docs/AGENT_SKILL.md');
+    await expect(agentCmdBox).toContainText('pnpm cli bridge');
+    await expect(agentCmdBox).toContainText('finalize');
+
+    const copyAgentBtn = page.getByTestId('zero-api-copy-agent-btn');
+    await copyAgentBtn.click();
+    await expect(copyAgentBtn).toContainText('已复制给 Agent');
+
+    // 3. Open single-chapter manual bridge modal & export prompt
+    await page.getByTestId('zero-api-open-chapter-bridge-btn').click();
+    const chapterModal = page.getByTestId('chapter-bridge-modal');
+    await expect(chapterModal).toBeVisible();
+
+    const copyChapterPromptBtn = chapterModal.getByTestId('chapter-bridge-copy-prompt-btn');
+    await expect(copyChapterPromptBtn).toBeEnabled();
+    await expect(chapterModal.getByTestId('chapter-bridge-prompt-stats')).toContainText(
+      /提示词\s*[\d,]+\s*字/,
+    );
+    await copyChapterPromptBtn.click();
+
+    // Expand prompt preview to confirm exported content & extract real allowed citation ref
+    await chapterModal.locator('details summary').click();
+    const exportedPrompt = await chapterModal
+      .getByTestId('chapter-bridge-prompt-preview')
+      .inputValue();
+    expect(exportedPrompt).toContain('拉普拉斯变换');
+    const refMatch = /【允许引用的编号[^】]*】\s*([^\s,\n]+)/.exec(exportedPrompt);
+    const allowedRef = refMatch?.[1] ?? 'T001';
+
+    // 4. Paste valid structured chapter JSON and complete import
+    const validChapterPayload =
+      '```json\n' +
+      JSON.stringify(
+        {
+          summary: {
+            overview:
+              '本节建立单边拉普拉斯变换与零初始条件下线性系统传递函数的复频域代数求解框架。',
+            keyTakeaways: [
+              {
+                text: '零初值微分性质将时域求导转化为复频域乘因子 $s$。',
+                refs: [allowedRef],
+              },
+            ],
+            examFocus: [
+              {
+                text: '一阶惯性环节传递函数 $G(s)=\\frac{1}{Ts+1}$ 的标准形式。',
+                refs: [allowedRef],
+              },
+            ],
+          },
+          formulas: [
+            {
+              name: '单边拉普拉斯变换定义式',
+              latex: 'F(s) = \\int_{0}^{\\infty} f(t)e^{-st}\\,\\mathrm{d}t',
+              variables: 's: 复频率, f(t): 时域原函数',
+              conditions: 't \\ge 0 且广义积分收敛',
+              refs: [allowedRef],
+            },
+          ],
+          full: {
+            concepts: [
+              {
+                title: '传递函数定义',
+                explanation:
+                  '零初始条件下，线性定常系统输出拉氏变换与输入拉氏变换之比 $G(s)=\\frac{C(s)}{R(s)}$。',
+                refs: [allowedRef],
+              },
+            ],
+            derivations: [
+              {
+                title: '一阶惯性环节传递函数推导',
+                steps: [
+                  '列写时域微分方程 $T\\frac{\\mathrm{d}c(t)}{\\mathrm{d}t} + c(t) = r(t)$',
+                  '零初值下取拉氏变换得 $(Ts + 1)C(s) = R(s)$，即 $G(s) = \\frac{1}{Ts + 1}$',
+                ],
+                refs: [allowedRef],
+              },
+            ],
+            examples: [],
+            pitfalls: [
+              {
+                text: '应用传递函数前必须确认系统全部初始条件为零。',
+                refs: [allowedRef],
+              },
+            ],
+          },
+          supplements: [],
+          questions: [
+            {
+              type: 'short_answer',
+              difficulty: 'easy',
+              stem: '零初始条件下，微分方程 $T\\frac{\\mathrm{d}c(t)}{\\mathrm{d}t}+c(t)=r(t)$ 对应的传递函数 $G(s)$ 是什么？',
+              answer: '$G(s) = \\frac{1}{Ts + 1}$',
+              explanation: '两边取零初值拉氏变换得 $(Ts+1)C(s)=R(s)$，故 $G(s)=\\frac{1}{Ts+1}$。',
+              refs: [allowedRef],
+            },
+          ],
+        },
+        null,
+        2,
+      ) +
+      '\n```';
+
+    await chapterModal.getByTestId('chapter-bridge-paste-input').fill(validChapterPayload);
+    await chapterModal.getByTestId('chapter-bridge-import-btn').click();
+    await expect(chapterModal.getByTestId('chapter-bridge-success')).toContainText('可直接阅读');
+
+    // 5. Switch directly to Reader & verify imported notes + KaTeX formulas render immediately
+    await chapterModal.getByTestId('chapter-bridge-open-reader-btn').click();
+    await expect(chapterModal).toBeHidden();
+    await expect(
+      page.getByText(
+        '本节建立单边拉普拉斯变换与零初始条件下线性系统传递函数的复频域代数求解框架。',
+      ),
+    ).toBeVisible();
+    await expect(page.locator('.notes-sheet .katex').first()).toBeVisible();
+    await expect(page.locator('.katex-error')).toHaveCount(0);
+
+    await page.getByRole('tab', { name: /公式速查/ }).click();
+    await expect(page.getByText('单边拉普拉斯变换定义式')).toBeVisible();
+    await expect(page.locator('.notes-sheet .katex').first()).toBeVisible();
+    await expect(page.locator('.katex-error')).toHaveCount(0);
+
+    // 6. Switch to Quiz & verify imported question + single-question diagram_only bridge preserving answer
+    const quizTab = page.getByRole('tab', { name: /刷题/ });
+    await expect(quizTab.locator('.seg-count')).toHaveText('1');
+    await quizTab.click();
+
+    const qCard = page.getByTestId('quiz-question-card').first();
+    await expect(qCard).toBeVisible();
+    await expect(qCard).toContainText('传递函数');
+    await qCard.getByRole('button', { name: /核对答案/ }).click();
+    await expect(qCard.locator('.quiz-answer-sheet .katex').first()).toBeVisible();
+    await expect(page.locator('.katex-error')).toHaveCount(0);
+
+    const quizBridgeBtn = qCard.getByTestId('quiz-manual-bridge-btn');
+    await expect(quizBridgeBtn).toBeVisible();
+    await quizBridgeBtn.click();
+
+    const quizBridgeModal = page.getByTestId('quiz-bridge-modal');
+    await expect(quizBridgeModal).toBeVisible();
+    await quizBridgeModal.getByTestId('quiz-bridge-mode-diagram').click();
+    await expect(quizBridgeModal.getByTestId('quiz-bridge-copy-prompt-btn')).toBeEnabled();
+    await expect(quizBridgeModal.getByTestId('quiz-bridge-prompt-stats')).toContainText(
+      /提示词\s*[\d,]+\s*字/,
+    );
+
+    const diagramOnlyPayload = JSON.stringify({
+      diagram: {
+        kind: 'svg',
+        code: '<svg viewBox="0 0 360 88" xmlns="http://www.w3.org/2000/svg"><rect x="105" y="18" width="150" height="52" rx="6" fill="none" stroke="#155e5f" stroke-width="2"/><text x="180" y="49" text-anchor="middle" font-size="14" fill="#141920">1 / (Ts + 1)</text></svg>',
+        caption: '一阶惯性环节传递函数方框图',
+      },
+    });
+    await quizBridgeModal.getByTestId('quiz-bridge-paste-input').fill(diagramOnlyPayload);
+    await quizBridgeModal.getByTestId('quiz-bridge-import-btn').click();
+    await expect(quizBridgeModal).toBeHidden();
+
+    // DiagramBlock renders immediately while original answer stays completely preserved
+    await expect(qCard.locator('.diagram-stage svg')).toBeVisible();
+    await expect(qCard.getByText('一阶惯性环节传递函数方框图')).toBeVisible();
+    await expect(qCard.locator('.quiz-answer-sheet')).toContainText('答案：');
+    await expect(qCard.locator('.quiz-answer-sheet .katex').first()).toBeVisible();
+    await expect(page.locator('.katex-error')).toHaveCount(0);
 
     errors.assertNoErrors();
   });

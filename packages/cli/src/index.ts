@@ -4,9 +4,16 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   APP_VERSION,
+  CHAPTER_LIMITS,
   CourseNotesService,
+  DEFAULT_BRIDGE_PROVIDER_LABEL,
+  assertSafeBridgeTargetPath,
   parsePageRanges,
+  writeFileAtomic,
+  type BridgeQuestionSolveMode,
+  type BridgeTaskKind,
   type CreateSourceFileInput,
+  type ExerciseSolveMode,
   type ExportFormat,
   type FlashcardReviewMode,
   type MasteryStatus,
@@ -14,14 +21,26 @@ import {
   type SourceContentMode,
 } from '@course-notes/core';
 import {
+  formatBridgeExportResult,
+  formatBridgeFinalizeResult,
+  formatBridgeImportResult,
+  formatBridgeTaskList,
   formatCourseDetail,
   formatCourseList,
   formatEstimate,
+  formatIngestBridgeSummary,
   formatJobDetail,
 } from './formatters.js';
 
+const MAX_BRIDGE_IMPORT_BYTES = 10 * 1024 * 1024; // 10 MiB CLI file/stdin safety cap
+
 const USAGE = `溯记 / 课程笔记工厂 (course-notes) CLI v${APP_VERSION}
 用法：
+  course-notes ingest      --title <名> [--course <id>] [--pdf <f>] [--transcript <f>] [--content-mode auto|lecture|exercise|answer_key] [--exercise-pages "12-24,30-35"] [--exercise-batch-pages 2] [--json] [--data-dir <dir>]
+  course-notes bridge      list     --course <id> [--kind vlm_page|lecture_chapter|exercise_batch|question_solve] [--chapter <chId>] [--include-completed] [--solve-mode auto|extract_only|solve_all] [--mode solve|diagram_only] [--exercise-batch-pages 2] [--json] [--data-dir <dir>]
+  course-notes bridge      export   --course <id> --task <taskId> [--render-png] [--out-dir <dir>] [--solve-mode auto|extract_only|solve_all] [--mode solve|diagram_only] [--exercise-batch-pages 2] [--out <file>] [--force] [--json] [--data-dir <dir>]
+  course-notes bridge      import   --course <id> --task <taskId> --file <path|-> [--provider "${DEFAULT_BRIDGE_PROVIDER_LABEL}"] [--solve-mode auto|extract_only|solve_all] [--mode solve|diagram_only] [--exercise-batch-pages 2] [--snapshot <hash>] [--force] [--json] [--data-dir <dir>]
+  course-notes bridge      finalize --course <id> [--solve-mode auto|extract_only|solve_all] [--exercise-batch-pages 2] [--json] [--data-dir <dir>]
   course-notes build       --title <名> [--pdf <f>] [--transcript <f>] [--course <id>] [--content-mode auto|lecture|exercise|answer_key] [--exercise-pages "12-24,30-35"] [--exercise-batch-pages 2] [--chapter <chId>] [--trial] [--max-chapters N] [--max-pages N] [--estimate-only] [--resume <jobId>] [--retry <jobId>] [--mock] [--data-dir <dir>]
   course-notes status      [courseId] [--job <jobId>] [--cancel <jobId>] [--seed-demo] [--json] [--data-dir <dir>]
   course-notes export      --course <id> [--format anki-csv|excel-csv|excel-xlsx|notes_md|mistakes_md] [--chapter <chId>] [--parent <title>] [--include-concepts] [--only-needs-review] [--only-unmastered] [--out <path|->] [--data-dir <dir>]
@@ -43,6 +62,488 @@ function parseContentMode(raw?: string): SourceContentMode | undefined {
   throw new Error(
     `无效 --content-mode："${raw}"（允许值：auto | lecture | exercise | answer_key）`,
   );
+}
+
+function parseSolveMode(raw?: string): ExerciseSolveMode | undefined {
+  if (!raw) return undefined;
+  if (raw === 'auto' || raw === 'extract_only' || raw === 'solve_all') return raw;
+  throw new Error(`无效 --solve-mode："${raw}"（允许值：auto | extract_only | solve_all）`);
+}
+
+function parseQuestionMode(raw?: string): BridgeQuestionSolveMode | undefined {
+  if (!raw) return undefined;
+  if (raw === 'solve' || raw === 'diagram_only') return raw;
+  throw new Error(`无效 --mode："${raw}"（允许值：solve | diagram_only）`);
+}
+
+function parseBridgeKinds(rawList: string[]): BridgeTaskKind[] | undefined {
+  if (!rawList.length) return undefined;
+  const out: BridgeTaskKind[] = [];
+  for (const item of rawList) {
+    for (const part of item.split(',')) {
+      const k = part.trim();
+      if (!k) continue;
+      if (
+        k !== 'vlm_page' &&
+        k !== 'lecture_chapter' &&
+        k !== 'exercise_batch' &&
+        k !== 'question_solve'
+      ) {
+        throw new Error(
+          `无效 --kind："${k}"（允许值：vlm_page | lecture_chapter | exercise_batch | question_solve）`,
+        );
+      }
+      if (!out.includes(k)) out.push(k);
+    }
+  }
+  return out.length ? out : undefined;
+}
+
+function parseExerciseBatchPages(raw?: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `无效 --exercise-batch-pages："${raw}"（必须为 1–${CHAPTER_LIMITS.maxExerciseBatchPages} 之间的正整数）`,
+    );
+  }
+  const n = Number.parseInt(trimmed, 10);
+  if (!Number.isInteger(n) || n < 1 || n > CHAPTER_LIMITS.maxExerciseBatchPages) {
+    throw new Error(
+      `无效 --exercise-batch-pages："${raw}"（必须为 1–${CHAPTER_LIMITS.maxExerciseBatchPages} 之间的正整数）`,
+    );
+  }
+  return n;
+}
+
+function cliBaseCwd(): string {
+  const initCwd = process.env.INIT_CWD?.trim();
+  return initCwd ? path.resolve(initCwd) : process.cwd();
+}
+
+function resolveOptionalDataDir(raw?: string): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  return path.isAbsolute(trimmed) ? trimmed : path.resolve(cliBaseCwd(), trimmed);
+}
+
+function assertSafeCliPath(rawPath: string, label: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`非法 ${label} 路径：${rawPath}`);
+  }
+  return path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(cliBaseCwd(), trimmed);
+}
+
+async function assertSafeBridgeOutputPath(
+  rawPath: string,
+  dataDir: string,
+  mode: 'file' | 'dir',
+  label: string,
+): Promise<string> {
+  return assertSafeBridgeTargetPath({
+    rawPath,
+    dataDir,
+    mode,
+    label,
+    baseCwd: cliBaseCwd(),
+  });
+}
+
+async function writeBridgeExportFileSafe(
+  rawOutPath: string,
+  dataDir: string,
+  content: string,
+  force: boolean,
+): Promise<string> {
+  const resolvedOut = await assertSafeBridgeOutputPath(rawOutPath, dataDir, 'file', '--out');
+  await fs.mkdir(path.dirname(resolvedOut), { recursive: true });
+  // Re-verify canonical realpath after creating parent directory
+  await assertSafeBridgeOutputPath(resolvedOut, dataDir, 'file', '--out');
+
+  if (!force) {
+    try {
+      const handle = await fs.open(resolvedOut, 'wx');
+      try {
+        await handle.writeFile(content, 'utf8');
+      } finally {
+        await handle.close();
+      }
+      return resolvedOut;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        throw new Error(
+          `安全拦截：输出文件已存在（${resolvedOut}），为防止静默覆盖请改用新路径或显式传入 --force。`,
+        );
+      }
+      throw err;
+    }
+  }
+
+  await writeFileAtomic(resolvedOut, content);
+  return resolvedOut;
+}
+
+async function readBridgeImportInput(fileArg: string): Promise<string> {
+  if (fileArg === '-') {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of process.stdin) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      total += buf.length;
+      if (total > MAX_BRIDGE_IMPORT_BYTES) {
+        throw new Error(
+          `标准输入超过大小上限（${Math.round(MAX_BRIDGE_IMPORT_BYTES / (1024 * 1024))} MB）`,
+        );
+      }
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  }
+
+  const resolved = assertSafeCliPath(fileArg, '--file');
+  const st = await fs.stat(resolved).catch(() => null);
+  if (!st || !st.isFile()) {
+    throw new Error(`导入文件不存在或不是普通文件：${resolved}`);
+  }
+  if (st.size > MAX_BRIDGE_IMPORT_BYTES) {
+    throw new Error(
+      `导入文件超过大小上限（${Math.round(MAX_BRIDGE_IMPORT_BYTES / (1024 * 1024))} MB）：${resolved}`,
+    );
+  }
+  return fs.readFile(resolved, 'utf8');
+}
+
+async function handleIngest(args: string[]): Promise<number> {
+  const { values: v } = parseArgs({
+    args,
+    options: {
+      title: { type: 'string' },
+      course: { type: 'string' },
+      pdf: { type: 'string', multiple: true },
+      transcript: { type: 'string', multiple: true },
+      'content-mode': { type: 'string' },
+      'exercise-pages': { type: 'string' },
+      'exercise-batch-pages': { type: 'string' },
+      'solve-mode': { type: 'string' },
+      'reset-derived': { type: 'boolean', default: false },
+      'data-dir': { type: 'string' },
+      json: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+  if (v.help) {
+    console.log(USAGE);
+    return 0;
+  }
+
+  const contentMode = parseContentMode(str(v['content-mode']));
+  const solveMode = parseSolveMode(str(v['solve-mode']));
+  const exercisePageRanges = v['exercise-pages']
+    ? parsePageRanges(str(v['exercise-pages'])!)
+    : undefined;
+  const exerciseBatchSize = parseExerciseBatchPages(str(v['exercise-batch-pages']));
+  const pdfs = arr(v.pdf);
+  const trs = arr(v.transcript);
+  let courseId = str(v.course);
+
+  const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
+  let ing;
+  if (!courseId) {
+    if (!pdfs.length && !trs.length) {
+      console.error('参数错误：请传 --pdf / --transcript 或 --course <id>');
+      return 2;
+    }
+    const files: CreateSourceFileInput[] = [
+      ...pdfs.map((p) => ({
+        name: path.basename(p),
+        filePath: assertSafeCliPath(p, '--pdf'),
+        contentMode,
+        exercisePageRanges,
+      })),
+      ...trs.map((p) => ({
+        name: path.basename(p),
+        filePath: assertSafeCliPath(p, '--transcript'),
+      })),
+    ];
+    const first = pdfs[0] ?? trs[0]!;
+    courseId = (
+      await svc.createCourse({
+        title: str(v.title) || path.basename(first, path.extname(first)),
+        files,
+      })
+    ).id;
+    ing = await svc.ingestCourse(courseId, { exerciseBatchSize });
+  } else if (pdfs.length || trs.length) {
+    const files: CreateSourceFileInput[] = [
+      ...pdfs.map((p) => ({
+        name: path.basename(p),
+        filePath: assertSafeCliPath(p, '--pdf'),
+        contentMode,
+        exercisePageRanges,
+      })),
+      ...trs.map((p) => ({
+        name: path.basename(p),
+        filePath: assertSafeCliPath(p, '--transcript'),
+      })),
+    ];
+    ing = await svc.appendSourcesToCourse(courseId, {
+      files,
+      estimateOptions: { exerciseBatchSize },
+    });
+  } else {
+    if (contentMode || exercisePageRanges) {
+      const existing = await svc.getCourse(courseId);
+      if (!existing) {
+        console.error(`未找到课程：${courseId}`);
+        return 1;
+      }
+      const pdfSources = existing.sources.filter((s) => s.kind === 'pdf');
+      if (pdfSources.length) {
+        await svc.updateCourseSourceModes(
+          courseId,
+          pdfSources.map((s) => ({
+            sourceId: s.id,
+            contentMode,
+            exercisePageRanges,
+          })),
+          { resetDerivedArtifacts: Boolean(v['reset-derived']) },
+        );
+      }
+    }
+    ing = await svc.ingestCourse(courseId, { exerciseBatchSize });
+  }
+
+  const bridgeTasks = await svc.listBridgeTasks(courseId, { solveMode, exerciseBatchSize });
+  if (v.json) {
+    console.log(
+      JSON.stringify(
+        {
+          courseId: ing.course.id,
+          course: ing.course,
+          chapters: ing.chapters,
+          estimate: ing.estimate,
+          bridgeTasks,
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    console.log(
+      formatIngestBridgeSummary({
+        course: ing.course,
+        chapters: ing.chapters,
+        bridgeTasks,
+      }),
+    );
+  }
+  return 0;
+}
+
+async function handleBridge(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  if (!sub || sub === '-h' || sub === '--help') {
+    console.log(USAGE);
+    return 0;
+  }
+
+  if (sub === 'list') {
+    const { values: v } = parseArgs({
+      args: rest,
+      options: {
+        course: { type: 'string' },
+        kind: { type: 'string', multiple: true },
+        chapter: { type: 'string', multiple: true },
+        'include-completed': { type: 'boolean', default: false },
+        'solve-mode': { type: 'string' },
+        mode: { type: 'string' },
+        'exercise-batch-pages': { type: 'string' },
+        'data-dir': { type: 'string' },
+        json: { type: 'boolean', default: false },
+        help: { type: 'boolean', short: 'h', default: false },
+      },
+    });
+    if (v.help) {
+      console.log(USAGE);
+      return 0;
+    }
+    const cid = str(v.course);
+    if (!cid) {
+      console.error('参数错误：bridge list 需指定 --course <id>');
+      return 2;
+    }
+    const kinds = parseBridgeKinds(arr(v.kind));
+    const chapterIds = arr(v.chapter);
+    const solveMode = parseSolveMode(str(v['solve-mode']));
+    const questionMode = parseQuestionMode(str(v.mode));
+    const exerciseBatchSize = parseExerciseBatchPages(str(v['exercise-batch-pages']));
+    const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
+    const res = await svc.listBridgeTasks(cid, {
+      kinds,
+      chapterIds: chapterIds.length ? chapterIds : undefined,
+      includeCompleted: Boolean(v['include-completed']),
+      solveMode,
+      questionMode,
+      exerciseBatchSize,
+    });
+    console.log(v.json ? JSON.stringify(res, null, 2) : formatBridgeTaskList(res));
+    return 0;
+  }
+
+  if (sub === 'export') {
+    const { values: v } = parseArgs({
+      args: rest,
+      options: {
+        course: { type: 'string' },
+        task: { type: 'string' },
+        'render-png': { type: 'boolean', default: false },
+        'out-dir': { type: 'string' },
+        'solve-mode': { type: 'string' },
+        mode: { type: 'string' },
+        'exercise-batch-pages': { type: 'string' },
+        out: { type: 'string' },
+        force: { type: 'boolean', default: false },
+        'data-dir': { type: 'string' },
+        json: { type: 'boolean', default: false },
+        help: { type: 'boolean', short: 'h', default: false },
+      },
+    });
+    if (v.help) {
+      console.log(USAGE);
+      return 0;
+    }
+    const cid = str(v.course);
+    const taskId = str(v.task);
+    if (!cid || !taskId) {
+      console.error('参数错误：bridge export 需指定 --course <id> --task <taskId>');
+      return 2;
+    }
+    const solveMode = parseSolveMode(str(v['solve-mode']));
+    const questionMode = parseQuestionMode(str(v.mode));
+    const exerciseBatchSize = parseExerciseBatchPages(str(v['exercise-batch-pages']));
+
+    const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
+    const rawOutDir = str(v['out-dir']);
+    const safeOutDir = rawOutDir
+      ? await assertSafeBridgeOutputPath(rawOutDir, svc.store.dataDir, 'dir', '--out-dir')
+      : undefined;
+
+    const exported = await svc.exportBridgeTask(cid, taskId, {
+      renderPng: Boolean(v['render-png']),
+      outDir: safeOutDir,
+      solveMode,
+      questionMode,
+      exerciseBatchSize,
+    });
+
+    const outArg = str(v.out);
+    if (outArg && outArg !== '-') {
+      const fileContent = outArg.toLowerCase().endsWith('.json')
+        ? `${JSON.stringify(exported, null, 2)}\n`
+        : exported.combinedPrompt;
+      const resolvedOut = await writeBridgeExportFileSafe(
+        outArg,
+        svc.store.dataDir,
+        fileContent,
+        Boolean(v.force),
+      );
+      console.log(
+        v.json
+          ? JSON.stringify({ ...exported, outputPath: resolvedOut }, null, 2)
+          : formatBridgeExportResult(exported, resolvedOut),
+      );
+      return 0;
+    }
+
+    if (outArg === '-') {
+      process.stdout.write(v.json ? JSON.stringify(exported, null, 2) : exported.combinedPrompt);
+      return 0;
+    }
+
+    console.log(v.json ? JSON.stringify(exported, null, 2) : formatBridgeExportResult(exported));
+    return 0;
+  }
+
+  if (sub === 'import') {
+    const { values: v } = parseArgs({
+      args: rest,
+      options: {
+        course: { type: 'string' },
+        task: { type: 'string' },
+        file: { type: 'string' },
+        provider: { type: 'string', default: DEFAULT_BRIDGE_PROVIDER_LABEL },
+        'solve-mode': { type: 'string' },
+        mode: { type: 'string' },
+        'exercise-batch-pages': { type: 'string' },
+        snapshot: { type: 'string' },
+        force: { type: 'boolean', default: false },
+        'data-dir': { type: 'string' },
+        json: { type: 'boolean', default: false },
+        help: { type: 'boolean', short: 'h', default: false },
+      },
+    });
+    if (v.help) {
+      console.log(USAGE);
+      return 0;
+    }
+    const cid = str(v.course);
+    const taskId = str(v.task);
+    const fileArg = str(v.file);
+    if (!cid || !taskId || !fileArg) {
+      console.error('参数错误：bridge import 需指定 --course <id> --task <taskId> --file <path|->');
+      return 2;
+    }
+    const solveMode = parseSolveMode(str(v['solve-mode']));
+    const questionMode = parseQuestionMode(str(v.mode));
+    const exerciseBatchSize = parseExerciseBatchPages(str(v['exercise-batch-pages']));
+    const rawText = await readBridgeImportInput(fileArg);
+
+    const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
+    const res = await svc.importBridgeResult(cid, taskId, {
+      rawText,
+      providerLabel: str(v.provider) ?? DEFAULT_BRIDGE_PROVIDER_LABEL,
+      solveMode,
+      questionMode,
+      exerciseBatchSize,
+      expectedSnapshotHash: str(v.snapshot),
+      force: Boolean(v.force),
+    });
+    console.log(v.json ? JSON.stringify(res, null, 2) : formatBridgeImportResult(res));
+    return 0;
+  }
+
+  if (sub === 'finalize') {
+    const { values: v } = parseArgs({
+      args: rest,
+      options: {
+        course: { type: 'string' },
+        'solve-mode': { type: 'string' },
+        'exercise-batch-pages': { type: 'string' },
+        'data-dir': { type: 'string' },
+        json: { type: 'boolean', default: false },
+        help: { type: 'boolean', short: 'h', default: false },
+      },
+    });
+    if (v.help) {
+      console.log(USAGE);
+      return 0;
+    }
+    const cid = str(v.course);
+    if (!cid) {
+      console.error('参数错误：bridge finalize 需指定 --course <id>');
+      return 2;
+    }
+    const solveMode = parseSolveMode(str(v['solve-mode']));
+    const exerciseBatchSize = parseExerciseBatchPages(str(v['exercise-batch-pages']));
+    const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
+    const res = await svc.finalizeBridgeCourse(cid, { solveMode, exerciseBatchSize });
+    console.log(v.json ? JSON.stringify(res, null, 2) : formatBridgeFinalizeResult(res));
+    return 0;
+  }
+
+  console.error(`未知 bridge 子命令：${sub}\n允许值：list | export | import | finalize\n${USAGE}`);
+  return 2;
 }
 
 async function handleBuild(args: string[]): Promise<number> {
@@ -78,10 +579,8 @@ async function handleBuild(args: string[]): Promise<number> {
     return 0;
   }
 
-  const svc = new CourseNotesService({ dataDir: str(v['data-dir']) });
-  const exerciseBatchSize = v['exercise-batch-pages']
-    ? Number(v['exercise-batch-pages'])
-    : undefined;
+  const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
+  const exerciseBatchSize = parseExerciseBatchPages(str(v['exercise-batch-pages']));
   const mockOptions =
     v['mock-ledger'] || v['mock-delay']
       ? {
@@ -237,7 +736,7 @@ async function handleStatus(args: string[]): Promise<number> {
     console.log(USAGE);
     return 0;
   }
-  const svc = new CourseNotesService({ dataDir: str(v['data-dir']) });
+  const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
 
   if (v['seed-demo']) {
     const demo = await svc.ensureDemoCourse();
@@ -326,7 +825,7 @@ async function handleExport(args: string[]): Promise<number> {
       ? 'unmastered'
       : 'all';
 
-  const svc = new CourseNotesService({ dataDir: str(v['data-dir']) });
+  const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
   const res = await svc.exportAnkiCsv(cid, {
     format: fmt,
     chapterId: str(v.chapter),
@@ -396,7 +895,7 @@ async function handleQuestions(args: string[]): Promise<number> {
     return 2;
   }
 
-  const svc = new CourseNotesService({ dataDir: str(v['data-dir']) });
+  const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
   const res = await svc.generateMoreQuestions(cid, chId, {
     count: v.count ? Number(v.count) : undefined,
     focus,
@@ -435,7 +934,7 @@ async function handleMastery(args: string[]): Promise<number> {
     console.error('参数错误：需指定 --course <id>');
     return 2;
   }
-  const svc = new CourseNotesService({ dataDir: str(v['data-dir']) });
+  const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
 
   if (v.reset) {
     await svc.resetCourseMastery(cid, {
@@ -530,7 +1029,7 @@ async function handleManualPage(args: string[]): Promise<number> {
     return 2;
   }
 
-  const svc = new CourseNotesService({ dataDir: str(v['data-dir']) });
+  const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
   const saved = await svc.saveManualPageText(cid, { sourceId: sid, page: pageNum, text });
   let regeneratedJob = null;
   if (v.regenerate && saved.affectedChapterIds.length) {
@@ -563,19 +1062,23 @@ async function main(): Promise<void> {
   }
   try {
     const code =
-      cmd === 'build'
-        ? await handleBuild(rest)
-        : cmd === 'status'
-          ? await handleStatus(rest)
-          : cmd === 'export'
-            ? await handleExport(rest)
-            : cmd === 'questions'
-              ? await handleQuestions(rest)
-              : cmd === 'mastery'
-                ? await handleMastery(rest)
-                : cmd === 'manual-page'
-                  ? await handleManualPage(rest)
-                  : (console.error(`未知命令：${cmd}\n${USAGE}`), 2);
+      cmd === 'ingest'
+        ? await handleIngest(rest)
+        : cmd === 'bridge'
+          ? await handleBridge(rest)
+          : cmd === 'build'
+            ? await handleBuild(rest)
+            : cmd === 'status'
+              ? await handleStatus(rest)
+              : cmd === 'export'
+                ? await handleExport(rest)
+                : cmd === 'questions'
+                  ? await handleQuestions(rest)
+                  : cmd === 'mastery'
+                    ? await handleMastery(rest)
+                    : cmd === 'manual-page'
+                      ? await handleManualPage(rest)
+                      : (console.error(`未知命令：${cmd}\n${USAGE}`), 2);
     process.exit(code);
   } catch (err) {
     console.error(`执行失败：${err instanceof Error ? err.message : String(err)}`);

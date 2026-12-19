@@ -27,7 +27,8 @@ import {
   ThemeToggleButton,
   TraceNoteMark,
 } from './BrandIcons';
-import { EstimateCard } from './EstimateCard';
+import { ChapterBridgeModal, ZeroApiSubscriptionPanel } from './BridgeModals';
+import { EstimateCard, resolveDefaultExerciseSolveMode } from './EstimateCard';
 import { JobMonitor } from './JobMonitor';
 import { NotesLayerView } from './NotesLayerView';
 import { PdfPane } from './PdfPane';
@@ -78,12 +79,20 @@ export function CourseWorkspace({
   const [bundleIncludeUserOverrides, setBundleIncludeUserOverrides] = useState(false);
   const [bundleIncludeMastery, setBundleIncludeMastery] = useState(false);
 
+  // Single-chapter manual zero-API bridge modal state
+  const [bridgeTarget, setBridgeTarget] = useState<{
+    chapterId: string;
+    solveMode?: ExerciseSolveMode;
+  } | null>(null);
+
   const { course, chapters } = overview;
   const pdfSources = course.sources.filter((s) => s.kind === 'pdf');
   const textSources = course.sources.filter((s) => s.kind !== 'pdf');
   const hasBothModalities = pdfSources.length > 0 && textSources.length > 0;
 
   const [chapterId, setChapterId] = useState(chapters[0]?.id ?? '');
+  const activeChapterIdRef = useRef(chapterId);
+  activeChapterIdRef.current = chapterId;
   const [quizFocusChapterId, setQuizFocusChapterId] = useState<string | null>(null);
   const [detailVersion, setDetailVersion] = useState(0);
   const prevChapterRef = useRef(chapterId);
@@ -164,38 +173,53 @@ export function CourseWorkspace({
     }
   }, [chapters, chapterId]);
 
-  const refresh = useCallback(async () => {
-    const [r, exportRes] = await Promise.all([
-      fetch(`/api/courses/${encodeURIComponent(course.id)}`),
-      fetch(`/api/courses/${encodeURIComponent(course.id)}/export?preview=1&format=anki-csv`).catch(
-        () => null,
-      ),
-    ]);
-    if (r.ok) {
-      const d = (await r.json()) as WebCourseOverview & { jobs?: Job[] };
-      setOverview({
-        course: d.course,
-        chapters: d.chapters,
-        questionCount: d.questionCount,
-        ankiCardCount: d.ankiCardCount,
-        dueReviewCount: d.dueReviewCount,
-      });
-      const latestJob = d.jobs?.[0];
-      if (latestJob) {
-        setActiveJobId(latestJob.id);
-        setJobRunning(latestJob.status === 'queued' || latestJob.status === 'running');
-      } else {
-        setJobRunning(false);
+  const refresh = useCallback(
+    async (focusChapterId?: string) => {
+      const targetChId = focusChapterId || activeChapterIdRef.current;
+      const [r, exportRes, chRes] = await Promise.all([
+        fetch(`/api/courses/${encodeURIComponent(course.id)}`),
+        fetch(
+          `/api/courses/${encodeURIComponent(course.id)}/export?preview=1&format=anki-csv`,
+        ).catch(() => null),
+        targetChId
+          ? fetch(
+              `/api/courses/${encodeURIComponent(course.id)}?view=chapter&chapterId=${encodeURIComponent(targetChId)}`,
+            ).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (r.ok) {
+        const d = (await r.json()) as WebCourseOverview & { jobs?: Job[] };
+        setOverview({
+          course: d.course,
+          chapters: d.chapters,
+          questionCount: d.questionCount,
+          ankiCardCount: d.ankiCardCount,
+          dueReviewCount: d.dueReviewCount,
+        });
+        const latestJob = d.jobs?.[0];
+        if (latestJob) {
+          setActiveJobId(latestJob.id);
+          setJobRunning(latestJob.status === 'queued' || latestJob.status === 'running');
+        } else {
+          setJobRunning(false);
+        }
+        setDetailVersion((v) => v + 1);
       }
-      setDetailVersion((v) => v + 1);
-    }
-    if (exportRes?.ok) {
-      const ed = (await exportRes.json().catch(() => null)) as { cards?: AnkiCard[] } | null;
-      if (ed?.cards) {
-        setFormulaIndex(extractFormulaIndexFromAnkiCards(ed.cards));
+      if (chRes?.ok) {
+        const cd = (await chRes.json().catch(() => null)) as WebChapterDetail | null;
+        if (cd && cd.chapter.id === activeChapterIdRef.current) {
+          setDetail(cd);
+        }
       }
-    }
-  }, [course.id]);
+      if (exportRes?.ok) {
+        const ed = (await exportRes.json().catch(() => null)) as { cards?: AnkiCard[] } | null;
+        if (ed?.cards) {
+          setFormulaIndex(extractFormulaIndexFromAnkiCards(ed.cards));
+        }
+      }
+    },
+    [course.id],
+  );
 
   // Keep overview counts & chapter statuses synced even when a job runs while on reader/quiz/anki tabs
   useEffect(() => {
@@ -928,11 +952,12 @@ export function CourseWorkspace({
           readOnlyDemo={readOnlyDemo}
           useMock={useMock}
           hasVlm={capabilities.hasVLM}
+          capabilitiesMode={capabilities.mode}
           initialChapterId={quizFocusChapterId}
           initialMasteryFilter={initialQuizFilter}
           onJump={jump}
           onTotalCountChange={syncQuestionCount}
-          onCourseStatsUpdated={refresh}
+          onCourseStatsUpdated={() => refresh()}
         />
       )}
 
@@ -977,6 +1002,20 @@ export function CourseWorkspace({
               </Link>
             </div>
           </div>
+          <ZeroApiSubscriptionPanel
+            courseId={course.id}
+            chapters={chapters}
+            capabilitiesMode={capabilities.mode}
+            unitLabel={unitSummary.unitLabel}
+            readOnlyDemo={readOnlyDemo}
+            isDemo={course.isDemo}
+            onOpenChapterBridge={(chId) =>
+              setBridgeTarget({
+                chapterId: chId,
+                solveMode: resolveDefaultExerciseSolveMode(course.sources),
+              })
+            }
+          />
           {course.estimate && (
             <EstimateCard
               estimate={course.estimate}
@@ -990,11 +1029,39 @@ export function CourseWorkspace({
               onStartBuild={triggerBuild}
               onStartBackfill={triggerBackfillAnswers}
               onReconfigureSources={reconfigureCourseSources}
+              onOpenChapterBridge={(chId, solveMode) =>
+                setBridgeTarget({ chapterId: chId, solveMode })
+              }
             />
           )}
-          {activeJobId && <JobMonitor jobId={activeJobId} onJobDone={refresh} />}
+          {activeJobId && <JobMonitor jobId={activeJobId} onJobDone={() => refresh()} />}
         </div>
       )}
+
+      {bridgeTarget &&
+        !readOnlyDemo &&
+        !course.isDemo &&
+        (() => {
+          const targetCh = chapters.find((c) => c.id === bridgeTarget.chapterId);
+          if (!targetCh) return null;
+          return (
+            <ChapterBridgeModal
+              courseId={course.id}
+              chapter={targetCh}
+              solveMode={bridgeTarget.solveMode}
+              exerciseBatchSize={course.exerciseBatchSize}
+              onClose={() => setBridgeTarget(null)}
+              onImported={async (chId) => {
+                await refresh(chId);
+              }}
+              onOpenReader={(chId) => {
+                setBridgeTarget(null);
+                setChapterId(chId);
+                setTab('reader');
+              }}
+            />
+          );
+        })()}
 
       {exportModalOpen && (
         <div

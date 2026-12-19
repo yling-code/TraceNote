@@ -1,4 +1,5 @@
 import {
+  DEMO_COURSE_ID,
   DIAGRAM_PROMPT_GUIDANCE,
   PROMPT_VERSION,
   SCAN_PAGE_WARNING_TEXT,
@@ -128,27 +129,46 @@ export function materializeChapterOutput(params: {
     warnings: chapter.warnings.map((w) => w.message),
   });
 
-  const questions: Question[] = parsed.questions.map((q, i) => ({
-    id: `${chapter.id}_q${i + 1}`,
-    courseId,
-    chapterId: chapter.id,
-    sourceNumber: q.sourceNumber?.trim() || undefined,
-    answerInferred: q.answerInferred,
-    answerStatus: q.answerInferred ? 'inferred' : q.answer.trim() ? 'official' : 'pending',
-    ...(q.diagram ? { diagram: q.diagram } : {}),
-    type: q.type,
-    difficulty: q.difficulty,
-    stem: q.stem,
-    options: q.type === 'choice' ? q.options : undefined,
-    answer: q.answer,
-    explanation: q.explanation,
-    ...cite(q.refs, q.type === 'calculation'),
-    dedupeHash: computeQuestionDedupeHash(
+  const usedQuestionIds = new Set<string>();
+  const questions: Question[] = parsed.questions.map((q, i) => {
+    const dedupeHash = computeQuestionDedupeHash(
       q.stem,
       q.answer,
       q.type === 'choice' ? q.options : undefined,
-    ),
-  }));
+    );
+    let id: string;
+    if (courseId === DEMO_COURSE_ID) {
+      id = `${chapter.id}_q${i + 1}`;
+    } else {
+      const baseId = `${chapter.id}_q_${dedupeHash.slice(0, 10)}`;
+      id = baseId;
+      let suffix = 2;
+      while (usedQuestionIds.has(id)) {
+        id = `${baseId}_${suffix++}`;
+      }
+    }
+    usedQuestionIds.add(id);
+    // Lecture-generated questions default to `inferred` unless explicitly marked non-inferred (or demo seed)
+    const effectiveAnswerInferred =
+      q.answerInferred !== undefined ? q.answerInferred : courseId !== DEMO_COURSE_ID;
+    return {
+      id,
+      courseId,
+      chapterId: chapter.id,
+      sourceNumber: q.sourceNumber?.trim() || undefined,
+      answerInferred: effectiveAnswerInferred,
+      answerStatus: effectiveAnswerInferred ? 'inferred' : q.answer.trim() ? 'official' : 'pending',
+      ...(q.diagram ? { diagram: q.diagram } : {}),
+      type: q.type,
+      difficulty: q.difficulty,
+      stem: q.stem,
+      options: q.type === 'choice' ? q.options : undefined,
+      answer: q.answer,
+      explanation: q.explanation,
+      ...cite(q.refs, q.type === 'calculation'),
+      dedupeHash,
+    };
+  });
 
   const questionsArtifact = ChapterQuestionsArtifactSchema.parse({
     schemaVersion: SCHEMA_VERSION,
@@ -162,7 +182,7 @@ export function materializeChapterOutput(params: {
   return { notes, questionsArtifact };
 }
 
-const SYSTEM_PROMPT = [
+export const LECTURE_CHAPTER_SYSTEM_PROMPT = [
   '你是严谨的大学课程学习资料架构师。仅通过这一次调用输出合法 JSON，一次生成本章三层笔记与配套练习题。',
   '1. 正文用「纯文本 + $...$ / $$...$$ LaTeX + \\n 换行」，JSON 字符串内反斜杠双写（如 \\\\frac）。',
   '2. 每条内容必须填 refs 数组，且只能引用输入给定短号（如 ["P3"],["T002"],["§5"]），严禁编造编号。',
@@ -173,7 +193,7 @@ const SYSTEM_PROMPT = [
   `7. ${DIAGRAM_PROMPT_GUIDANCE}`,
 ].join('\n');
 
-function buildUserPrompt(
+export function buildLectureChapterUserPrompt(
   ctx: ChapterRefContext,
   questionRange: { min: number; max: number },
   effectiveChars: number,
@@ -275,7 +295,7 @@ export async function generateChapterArtifacts(params: {
     0,
   );
   const questionRange = getRecommendedQuestionRange(effectiveChars);
-  const baseUserPrompt = buildUserPrompt(ctx, questionRange, effectiveChars);
+  const baseUserPrompt = buildLectureChapterUserPrompt(ctx, questionRange, effectiveChars);
   let lastError: unknown;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
@@ -288,7 +308,7 @@ export async function generateChapterArtifacts(params: {
         : `${baseUserPrompt}\n\n[重试提示] 上次输出失败（${String(lastError)}），请精简文本并输出完整闭合 JSON。`;
 
     const res = await params.llm.completeJson({
-      systemPrompt: SYSTEM_PROMPT,
+      systemPrompt: LECTURE_CHAPTER_SYSTEM_PROMPT,
       userPrompt,
       jsonMode: params.jsonMode,
       maxOutputTokens: params.maxOutputTokens,

@@ -1,4 +1,9 @@
 import type {
+  BridgeExportedTask,
+  BridgeFinalizeResult,
+  BridgeImportResult,
+  BridgeTaskListResult,
+  Chapter,
   ChapterSummary,
   CostEstimate,
   Course,
@@ -123,5 +128,118 @@ export function formatJobDetail(job: Job, logs: JobLogEntry[]): string {
       lines.push(`  [${l.level.toUpperCase()}] ${l.message}`);
     }
   }
+  return lines.join('\n');
+}
+
+export function formatIngestBridgeSummary(params: {
+  course: Course;
+  chapters: Chapter[];
+  bridgeTasks: BridgeTaskListResult;
+}): string {
+  const { course, chapters, bridgeTasks } = params;
+  const s = bridgeTasks.summary;
+  const lines = [
+    `=== 免费离线入库完成：${course.title} (${course.id}) ===`,
+    `状态：${course.status} | 模态：${course.modality} | 章节数：${chapters.length} | 默认拆题模式：${bridgeTasks.solveMode}`,
+    '章节清单：',
+  ];
+  for (const ch of chapters) {
+    const pageSpan = ch.pageStart && ch.pageEnd ? ` (p.${ch.pageStart}-${ch.pageEnd})` : '';
+    lines.push(
+      `  - ${ch.id} [${ch.kind ?? 'lecture'}] ${ch.title}${pageSpan} · ${ch.charCount} 字`,
+    );
+  }
+  lines.push(
+    `待处理桥接任务汇总：待办 ${s.pending} / 总计 ${s.total}（已完成 ${s.completed}，需看图待办 ${s.requiresVisionPending}）`,
+    `  - vlm_page: 待办 ${s.byKind.vlm_page.pending}/${s.byKind.vlm_page.total} | lecture_chapter: 待办 ${s.byKind.lecture_chapter.pending}/${s.byKind.lecture_chapter.total} | exercise_batch: 待办 ${s.byKind.exercise_batch.pending}/${s.byKind.exercise_batch.total} | question_solve: 待办 ${s.byKind.question_solve.pending}/${s.byKind.question_solve.total}`,
+    `下一步：运行 \`course-notes bridge list --course ${course.id} --json\` 查看完整任务队列。`,
+  );
+  return lines.join('\n');
+}
+
+export function formatBridgeTaskList(result: BridgeTaskListResult): string {
+  const s = result.summary;
+  const lines = [
+    `=== 桥接任务队列：${result.courseTitle} (${result.courseId}) ===`,
+    `课程状态：${result.courseStatus} | 拆题模式：${result.solveMode} | 待办 ${s.pending} / 总计 ${s.total}（已完成 ${s.completed}，需看图待办 ${s.requiresVisionPending}）`,
+  ];
+  if (result.tasks.length === 0) {
+    lines.push('当前筛选范围内无待处理任务。');
+    return lines.join('\n');
+  }
+  for (const t of result.tasks) {
+    const visionTag = t.requiresVision ? ' [需看图]' : '';
+    const depTag = t.dependsOn.length ? ` (依赖: ${t.dependsOn.join(', ')})` : '';
+    lines.push(
+      `  - [${t.status.padEnd(9)}] ${t.taskId} | ~${t.estimatedChars} 字${visionTag} | ${t.title}${depTag}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+export function formatBridgeExportResult(
+  exported: BridgeExportedTask,
+  outputPath?: string,
+): string {
+  const lines = [
+    `=== 导出桥接任务：${exported.taskId} ===`,
+    `课程：${exported.courseId} | 状态：${exported.status} | 标题：${exported.title}`,
+    `快照指纹：${exported.snapshotHash} | 估算字符：${exported.estimatedChars} | 需看图：${exported.requiresVision ? '是' : '否'}${exported.allowedRefs.length ? ` | 允许引用：${exported.allowedRefs.join(', ')}` : ''}`,
+  ];
+  if (outputPath) {
+    lines.push(`已写入文件：${outputPath}`);
+  }
+  if (exported.budget?.splitPlan && exported.budget.splitPlan.length > 0) {
+    lines.push('推荐分片计划（避免超长截断）：');
+    for (const sp of exported.budget.splitPlan) {
+      lines.push(`  - ${sp.taskId} (${sp.label}, ~${sp.estimatedChars} 字)`);
+    }
+  }
+  if (exported.imagePaths.length > 0) {
+    lines.push('渲染页面 PNG：');
+    for (const img of exported.imagePaths) {
+      lines.push(`  - ${img}`);
+    }
+  }
+  if (exported.warnings.length > 0) {
+    lines.push('提示/警告：');
+    for (const w of exported.warnings) {
+      lines.push(`  ! ${w}`);
+    }
+  }
+  if (!outputPath) {
+    lines.push('', '--- 组合提示词（可直接复制或由 Agent 读取） ---', exported.combinedPrompt);
+  }
+  return lines.join('\n');
+}
+
+export function formatBridgeImportResult(result: BridgeImportResult): string {
+  const lines = [
+    `已导入任务 ${result.taskId}（提供方标识：${result.providerModel}）`,
+    `课程状态：${result.courseStatus} | 进度：${result.stats.completedChapterCount}/${result.stats.chapterCount} 章 | 题库 ${result.stats.questionCount} 题 | 闪卡 ${result.stats.ankiCardCount} 卡`,
+  ];
+  if (result.kind === 'exercise_batch' && result.details.totalBatches !== undefined) {
+    lines.push(
+      `习题章 ${result.details.chapterId} 批次进度：${result.details.completedBatches}/${result.details.totalBatches}${result.details.assembledChapter ? '（全部批次已集齐，已自动汇总生成本章笔记与题库！）' : ''}`,
+    );
+  }
+  for (const w of result.warnings) {
+    lines.push(`  ! ${w}`);
+  }
+  return lines.join('\n');
+}
+
+export function formatBridgeFinalizeResult(result: BridgeFinalizeResult): string {
+  const lines = [
+    `=== 桥接收尾完成：${result.course.title} (${result.course.id}) ===`,
+    `课程状态：${result.course.status} | 进度：${result.stats.completedChapterCount}/${result.stats.chapterCount} 章 | 题库 ${result.stats.questionCount} 题 | 闪卡 ${result.stats.ankiCardCount} 卡`,
+    `扫描页二次探测：新增习题页 ${result.reclassification.newlyDetectedExercisePages}，升级习题章 ${result.reclassification.promotedExerciseChapterIds.length}${result.reclassification.protectedChapterIds.length ? `，保护已有笔记章 ${result.reclassification.protectedChapterIds.length}` : ''}`,
+  ];
+  if (result.backfill.ran) {
+    lines.push(
+      `答案册离线回填：解析 ${result.backfill.extractedCount} 条，精准回填 ${result.backfill.matchedCount} 题，保留手改 ${result.backfill.preservedUserEditedCount} 题，仍待解答 ${result.backfill.remainingPendingCount} 题`,
+    );
+  }
+  lines.push(`剩余待办任务：${result.remainingTasks.pending} / ${result.remainingTasks.total}`);
   return lines.join('\n');
 }

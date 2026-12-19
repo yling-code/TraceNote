@@ -9,6 +9,13 @@ import {
   type BackfillTargetQuestion,
 } from '../pipeline/answer-key-extractor.js';
 import {
+  computeVlmPageInputHash,
+  evaluateExerciseChapterCache,
+  isLectureChapterCacheValid,
+  isVlmPageArtifactValid,
+  resolveEffectiveExerciseBatchSize,
+} from '../pipeline/cache-validity.js';
+import {
   computeChapterInputHash,
   generateChapterArtifacts,
 } from '../pipeline/chapter-generator.js';
@@ -16,16 +23,14 @@ import { selectTrialChapters } from '../pipeline/estimator.js';
 import { classifySourceExercisePages } from '../pipeline/exercise-detector.js';
 import {
   assembleExerciseChapter,
-  computeExerciseBatchInputHash,
   computeExerciseChapterInputHash,
   extractExerciseBatch,
-  normalizeExerciseBatchSize,
   resolveEffectiveExerciseSolveMode,
   splitExercisePagesIntoBatches,
   type ExerciseBatchSpec,
 } from '../pipeline/exercise-extractor.js';
 import { deduplicateQuestions } from '../pipeline/question-deduper.js';
-import { hydrateSegmentText } from '../pipeline/segment-hydrator.js';
+import { detectSuspiciousVlmSolving, hydrateSegmentText } from '../pipeline/segment-hydrator.js';
 import { createProviders } from '../providers/factory.js';
 import { MockProvider, type MockProviderOptions } from '../providers/mock-provider.js';
 import { OpenAICompatProvider } from '../providers/openai-compat.js';
@@ -42,7 +47,6 @@ import {
   buildQuestionOverrideHashIndex,
   isPidAlive,
   newId,
-  sha256Hex,
 } from '../storage/fs-store.js';
 import {
   CURRENT_CHAPTERIZER_VERSION,
@@ -51,7 +55,6 @@ import {
   VLM_OCR_ANSWER_KEY_PROMPT,
   VLM_OCR_DEFAULT_PROMPT,
   VLM_OCR_EXERCISE_PROMPT,
-  VLM_OCR_PROMPT_VERSION,
 } from '../types/constants.js';
 import type {
   BuildMode,
@@ -71,24 +74,6 @@ import type {
   VlmPageArtifact,
 } from '../types/schemas.js';
 import { resolveQuestionAnswerStatus } from '../utils/diagram-utils.js';
-
-function detectSuspiciousVlmSolving(text: string, isExerciseHint: boolean): string | null {
-  const trimmed = text.trim();
-  if (trimmed.length < 900) return null;
-  const hasProblemCue = isExerciseHint || /(?:习题|练习题?)\s*\d+(?:[-–—.]\d+)?/.test(trimmed);
-  if (!hasProblemCue) return null;
-  if (/(?:参考答案|答案解析|习题解答|答案与提示|【解】|【解析】)/.test(trimmed)) return null;
-  const solvingSignals = [
-    /(?:^|\n)\s*(?:解|解答|证明)\s*[:：]/m,
-    /(?:前向通路|单独回路|互不接触回路|梅森增益公式|由梅森)/,
-    /(?:代入得|整理得|解得|综上所述|因此可得)/,
-    /\\begin\{aligned\}/,
-  ].filter((re) => re.test(trimmed)).length;
-  if (solvingSignals >= 2) {
-    return '疑似视觉模型在习题留白区自行补写了解答，请核对原书该页内容';
-  }
-  return null;
-}
 
 export interface StartBuildOptions {
   mode?: BuildMode;
@@ -737,7 +722,10 @@ export class JobEngine {
       }
 
       const pureTextMode = vlmProvider === null;
-      const exerciseBatchSize = normalizeExerciseBatchSize(options.exerciseBatchSize);
+      const exerciseBatchSize = resolveEffectiveExerciseBatchSize(
+        options.exerciseBatchSize,
+        course,
+      );
 
       job.status = 'running';
       job.bootId = this.bootId;
@@ -745,6 +733,7 @@ export class JobEngine {
       await save();
       await this.store.saveCourse({
         ...course,
+        ...(options.exerciseBatchSize !== undefined ? { exerciseBatchSize } : {}),
         status: isBackfillOnlyJob ? course.status : 'building',
         latestJobId: job.id,
         updatedAt: new Date().toISOString(),
@@ -844,10 +833,12 @@ export class JobEngine {
         }
       } else {
         const hashForTag = (t: (typeof vlmTargets)[number], promptTag: 'ex' | 'lec' | 'ak') =>
-          sha256Hex(
-            `${t.sha256}:p${t.page}:${vlmProvider.modelName}:${SCHEMA_VERSION}:${VLM_OCR_PROMPT_VERSION}:${promptTag}`,
-            16,
-          );
+          computeVlmPageInputHash({
+            sha256: t.sha256,
+            page: t.page,
+            hashModel: vlmProvider.modelName,
+            promptTag,
+          });
         const hashFor = (t: (typeof vlmTargets)[number]) => {
           if (t.isAnswerKey) return hashForTag(t, 'ak');
           const srcMeta = sourcesClone.find((s) => s.id === t.sourceId);
@@ -862,12 +853,18 @@ export class JobEngine {
           const srcMeta = sourcesClone.find((s) => s.id === t.sourceId);
           const pageMeta = srcMeta?.pages?.find((p) => p.page === t.page);
           const cached = await this.store.loadVlmPage(courseId, t.sourceId, t.page);
-          // Reuse clean v2-strict-ocr cache even after a page is later promoted lec -> ex
-          const cacheHit =
-            cached &&
-            (cached.inputHash === hashFor(t) ||
-              (!t.isAnswerKey && cached.inputHash === hashForTag(t, 'lec')));
-          if (cacheHit) {
+          // Unified cache validity: reuses bridge-provided VLM caches & clean v2-strict-ocr lec caches
+          const cacheHit = Boolean(
+            srcMeta &&
+            isVlmPageArtifactValid({
+              artifact: cached,
+              source: srcMeta,
+              page: t.page,
+              isExercisePage: pageMeta?.isExercisePage,
+              targetModel: vlmProvider.modelName,
+            }),
+          );
+          if (cacheHit && cached) {
             cachedCount++;
             vlmArtifactByKey.set(pageKey, cached);
             vlmVerifiedPages.add(pageKey);
@@ -1143,6 +1140,7 @@ export class JobEngine {
         type ExercisePlan = {
           kind: 'exercise';
           chapter: Chapter;
+          batchSize: number;
           batches: ExerciseBatchSpec[];
           batchHashes: string[];
           cachedBatches: Map<number, ExerciseBatchArtifact>;
@@ -1159,82 +1157,53 @@ export class JobEngine {
             const pdfSegs = ch.pdfSegmentIds
               .map((id) => segMap.get(id))
               .filter((s): s is Segment => Boolean(s));
-            const batches = splitExercisePagesIntoBatches({
-              chapter: ch,
-              pdfSegments: pdfSegs,
-              batchSize: exerciseBatchSize,
-            });
-            const batchHashes = batches.map((batch) =>
-              computeExerciseBatchInputHash({
-                chapter: ch,
-                batch,
-                providerModel: sharedLlm.modelName,
-                pureTextMode,
-                vlmVerifiedPages,
-                solveMode: effectiveSolveMode,
-              }),
-            );
-            const chapterInputHash = computeExerciseChapterInputHash(
-              exerciseBatchSize,
-              batchHashes,
-            );
-            const cachedBatches = new Map<number, ExerciseBatchArtifact>();
-            for (let i = 0; i < batches.length; i++) {
-              const b = batches[i]!;
-              const cached = await this.store.loadExerciseBatch(courseId, ch.id, b.batchIndex);
-              if (cached && cached.inputHash === batchHashes[i]) {
-                cachedBatches.set(b.batchIndex, cached);
-              }
-            }
             const [exN, exQ] = await Promise.all([
               this.store.loadChapterNotes(courseId, ch.id),
               this.store.loadChapterQuestions(courseId, ch.id),
             ]);
-            let fullyCached =
-              cachedBatches.size === batches.length &&
-              exN?.inputHash === chapterInputHash &&
-              exQ?.inputHash === chapterInputHash;
-
-            // Zero-rerun compatibility: when mode is 'auto' and an answer_key was appended later,
-            // do NOT invalidate previously completed v0.2.2 solve_all exercise chapters!
-            if (
-              !fullyCached &&
-              requestedSolveMode === 'auto' &&
-              effectiveSolveMode === 'extract_only' &&
-              exN &&
-              exQ
-            ) {
-              const legacyBatchHashes = batches.map((batch) =>
-                computeExerciseBatchInputHash({
-                  chapter: ch,
-                  batch,
-                  providerModel: sharedLlm.modelName,
-                  pureTextMode,
-                  vlmVerifiedPages,
-                  solveMode: 'solve_all',
-                }),
-              );
-              const legacyChapterHash = computeExerciseChapterInputHash(
-                exerciseBatchSize,
-                legacyBatchHashes,
-              );
-              if (exN.inputHash === legacyChapterHash && exQ.inputHash === legacyChapterHash) {
-                fullyCached = true;
-              }
+            const chBatchSize = resolveEffectiveExerciseBatchSize(
+              options.exerciseBatchSize,
+              course,
+              exN,
+            );
+            const batches = splitExercisePagesIntoBatches({
+              chapter: ch,
+              pdfSegments: pdfSegs,
+              batchSize: chBatchSize,
+            });
+            const storedBatches = new Map<number, ExerciseBatchArtifact>();
+            for (const b of batches) {
+              const stored = await this.store.loadExerciseBatch(courseId, ch.id, b.batchIndex);
+              if (stored) storedBatches.set(b.batchIndex, stored);
             }
+            const evalRes = evaluateExerciseChapterCache({
+              chapter: ch,
+              batches,
+              batchSize: chBatchSize,
+              storedBatches,
+              notes: exN,
+              questionsArtifact: exQ,
+              pureTextMode,
+              vlmVerifiedPages,
+              effectiveSolveMode,
+              requestedSolveMode,
+              targetModel: sharedLlm.modelName,
+              isDemo: course.isDemo,
+            });
 
             const units = Math.max(1, batches.length);
             totalWorkUnits += units;
-            preCachedUnits += fullyCached ? units : cachedBatches.size;
+            preCachedUnits += evalRes.fullyCached ? units : evalRes.validBatches.size;
 
             plans.set(ch.id, {
               kind: 'exercise',
               chapter: ch,
+              batchSize: chBatchSize,
               batches,
-              batchHashes,
-              cachedBatches,
-              chapterInputHash,
-              fullyCached,
+              batchHashes: evalRes.targetBatchHashes,
+              cachedBatches: evalRes.validBatches,
+              chapterInputHash: evalRes.targetChapterInputHash,
+              fullyCached: evalRes.fullyCached,
             });
           } else {
             const segs = [...ch.pdfSegmentIds, ...ch.transcriptSegmentIds]
@@ -1251,7 +1220,16 @@ export class JobEngine {
               this.store.loadChapterNotes(courseId, ch.id),
               this.store.loadChapterQuestions(courseId, ch.id),
             ]);
-            const cached = exN?.inputHash === inputHash && exQ?.inputHash === inputHash;
+            const cached = isLectureChapterCacheValid({
+              chapter: ch,
+              segments: segs,
+              notes: exN,
+              questionsArtifact: exQ,
+              pureTextMode,
+              vlmVerifiedPages,
+              targetModel: sharedLlm.modelName,
+              isDemo: course.isDemo,
+            });
             totalWorkUnits += 1;
             if (cached) preCachedUnits += 1;
             plans.set(ch.id, { kind: 'lecture', chapter: ch, inputHash, cached });
@@ -1408,17 +1386,29 @@ export class JobEngine {
           }
 
           if (completedBatches.length > 0 || plan.batches.length === 0) {
+            const orderedCompleted = [...completedBatches].sort(
+              (a, b) => a.batchIndex - b.batchIndex,
+            );
+            const actualChapterHash =
+              failedBatchIndices.length === 0 &&
+              orderedCompleted.length === plan.batches.length &&
+              plan.batches.length > 0
+                ? computeExerciseChapterInputHash(
+                    plan.batchSize,
+                    orderedCompleted.map((b) => b.inputHash),
+                  )
+                : plan.chapterInputHash;
             const finalChapterHash =
               failedBatchIndices.length > 0
                 ? `${plan.chapterInputHash}:partial`
-                : plan.chapterInputHash;
+                : actualChapterHash;
             const assembled = assembleExerciseChapter({
               courseId,
               chapter: ch,
               batches: completedBatches,
               totalBatches: plan.batches.length,
               failedBatchIndices,
-              batchSize: exerciseBatchSize,
+              batchSize: plan.batchSize,
               chapterInputHash: finalChapterHash,
               hashModel: sharedLlm.modelName,
               solveMode: effectiveSolveMode,

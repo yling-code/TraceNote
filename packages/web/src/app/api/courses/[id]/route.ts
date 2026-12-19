@@ -1,5 +1,9 @@
 import { NextResponse } from 'next/server';
-import type { MoreQuestionsFocus, SourceModeUpdateInput } from '@course-notes/core';
+import {
+  ValidationError,
+  type MoreQuestionsFocus,
+  type SourceModeUpdateInput,
+} from '@course-notes/core';
 import {
   ExerciseSolveModeSchema,
   parsePageRanges,
@@ -149,14 +153,23 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
       if (!Array.isArray(b.updates) || !b.updates.length) {
         return NextResponse.json({ error: '缺少来源习题模式配置 updates' }, { status: 400 });
       }
-      const updates: SourceModeUpdateInput[] = b.updates.map((u) => ({
-        sourceId: String(u.sourceId ?? '').trim(),
-        contentMode: u.contentMode,
-        exercisePageRanges:
-          typeof u.exercisePageRanges === 'string'
-            ? parsePageRanges(u.exercisePageRanges)
-            : u.exercisePageRanges,
-      }));
+      const updates: SourceModeUpdateInput[] = b.updates.map((u) => {
+        let exercisePageRanges: SourceModeUpdateInput['exercisePageRanges'];
+        if (typeof u.exercisePageRanges === 'string') {
+          try {
+            exercisePageRanges = parsePageRanges(u.exercisePageRanges);
+          } catch (err) {
+            throw new ValidationError(err instanceof Error ? err.message : '无效页码区间格式');
+          }
+        } else {
+          exercisePageRanges = u.exercisePageRanges;
+        }
+        return {
+          sourceId: String(u.sourceId ?? '').trim(),
+          contentMode: u.contentMode,
+          exercisePageRanges,
+        };
+      });
       return NextResponse.json(
         await svc.updateCourseSourceModes(id, updates, {
           allowRechapterize: b.allowRechapterize,

@@ -2,6 +2,27 @@
 
 本文件记录 **溯记 · TraceNote** 每个发布版本的核心新增功能与体验修复；GitHub Releases 发版流程会自动截取对应版本的更新说明并展示在发布页顶部。
 
+## v0.5.0
+
+### 核心能力升级：零 API 订阅生态（Agent 原生 CLI 桥接 + 网页轻量桥接）
+- **Core 桥接引擎（`agent-bridge` + 统一缓存有效性模块）**：
+  - 新增 4 类标准化零 API 任务协议：`vlm_page:<sourceId>:<page>`（扫描页 OCR，100% 互通 API VLM 缓存）、`lecture_chapter:<chapterId>`（讲义章三层笔记+练习题）、`exercise_batch:<chapterId>:b<N>`（习题章双模式分批拆题，集齐自动组装汇总）、`question_solve:<questionId>[:diagram_only]`（单题按需求解或无损补画解析图）；
+  - 课程服务新增 `listBridgeTasks` / `exportBridgeTask`（支持 `pdftoppm` 页面渲染 PNG 供多模态 Agent 看图，无 `pdftoppm` 优雅降级）/ `importBridgeResult` / `finalizeBridgeCourse` 四个高内聚方法，**零新增生产依赖**，100% 向后兼容既有 `data/`、`mastery.jsonl` 与 `question-overrides.json`；
+  - **超长章与高密度习题页上下文预算自动分片**：超出预算自动拆分 `:p<k>/<N>` 子分片并在最后一片导入时自动无损合并，避免外部模型输出截断或漏题；
+  - **桥接与付费 API 缓存统一互通**：桥接产物写入规范哈希身份（`bridge`），日后配置真实 LLM/VLM API Key 续跑时自动识别并跳过已完成章节，零重复扣费、绝不覆盖已校对产物。
+- **Agent 原生 CLI 子命令 + 通用技能书（`docs/AGENT_SKILL.md`）**：
+  - CLI 新增 `course-notes ingest`（免费离线导入 PDF / 逐字稿 / 配套答案册并持久化 `--exercise-batch-pages`）与 `course-notes bridge <list|export|import|finalize>`（支持 `--file -` 标准输入导入、`--render-png`、`--snapshot`、`--mode`、`--force` 与结构化 `--json` 输出）；
+  - 新增 `docs/AGENT_SKILL.md` 标准操作指南，Antigravity / Claude Code / Codex CLI / Cursor / Windsurf / Kimi CLI 等任意本地订阅 Coding Agent 读完即可 100% 合规、零 API Key 完成整本书解析入库、答案册回填与 Anki/Excel 导出。
+- **网页端「零 API 订阅模式」面板与单章 / 单题复制粘贴弹窗**：
+  - 课程「构建」Tab 新增「零 API 订阅模式」双路径面板（未配 API Key 时自动展开）：左侧一键复制发给本地订阅 Agent 的整书执行指令，右侧面向网页版 AI（ChatGPT / Gemini / Claude / DeepSeek）提供单章/分批提示词一键复制与粘贴导入弹窗；
+  - 刷题卡片内新增「用网页 AI 求解 / 补画解析图」入口（支持 `solve` 与 `diagram_only` 切换），导入后立即同步渲染 KaTeX 公式与 SVG/Mermaid 示意图，全程绝不暴露本机路径并严格遵守 `COURSE_NOTES_READONLY_DEMO=1` 只读演示边界。
+
+### 安全与可靠性加固（双模型交叉终审全部清零）
+- **权威答案与覆盖保护**：`question_solve` 的 `solve` 模式默认拒绝覆盖已有 `official`（官方答案册）或 `user_edited`（用户手改）答案（需显式 `force`）；`diagram_only` 纳入任务标识与模式一致性校验，绝不误改既有答案文字。
+- **输入快照指纹与多文件事务回滚**：`exportBridgeTask` 返回 `snapshotHash`，导入比对防止过期提示词覆盖新 OCR 结果；所有多文件写入均采用两阶段提交 + 异常自动回滚，杜绝半残状态；清空扫描页手动补录时自动认领已有有效 VLM 缓存。
+- **高严格度 JSON / 公式 / 引用 / 图示校验**：支持剥离 `<think>` 推理块、按任务 Schema 多候选精准匹配、完整 LaTeX 命令表无损修复（如 `\boldsymbol` / `\tfrac` / `\rightleftharpoons` 且保护合法 `\n` 转义往返）与 JSON 截断字段精准定位；强拦截空壳笔记/空批次、强制显式 `answerInferred`、逐条校验 `refs` 白名单与 `supplements` 逐字稿限定、严格校验 SVG 白名单与 Mermaid 语法，并对超上限讲义数组输出明确告警。
+- **路径安全、竞态与 Web 防护**：核心层与 CLI 统一基于 `realpath` + `path.relative` 白名单防护 `--out` / `--out-dir`（默认 `wx` 防静默覆盖与符号链接，禁止写入 `data/` 内部状态文件）；Web 未知错误统一脱敏 500 零泄露本机路径，`GET /bridge/tasks` 补齐 Host 回环与同源防 DNS Rebinding 保护；修复课程锁释放前在途心跳竞态，讲义新题升级内容派生稳定 ID 并按 `dedupeHash` 防错题/覆盖错位，弹窗补齐草稿按任务隔离、定时器清理与 `AbortController` 取消保护。
+
 ## v0.4.0
 
 ### 核心能力升级

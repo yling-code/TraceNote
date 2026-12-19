@@ -106,6 +106,7 @@ export function EstimateCard({
   onStartBackfill,
   onBuildAddedChapters,
   onReconfigureSources,
+  onOpenChapterBridge,
   showOpenLink,
 }: {
   estimate: CostEstimate;
@@ -132,6 +133,7 @@ export function EstimateCard({
       exercisePageRanges: PageRange[];
     }>,
   ) => Promise<void>;
+  onOpenChapterBridge?: (chapterId: string, solveMode?: ExerciseSolveMode) => void;
   showOpenLink?: boolean;
 }) {
   const pdfSources = useMemo(
@@ -749,6 +751,21 @@ export function EstimateCard({
                             </div>
 
                             <div className="row" style={{ gap: 5, flexShrink: 0 }}>
+                              {!isReady && onOpenChapterBridge && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  style={{ height: 22, padding: '0 7px', fontSize: 11.5 }}
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    onOpenChapterBridge(ch.id, exerciseSolveMode);
+                                  }}
+                                  data-testid={`chapter-row-bridge-btn-${ch.id}`}
+                                >
+                                  手动桥接
+                                </button>
+                              )}
                               {ch.kind === 'exercise' ? (
                                 <span className="tag tag-brand">习题</span>
                               ) : (

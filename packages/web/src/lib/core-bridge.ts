@@ -172,6 +172,70 @@ export function assertSameOriginRequest(
 }
 
 /**
+ * Read-request Host / cross-origin guard for sensitive local read endpoints such as
+ * `GET /api/courses/[id]/bridge/tasks` (mitigates DNS rebinding & cross-site reads).
+ */
+export function assertSafeReadRequest(req: Request): NextResponse | null {
+  const effectiveHost = extractEffectiveHost(req);
+  if (!effectiveHost || /\s/.test(effectiveHost)) {
+    return NextResponse.json(
+      { error: '无效的 Host 请求头。', code: 'FORBIDDEN_HOST' },
+      { status: 403 },
+    );
+  }
+
+  const isLoopbackManaged =
+    process.env.TRACENOTE_PORTABLE?.trim() === '1' ||
+    process.env.TRACENOTE_LOCAL_LAUNCHER?.trim() === '1';
+  if (isLoopbackManaged && process.env.TRACENOTE_ALLOW_REMOTE_HOST?.trim() !== '1') {
+    const hostname = extractHostname(effectiveHost);
+    if (!LOCAL_HOSTS.has(hostname)) {
+      return NextResponse.json(
+        { error: '仅允许本机回环地址访问桥接接口。', code: 'FORBIDDEN_HOST' },
+        { status: 403 },
+      );
+    }
+  }
+
+  const secFetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return NextResponse.json(
+      {
+        error: '拒绝跨站读取请求（Sec-Fetch-Site 必须为 same-origin）。',
+        code: 'FORBIDDEN_ORIGIN',
+      },
+      { status: 403 },
+    );
+  }
+
+  const originHeader = req.headers.get('origin')?.trim();
+  if (originHeader) {
+    let originUrl: URL;
+    try {
+      originUrl = new URL(originHeader);
+    } catch {
+      return NextResponse.json(
+        { error: '无效的 Origin 请求头。', code: 'FORBIDDEN_ORIGIN' },
+        { status: 403 },
+      );
+    }
+    const originNorm = normalizeHostForProtocol(originUrl.host, originUrl.protocol);
+    const targetNorm = normalizeHostForProtocol(effectiveHost, originUrl.protocol);
+    if (
+      (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') ||
+      originNorm !== targetNorm
+    ) {
+      return NextResponse.json(
+        { error: '拒绝跨源读取请求（Origin 与当前 Host 不匹配）。', code: 'FORBIDDEN_ORIGIN' },
+        { status: 403 },
+      );
+    }
+  }
+
+  return null;
+}
+
+/**
  * Unified mutation guard: checks read-only demo mode FIRST (403 READONLY_DEMO),
  * then validates same-origin CSRF/Host/Content-Type invariants.
  */
@@ -282,6 +346,17 @@ export function jsonError(err: unknown, fallback = 500): NextResponse {
   if (err instanceof CourseNotesError) {
     return NextResponse.json({ error: err.message, code: err.code }, { status: err.statusCode });
   }
-  const msg = err instanceof Error ? err.message : String(err);
-  return NextResponse.json({ error: msg }, { status: fallback });
+  if (err instanceof SyntaxError) {
+    return NextResponse.json(
+      { error: '无效的 JSON 请求体。', code: 'VALIDATION_ERROR' },
+      { status: 400 },
+    );
+  }
+  // Never leak raw host filesystem paths, stack traces, or internal Zod/FS details to clients (C-P2-1)
+  console.error('[TraceNote API Error]', err);
+  const status = fallback >= 500 ? fallback : 500;
+  return NextResponse.json(
+    { error: '服务内部错误，请查看服务端日志。', code: 'INTERNAL_ERROR' },
+    { status },
+  );
 }

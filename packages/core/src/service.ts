@@ -11,6 +11,20 @@ import {
 import { parsePdfFile } from './parsers/pdf-parser.js';
 import { checkPdftoppmAvailable } from './parsers/pdf-vlm.js';
 import { parseTextContent } from './parsers/text-parser.js';
+import {
+  exportBridgeTask as runExportBridgeTask,
+  finalizeBridgeCourse as runFinalizeBridgeCourse,
+  importBridgeResult as runImportBridgeResult,
+  listBridgeTasks as runListBridgeTasks,
+  type BridgeExportedTask,
+  type BridgeFinalizeResult,
+  type BridgeImportResult,
+  type BridgeTaskListResult,
+  type ExportBridgeTaskOptions,
+  type FinalizeBridgeCourseOptions,
+  type ImportBridgeResultInput,
+  type ListBridgeTasksOptions,
+} from './pipeline/agent-bridge.js';
 import { alignChaptersWithTranscripts } from './pipeline/aligner.js';
 import {
   buildAnkiCards,
@@ -18,16 +32,16 @@ import {
   exportCardsToExcelCsv,
   exportCardsToExcelXlsx,
 } from './pipeline/anki-builder.js';
-import { computeChapterInputHash } from './pipeline/chapter-generator.js';
+import {
+  evaluateExerciseChapterCache,
+  isLectureChapterCacheValid,
+  isVlmPageArtifactValid,
+  resolveEffectiveExerciseBatchSize,
+} from './pipeline/cache-validity.js';
 import { chapterizeCourse } from './pipeline/chapterer.js';
 import { estimateCourseCost, type EstimateOptions } from './pipeline/estimator.js';
 import { classifySourceExercisePages } from './pipeline/exercise-detector.js';
-import {
-  computeExerciseBatchInputHash,
-  computeExerciseChapterInputHash,
-  normalizeExerciseBatchSize,
-  splitExercisePagesIntoBatches,
-} from './pipeline/exercise-extractor.js';
+import { splitExercisePagesIntoBatches } from './pipeline/exercise-extractor.js';
 import { deduplicateQuestions } from './pipeline/question-deduper.js';
 import {
   generateMoreChapterQuestions,
@@ -821,8 +835,13 @@ export class CourseNotesService {
             ? 'ready'
             : 'estimated';
 
+      const persistedBatchSize =
+        input.estimateOptions?.exerciseBatchSize !== undefined
+          ? resolveEffectiveExerciseBatchSize(input.estimateOptions.exerciseBatchSize, course)
+          : course.exerciseBatchSize;
       const preCourse: Course = {
         ...course,
+        ...(persistedBatchSize !== undefined ? { exerciseBatchSize: persistedBatchSize } : {}),
         modality: modalityOf(combinedSources),
         status: nextStatus,
         sources: combinedSources,
@@ -928,40 +947,63 @@ export class CourseNotesService {
       const segByPage = new Map<number, Segment>(
         updatedSegs.filter((s) => s.page !== undefined).map((s) => [s.page!, s]),
       );
-      const updatedPages = (src.pages ?? []).map((p) => {
-        const ov = overrideByKey.get(`${src.id}:${p.page}`);
-        const seg = segByPage.get(p.page);
-        if (ov) {
-          return {
-            ...p,
-            charCount: ov.text.replace(/\s+/g, '').length,
-            ocrStatus: 'manual_override' as const,
-            manualOverride: true,
-            warning: undefined,
-          };
-        }
-        if (p.ocrStatus === 'manual_override' || p.manualOverride) {
-          const baseChars = (seg?.originalText ?? seg?.text ?? '').replace(/\s+/g, '').length;
-          const restoredStatus =
-            !hasVlm && (p.kind === 'scanned' || p.kind === 'formula_dense')
-              ? ('skipped_no_vlm' as const)
-              : ('not_needed' as const);
-          const restoredWarn =
-            !hasVlm && p.kind === 'scanned'
-              ? SCAN_PAGE_WARNING_TEXT
-              : !hasVlm && p.kind === 'formula_dense'
-                ? FORMULA_DENSE_WARNING_TEXT
-                : undefined;
-          return {
-            ...p,
-            charCount: baseChars,
-            ocrStatus: restoredStatus,
-            manualOverride: undefined,
-            warning: restoredWarn,
-          };
-        }
-        return p;
-      });
+      const effectiveVlmModel = resolveEffectiveVlm(config)?.model ?? null;
+      const updatedPages = await Promise.all(
+        (src.pages ?? []).map(async (p) => {
+          const ov = overrideByKey.get(`${src.id}:${p.page}`);
+          const seg = segByPage.get(p.page);
+          if (ov) {
+            return {
+              ...p,
+              charCount: ov.text.replace(/\s+/g, '').length,
+              ocrStatus: 'manual_override' as const,
+              manualOverride: true,
+              warning: undefined,
+            };
+          }
+          if (p.ocrStatus === 'manual_override' || p.manualOverride) {
+            // Reclaim any valid persisted VLM cache (bridge or API) when clearing manual override (D-P2-3)
+            const cachedVlm = await this.store.loadVlmPage(courseId, src.id, p.page);
+            if (
+              cachedVlm &&
+              isVlmPageArtifactValid({
+                artifact: cachedVlm,
+                source: src,
+                page: p.page,
+                isExercisePage: p.isExercisePage,
+                targetModel: effectiveVlmModel,
+              })
+            ) {
+              return {
+                ...p,
+                charCount: cachedVlm.text.replace(/\s+/g, '').length,
+                ocrStatus: 'vlm_done' as const,
+                manualOverride: undefined,
+                warning: undefined,
+              };
+            }
+            const baseChars = (seg?.originalText ?? seg?.text ?? '').replace(/\s+/g, '').length;
+            const restoredStatus =
+              !hasVlm && (p.kind === 'scanned' || p.kind === 'formula_dense')
+                ? ('skipped_no_vlm' as const)
+                : ('not_needed' as const);
+            const restoredWarn =
+              !hasVlm && p.kind === 'scanned'
+                ? SCAN_PAGE_WARNING_TEXT
+                : !hasVlm && p.kind === 'formula_dense'
+                  ? FORMULA_DENSE_WARNING_TEXT
+                  : undefined;
+            return {
+              ...p,
+              charCount: baseChars,
+              ocrStatus: restoredStatus,
+              manualOverride: undefined,
+              warning: restoredWarn,
+            };
+          }
+          return p;
+        }),
+      );
 
       for (const p of updatedPages) {
         if (p.ocrStatus === 'manual_override' || p.manualOverride || p.ocrStatus === 'vlm_done') {
@@ -1091,8 +1133,13 @@ export class CourseNotesService {
         ? course.status
         : 'estimated';
 
+    const persistedBatchSize =
+      options?.exerciseBatchSize !== undefined
+        ? resolveEffectiveExerciseBatchSize(options.exerciseBatchSize, course)
+        : course.exerciseBatchSize;
     const pre: Course = {
       ...course,
+      ...(persistedBatchSize !== undefined ? { exerciseBatchSize: persistedBatchSize } : {}),
       modality: modalityOf(updatedSources),
       status: preservedStatus,
       sources: updatedSources,
@@ -1320,9 +1367,8 @@ export class CourseNotesService {
           return { ...ch, notesStatus: hasReadable ? ('pending' as const) : ('ready' as const) };
         }
 
-        const hashModel = notes.hashModel ?? notes.providerModel;
         if ((ch.kind ?? 'lecture') === 'exercise') {
-          const batchSize = normalizeExerciseBatchSize(notes.exerciseMeta?.batchSize);
+          const batchSize = resolveEffectiveExerciseBatchSize(undefined, course, notes);
           const pdfSegs = ch.pdfSegmentIds
             .map((id) => segMap.get(id))
             .filter((s): s is Segment => Boolean(s));
@@ -1331,34 +1377,45 @@ export class CourseNotesService {
             pdfSegments: pdfSegs,
             batchSize,
           });
-          const batchHashes = batches.map((batch) =>
-            computeExerciseBatchInputHash({
-              chapter: ch,
-              batch,
-              providerModel: hashModel,
-              pureTextMode,
-              vlmVerifiedPages: verifiedPages,
-              solveMode: notes.exerciseMeta?.solveMode,
+          const storedBatches = new Map<
+            number,
+            NonNullable<Awaited<ReturnType<FSStore['loadExerciseBatch']>>>
+          >();
+          await Promise.all(
+            batches.map(async (b) => {
+              const stored = await this.store.loadExerciseBatch(courseId, ch.id, b.batchIndex);
+              if (stored) storedBatches.set(b.batchIndex, stored);
             }),
           );
-          const expectedHash = computeExerciseChapterInputHash(batchSize, batchHashes);
+          const evalRes = evaluateExerciseChapterCache({
+            chapter: ch,
+            batches,
+            batchSize,
+            storedBatches,
+            notes,
+            pureTextMode,
+            vlmVerifiedPages: verifiedPages,
+            effectiveSolveMode: notes.exerciseMeta?.solveMode ?? 'solve_all',
+            requestedSolveMode: 'auto',
+            isDemo: course.isDemo,
+          });
           return {
             ...ch,
-            notesStatus:
-              notes.inputHash === expectedHash ? ('ready' as const) : ('pending' as const),
+            notesStatus: evalRes.fullyCached ? ('ready' as const) : ('pending' as const),
           };
         }
 
-        const expectedHash = computeChapterInputHash({
+        const lectureReady = isLectureChapterCacheValid({
           chapter: ch,
           segments: segs,
-          providerModel: hashModel,
+          notes,
           pureTextMode,
           vlmVerifiedPages: verifiedPages,
+          isDemo: course.isDemo,
         });
         return {
           ...ch,
-          notesStatus: notes.inputHash === expectedHash ? ('ready' as const) : ('pending' as const),
+          notesStatus: lectureReady ? ('ready' as const) : ('pending' as const),
         };
       }),
     );
@@ -2986,6 +3043,64 @@ export class CourseNotesService {
     if (this.readOnly) return Promise.resolve([]);
     return this.jobEngine.resumeInterruptedJobs(opts);
   };
+
+  async listBridgeTasks(
+    courseId: string,
+    options?: ListBridgeTasksOptions,
+  ): Promise<BridgeTaskListResult> {
+    if (this.readOnly && courseId !== DEMO_COURSE_ID) {
+      throw new ReadOnlyDemoError();
+    }
+    return runListBridgeTasks(
+      { store: this.store, configStore: this.configStore },
+      courseId,
+      options,
+    );
+  }
+
+  async exportBridgeTask(
+    courseId: string,
+    taskId: string,
+    options?: ExportBridgeTaskOptions,
+  ): Promise<BridgeExportedTask> {
+    this.assertWritable();
+    return runExportBridgeTask(
+      { store: this.store, configStore: this.configStore },
+      courseId,
+      taskId,
+      options,
+    );
+  }
+
+  async importBridgeResult(
+    courseId: string,
+    taskId: string,
+    input: ImportBridgeResultInput,
+  ): Promise<BridgeImportResult> {
+    this.assertWritable();
+    const res = await runImportBridgeResult(
+      { store: this.store, configStore: this.configStore },
+      courseId,
+      taskId,
+      input,
+    );
+    this.dueCountCache.delete(courseId);
+    return res;
+  }
+
+  async finalizeBridgeCourse(
+    courseId: string,
+    options?: FinalizeBridgeCourseOptions,
+  ): Promise<BridgeFinalizeResult> {
+    this.assertWritable();
+    const res = await runFinalizeBridgeCourse(
+      { store: this.store, configStore: this.configStore },
+      courseId,
+      options,
+    );
+    this.dueCountCache.delete(courseId);
+    return res;
+  }
 
   async exportCourseBundle(
     courseId: string,

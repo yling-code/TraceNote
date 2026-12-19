@@ -59,8 +59,12 @@ function normalizeContentMode(raw: unknown): SourceContentMode | undefined {
 function normalizePageRanges(raw: unknown): PageRange[] | undefined {
   if (raw === undefined || raw === null || raw === '') return undefined;
   if (typeof raw === 'string') {
-    const parsed = parsePageRanges(raw);
-    return parsed.length ? parsed : undefined;
+    try {
+      const parsed = parsePageRanges(raw);
+      return parsed.length ? parsed : undefined;
+    } catch (err) {
+      throw new ValidationError(err instanceof Error ? err.message : '无效页码区间格式');
+    }
   }
   if (Array.isArray(raw)) {
     return raw.length ? (raw as PageRange[]) : undefined;

@@ -13,6 +13,7 @@ import {
   type Source,
 } from '@course-notes/core/shared';
 import { parseCardForDisplay } from '@/components/AnkiPanel';
+import { ZeroApiSubscriptionPanel, buildAgentBridgeCommand } from '@/components/BridgeModals';
 import { adaptSanitizedSvgForTheme, normalizeMermaidCode } from '@/components/DiagramBlock';
 import {
   resolveDefaultExerciseSolveMode,
@@ -940,5 +941,75 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
     expect(tutorHtml).toContain('<code');
     expect(tutorHtml).toContain('katex');
     expect(tutorHtml).not.toContain('katex-error');
+  });
+
+  it('renders ZeroApiSubscriptionPanel expanded by default when unconfigured, collapsed when configured, and hidden in readOnlyDemo/isDemo', () => {
+    const sampleChapters = [
+      {
+        id: 'ch_01',
+        courseId: 'crs_bridge_01',
+        index: 0,
+        title: '第一章 绪论',
+        kind: 'lecture' as const,
+        origin: 'pdf_outline' as const,
+        pdfSegmentIds: ['seg_1'],
+        transcriptSegmentIds: [],
+        warnings: [],
+        notesStatus: 'pending' as const,
+      },
+    ];
+
+    const cmd = buildAgentBridgeCommand('crs_bridge_01');
+    expect(cmd).toContain('docs/AGENT_SKILL.md');
+    expect(cmd).toContain('pnpm cli bridge');
+    expect(cmd).toContain('crs_bridge_01');
+    expect(cmd).toContain('finalize');
+
+    const unconfiguredHtml = renderToStaticMarkup(
+      React.createElement(ZeroApiSubscriptionPanel, {
+        courseId: 'crs_bridge_01',
+        chapters: sampleChapters,
+        capabilitiesMode: 'unconfigured',
+        onOpenChapterBridge: () => undefined,
+      }),
+    );
+    expect(unconfiguredHtml).toContain('没有 API Key？用你的 AI 订阅免费解析');
+    expect(unconfiguredHtml).toContain('aria-expanded="true"');
+    expect(unconfiguredHtml).toContain('crs_bridge_01');
+    expect(unconfiguredHtml).toContain('复制给 Agent');
+    expect(unconfiguredHtml).toContain('手动桥接');
+
+    const configuredHtml = renderToStaticMarkup(
+      React.createElement(ZeroApiSubscriptionPanel, {
+        courseId: 'crs_bridge_01',
+        chapters: sampleChapters,
+        capabilitiesMode: 'text_only',
+        onOpenChapterBridge: () => undefined,
+      }),
+    );
+    expect(configuredHtml).toContain('aria-expanded="false"');
+    expect(configuredHtml).not.toContain('zero-api-panel-body');
+
+    const demoHtml = renderToStaticMarkup(
+      React.createElement(ZeroApiSubscriptionPanel, {
+        courseId: 'crs_bridge_01',
+        chapters: sampleChapters,
+        capabilitiesMode: 'unconfigured',
+        readOnlyDemo: true,
+        onOpenChapterBridge: () => undefined,
+      }),
+    );
+    expect(demoHtml).toBe('');
+
+    const builtinDemoHtml = renderToStaticMarkup(
+      React.createElement(ZeroApiSubscriptionPanel, {
+        courseId: 'crs_demo_calculus',
+        chapters: sampleChapters,
+        capabilitiesMode: 'unconfigured',
+        isDemo: true,
+        onOpenChapterBridge: () => undefined,
+      }),
+    );
+    expect(builtinDemoHtml).toBe('');
   });
 });

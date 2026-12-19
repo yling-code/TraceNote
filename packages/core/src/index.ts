@@ -48,6 +48,7 @@ export {
   sha256File,
   sha256Hex,
   newId,
+  writeFileAtomic,
 } from './storage/fs-store.js';
 export { findWorkspaceRoot, loadRootEnvOnce, resolveDefaultDataDir } from './storage/env.js';
 export { ConfigStore, resolveEffectiveLlm, resolveEffectiveVlm } from './storage/config-store.js';
@@ -95,12 +96,54 @@ export {
   type PageExerciseSignal,
 } from './pipeline/exercise-detector.js';
 export {
+  BRIDGE_HASH_MODEL,
+  computeVlmPageInputHash,
+  evaluateExerciseChapterCache,
+  isBridgeProvidedArtifact,
+  isLectureChapterCacheValid,
+  isVlmPageArtifactValid,
+  resolveEffectiveExerciseBatchSize,
+  type ExerciseChapterCacheEvaluation,
+} from './pipeline/cache-validity.js';
+export {
+  BRIDGE_EXERCISE_BATCH_CHAR_BUDGET,
+  BRIDGE_EXERCISE_CONCISE_THRESHOLD,
+  BRIDGE_LECTURE_CHAR_BUDGET,
+  DEFAULT_BRIDGE_PROVIDER_LABEL,
+  assertSafeBridgeTargetPath,
+  canonicalizePathWithAncestors,
+  exportBridgeTask,
+  finalizeBridgeCourse,
+  importBridgeResult,
+  isPathSameOrInside,
+  listBridgeTasks,
+  parseBridgeTaskId,
+  type BridgeBudgetSplitItem,
+  type BridgeContextBudget,
+  type BridgeEngineDeps,
+  type BridgeExportedTask,
+  type BridgeFinalizeResult,
+  type BridgeImportResult,
+  type BridgeTaskItem,
+  type BridgeTaskListResult,
+  type BridgeTaskSummary,
+  type ExportBridgeTaskOptions,
+  type FinalizeBridgeCourseOptions,
+  type ImportBridgeResultInput,
+  type ListBridgeTasksOptions,
+  type ParsedBridgeTaskId,
+} from './pipeline/agent-bridge.js';
+export {
+  EXERCISE_EXTRACT_ONLY_SYSTEM_PROMPT,
   EXERCISE_MULTIPAGE_SATURATION_ANSWERS,
   EXERCISE_MULTIPAGE_SATURATION_QUESTIONS,
+  EXERCISE_SYSTEM_PROMPT,
   assembleExerciseChapter,
+  buildExerciseBatchPrompt,
   computeExerciseBatchInputHash,
   computeExerciseChapterInputHash,
   extractExerciseBatch,
+  materializeExerciseBatchOutput,
   normalizeExerciseBatchSize,
   resolveEffectiveExerciseSolveMode,
   splitDenseExercisePageText,
@@ -110,6 +153,7 @@ export {
   type ExerciseProgressReporter,
   type ExerciseSubPageCache,
   type ExerciseSubPageCacheEntry,
+  type ParsedExerciseBatchPayload,
 } from './pipeline/exercise-extractor.js';
 export {
   buildOutlineChapterMap,
@@ -127,7 +171,12 @@ export {
   type ParsedProblemNumber,
 } from './pipeline/answer-key-extractor.js';
 export {
+  DIAGRAM_ONLY_SYSTEM_PROMPT,
+  TEXT_SOLVE_SYSTEM_PROMPT,
+  buildDiagramOnlyPrompt,
+  buildQuestionPromptBody,
   extractExplicitPlainTextAnswer,
+  extractValidatedDiagram,
   solveSingleQuestion,
   type PdfPageRenderTarget,
   type QuestionSolveMode,
@@ -173,7 +222,11 @@ export {
   type GenerateMoreQuestionsResult,
   type MoreQuestionsFocus,
 } from './pipeline/question-generator.js';
-export { hydrateSegmentText, type HydratedSegmentResult } from './pipeline/segment-hydrator.js';
+export {
+  detectSuspiciousVlmSolving,
+  hydrateSegmentText,
+  type HydratedSegmentResult,
+} from './pipeline/segment-hydrator.js';
 export { alignChaptersWithTranscripts } from './pipeline/aligner.js';
 export {
   estimateCourseCost,
@@ -186,6 +239,8 @@ export {
   validateSupplements,
 } from './pipeline/citation-validator.js';
 export {
+  LECTURE_CHAPTER_SYSTEM_PROMPT,
+  buildLectureChapterUserPrompt,
   computeChapterInputHash,
   generateChapterArtifacts,
   materializeChapterOutput,

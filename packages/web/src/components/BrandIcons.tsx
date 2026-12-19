@@ -268,6 +268,28 @@ export function IconArchive() {
   );
 }
 
+export function IconCopy() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <rect
+        x="6.2"
+        y="6.2"
+        width="8.8"
+        height="8.8"
+        rx="1.5"
+        stroke="currentColor"
+        strokeWidth="1.4"
+      />
+      <path
+        d="M4.2 11.6H3.6A1.4 1.4 0 0 1 2.2 10.2V3.6A1.4 1.4 0 0 1 3.6 2.2h6.6A1.4 1.4 0 0 1 11.6 3.6v.6"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 export function ThemeToggleButton() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
 

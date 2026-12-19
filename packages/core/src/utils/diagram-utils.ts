@@ -476,6 +476,244 @@ export function sanitizeDiagramSvg(rawSvg: string): string | null {
   return output;
 }
 
+const MAX_MERMAID_BYTES = 50_000;
+
+const FLOWCHART_HEADER_RE = /^(?:flowchart|graph)\s+(?:TD|TB|BT|RL|LR)\s*;?$/i;
+const OTHER_MERMAID_HEADER_RE =
+  /^(?:sequenceDiagram|stateDiagram(?:-v2)?|classDiagram(?:-v2)?|erDiagram|gantt|mindmap|timeline|journey|quadrantChart|requirementDiagram|xychart-beta|sankey-beta|block-beta|architecture-beta|packet-beta|kanban|C4Context|C4Container|C4Component|C4Dynamic|C4Deployment|pie(?:\s+showData)?(?:\s+title\s+.+)?|gitGraph(?:\s+\S.*)?)\s*;?$/;
+
+const FLOWCHART_EDGE_RE = /(?:<-->|o--o|x--x|-\.->|-\.-|==>|===|~~~|-->|---|--[^>]*-->|--[^>]*---)/;
+const FLOWCHART_NODE_DECL_RE = /(?:^|[\s;])[A-Za-z0-9_.-]+\s*(?:\[|\(|\{|>(?=[^>\n]+\]))/;
+
+function checkLineBalancedDelimiters(line: string, isFlowchart: boolean): string | null {
+  const stack: string[] = [];
+  let inDoubleQuote = false;
+  let escaped = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (inDoubleQuote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inDoubleQuote = true;
+      continue;
+    }
+
+    // Flowchart asymmetric flag node: `id>label]`
+    if (
+      isFlowchart &&
+      ch === '>' &&
+      i > 0 &&
+      /[A-Za-z0-9_]/.test(line[i - 1]!) &&
+      line[i - 1] !== '-' &&
+      line[i - 1] !== '=' &&
+      line.indexOf(']', i + 1) !== -1
+    ) {
+      stack.push('[');
+      continue;
+    }
+
+    if (ch === '[' || ch === '(' || ch === '{') {
+      stack.push(ch);
+    } else if (ch === ']' || ch === ')' || ch === '}') {
+      const expected = ch === ']' ? '[' : ch === ')' ? '(' : '{';
+      if (stack.length === 0 || stack[stack.length - 1] !== expected) {
+        return `括号不匹配（意外的 "${ch}"）`;
+      }
+      stack.pop();
+    }
+  }
+
+  if (inDoubleQuote) return '存在未闭合的双引号 "';
+  if (stack.length > 0) {
+    return `存在未闭合的括号 "${stack[stack.length - 1]}"`;
+  }
+  return null;
+}
+
+/**
+ * Validate Mermaid diagram syntax without requiring browser DOM / external runtime dependencies.
+ * Rejects empty/malformed/non-Mermaid gibberish, unsafe HTML/script tags, invalid headers,
+ * unbalanced blocks/brackets/quotes, and empty diagram bodies.
+ */
+export function validateMermaidSyntax(
+  rawCode: string,
+): { ok: true; code: string } | { ok: false; error: string } {
+  if (typeof rawCode !== 'string') {
+    return { ok: false, error: 'Mermaid 代码必须为字符串' };
+  }
+  let code = rawCode.trim();
+  if (/^```(?:mermaid)?\s*\r?\n/i.test(code) && /\r?\n```\s*$/.test(code)) {
+    code = code
+      .replace(/^```(?:mermaid)?\s*\r?\n/i, '')
+      .replace(/\r?\n```\s*$/, '')
+      .trim();
+  }
+  if (!code) {
+    return { ok: false, error: 'Mermaid 示意图代码不能为空' };
+  }
+  if (code.length > MAX_MERMAID_BYTES) {
+    return { ok: false, error: `Mermaid 代码超出长度上限（${MAX_MERMAID_BYTES} 字符）` };
+  }
+  if (
+    /<(?:script|iframe|object|embed|foreignobject)\b/i.test(code) ||
+    /\bon[a-z]+\s*=/i.test(code) ||
+    /javascript\s*:/i.test(code)
+  ) {
+    return { ok: false, error: 'Mermaid 代码包含不安全脚本或事件属性' };
+  }
+
+  const rawLines = code.replace(/\r\n?/g, '\n').split('\n');
+  let cursor = 0;
+
+  // Optional YAML frontmatter (`--- ... ---`)
+  if (rawLines[cursor]?.trim() === '---') {
+    let endIdx = -1;
+    for (let i = cursor + 1; i < rawLines.length; i++) {
+      if (rawLines[i]!.trim() === '---') {
+        endIdx = i;
+        break;
+      }
+    }
+    if (endIdx === -1) {
+      return { ok: false, error: 'Mermaid YAML Frontmatter 缺少闭合 ---' };
+    }
+    cursor = endIdx + 1;
+  }
+
+  // Skip leading blank lines and %% comments / %%{init:...}%% directives
+  while (cursor < rawLines.length) {
+    const trimmed = rawLines[cursor]!.trim();
+    if (!trimmed || trimmed.startsWith('%%')) {
+      cursor++;
+      continue;
+    }
+    break;
+  }
+
+  const headerLine = rawLines[cursor]?.trim() ?? '';
+  if (!headerLine) {
+    return { ok: false, error: 'Mermaid 代码缺少有效的图表声明与内容' };
+  }
+
+  const isFlowchart = FLOWCHART_HEADER_RE.test(headerLine);
+  const isOtherValid = !isFlowchart && OTHER_MERMAID_HEADER_RE.test(headerLine);
+  if (!isFlowchart && !isOtherValid) {
+    return {
+      ok: false,
+      error: `Mermaid 首行图表类型非法（"${headerLine.slice(0, 40)}"），请使用 flowchart TD/LR、stateDiagram-v2、sequenceDiagram、classDiagram 等标准声明`,
+    };
+  }
+
+  const bodyLines = rawLines
+    .slice(cursor + 1)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('%%'));
+
+  if (bodyLines.length === 0) {
+    return { ok: false, error: 'Mermaid 图表主体为空，至少需要包含节点或关系语句' };
+  }
+
+  const isSequence = headerLine.startsWith('sequenceDiagram');
+  const isState = headerLine.startsWith('stateDiagram');
+
+  let blockDepth = 0;
+  let braceDepth = 0;
+  let hasSubstantiveFlowStatement = false;
+  let hasSubstantiveSequenceStatement = false;
+  let hasSubstantiveStateStatement = false;
+
+  for (let i = 0; i < bodyLines.length; i++) {
+    const line = bodyLines[i]!;
+    if (isFlowchart) {
+      if (/^subgraph\b/i.test(line)) {
+        blockDepth++;
+        continue;
+      }
+      if (/^end\s*;?$/i.test(line)) {
+        blockDepth--;
+        if (blockDepth < 0) {
+          return { ok: false, error: `Mermaid 第 ${i + 2} 行出现多余的 end` };
+        }
+        continue;
+      }
+      const delimErr = checkLineBalancedDelimiters(line, true);
+      if (delimErr) {
+        return { ok: false, error: `Mermaid 第 ${i + 2} 行语法错误：${delimErr}` };
+      }
+      if (
+        FLOWCHART_EDGE_RE.test(line) ||
+        FLOWCHART_NODE_DECL_RE.test(line) ||
+        /^(?:direction|class|style|classDef|linkStyle|click)\b/i.test(line)
+      ) {
+        if (FLOWCHART_EDGE_RE.test(line) || FLOWCHART_NODE_DECL_RE.test(line)) {
+          hasSubstantiveFlowStatement = true;
+        }
+      } else {
+        return {
+          ok: false,
+          error: `Mermaid 第 ${i + 2} 行不是合法的流程图语句（"${line.slice(0, 40)}"）`,
+        };
+      }
+    } else if (isSequence) {
+      if (/^(?:loop|alt|opt|par|critical|break|rect|box)\b/i.test(line)) {
+        blockDepth++;
+      } else if (/^end\s*;?$/i.test(line)) {
+        blockDepth--;
+        if (blockDepth < 0) {
+          return { ok: false, error: `Mermaid 时序图第 ${i + 2} 行出现多余的 end` };
+        }
+      }
+      if (
+        /(?:->>|-->>|->|-->|-x|--x|-\)|--\))/.test(line) ||
+        /^(?:participant|actor|Note|activate|deactivate|autonumber|title)\b/i.test(line)
+      ) {
+        hasSubstantiveSequenceStatement = true;
+      }
+    } else if (isState) {
+      for (const ch of line) {
+        if (ch === '{') braceDepth++;
+        else if (ch === '}') {
+          braceDepth--;
+          if (braceDepth < 0) {
+            return { ok: false, error: `Mermaid 状态图第 ${i + 2} 行出现多余的 "}"` };
+          }
+        }
+      }
+      if (/-->/.test(line) || /^(?:state|note|direction)\b/i.test(line) || /:/.test(line)) {
+        hasSubstantiveStateStatement = true;
+      }
+    }
+  }
+
+  if (blockDepth !== 0) {
+    return { ok: false, error: 'Mermaid 代码存在未闭合的 subgraph / 块语句（缺少 end）' };
+  }
+  if (braceDepth !== 0) {
+    return { ok: false, error: 'Mermaid 状态图存在未闭合的大括号 "{"' };
+  }
+  if (isFlowchart && !hasSubstantiveFlowStatement) {
+    return { ok: false, error: 'Mermaid 流程图缺少合法节点或连线语句（如 A[起点] --> B[终点]）' };
+  }
+  if (isSequence && !hasSubstantiveSequenceStatement) {
+    return { ok: false, error: 'Mermaid 时序图缺少参与者或消息语句（如 A->>B: 请求）' };
+  }
+  if (isState && !hasSubstantiveStateStatement) {
+    return { ok: false, error: 'Mermaid 状态图缺少状态转移或定义语句（如 [*] --> S1）' };
+  }
+
+  return { ok: true, code };
+}
+
 /**
  * Derive normalized answerStatus for backward compatibility with v0.1/v0.2 questions
  * that did not explicitly store `answerStatus`.
