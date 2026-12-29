@@ -23,6 +23,7 @@ const VALID_KINDS = new Set<string>([
   'lecture_chapter',
   'exercise_batch',
   'question_solve',
+  'question_variant',
 ]);
 const VALID_SOLVE_MODES = new Set<string>(['auto', 'extract_only', 'solve_all']);
 const VALID_QUESTION_MODES = new Set<string>(['solve', 'diagram_only']);
@@ -36,7 +37,7 @@ function parseKinds(rawList: string[]): BridgeTaskKind[] | NextResponse | undefi
       if (!VALID_KINDS.has(k)) {
         return NextResponse.json(
           {
-            error: `无效任务类型 kind："${k}"（允许值：vlm_page | lecture_chapter | exercise_batch | question_solve）`,
+            error: `无效任务类型 kind："${k}"（允许值：vlm_page | lecture_chapter | exercise_batch | question_solve | question_variant）`,
             code: 'VALIDATION_ERROR',
           },
           { status: 400 },

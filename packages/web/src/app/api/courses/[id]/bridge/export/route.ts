@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import type { QuestionVariantCount } from '@course-notes/core';
 import {
   CHAPTER_LIMITS,
   type BridgeQuestionSolveMode,
@@ -26,6 +27,7 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
       taskId?: unknown;
       solveMode?: unknown;
       questionMode?: unknown;
+      variantCount?: unknown;
       exerciseBatchSize?: unknown;
     };
     try {
@@ -73,11 +75,28 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
       exerciseBatchSize = body.exerciseBatchSize;
     }
 
+    let variantCount: QuestionVariantCount | undefined;
+    if (body.variantCount !== undefined && body.variantCount !== null) {
+      if (
+        typeof body.variantCount !== 'number' ||
+        !Number.isInteger(body.variantCount) ||
+        body.variantCount < 1 ||
+        body.variantCount > 3
+      ) {
+        return NextResponse.json(
+          { error: '无效 variantCount（必须为 1–3 之间的整数）', code: 'VALIDATION_ERROR' },
+          { status: 400 },
+        );
+      }
+      variantCount = body.variantCount as QuestionVariantCount;
+    }
+
     // Web route never accepts host filesystem `outDir` or renders local host PNG paths
     const exported = await getService().exportBridgeTask(id, taskId, {
       renderPng: false,
       solveMode,
       questionMode,
+      variantCount,
       exerciseBatchSize,
     });
     return NextResponse.json(exported);

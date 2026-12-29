@@ -378,6 +378,23 @@ export function normalizeForDedupe(text: string): string {
 }
 
 /**
+ * Structure-preserving mathematical normalization for question deduplication:
+ * Preserves grouping braces `{}`, parentheses `()`, brackets `[]`, algebraic operators,
+ * LaTeX macros, and letter case so distinct formulas like `\frac{1}{23}` vs `\frac{12}{3}`
+ * or `f(x)` vs `fx` NEVER collide, while normalizing harmless typography & spacing.
+ */
+export function normalizeMathPreservingForDedupe(text: string): string {
+  return text
+    .normalize('NFKC')
+    .replace(/[\u2212\u2013\u2014\uFF0D]/g, '-')
+    .replace(/\\(?:dfrac|tfrac|cfrac)\b/g, '\\frac')
+    .replace(/\\(?:quad|qquad)\b/g, '')
+    .replace(/\\[,;! ]/g, '')
+    .replace(/\s+/g, '')
+    .replace(/[，。！？；：“”‘’【】《》、,!?;:'"~`·…]/g, '');
+}
+
+/**
  * Math-aware 3-gram extractor: preserves algebraic/calculus symbols (+, -, =, ^, /, <, >, \, digits, letters)
  * so distinct problems like "lim sin(x)/x" and "lim tan(x)/x" or "x+1=0" vs "x-1=0" are not conflated.
  */

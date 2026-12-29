@@ -18,7 +18,7 @@ const ROOT_PKG_VERSION = (
 
 let server: IsolatedServerHandle;
 
-test.describe('TraceNote v0.5.0 Local Mode E2E Regression', () => {
+test.describe('TraceNote v0.6.0 Local Mode E2E Regression', () => {
   test.beforeAll(async () => {
     server = await startIsolatedWebServer({
       preferredPort: 3100,
@@ -41,6 +41,14 @@ test.describe('TraceNote v0.5.0 Local Mode E2E Regression', () => {
     await expect(page.getByRole('heading', { name: '课程工作台' })).toBeVisible();
     await expect(page.getByRole('link', { name: DEMO_COURSE_TITLE })).toBeVisible();
     await expect(page.getByRole('link', { name: SYNTHETIC_WORKBOOK_TITLE })).toBeVisible();
+
+    // Verify 12-week study check-in heatmap & KPI summary render cleanly on Home
+    const homeHeatmap = page.getByTestId('home-study-heatmap-card');
+    await expect(homeHeatmap).toBeVisible();
+    await expect(homeHeatmap.getByTestId('heatmap-day-cell')).toHaveCount(84);
+    await expect(homeHeatmap.getByTestId('home-kpi-streak')).toBeVisible();
+    await expect(homeHeatmap.getByTestId('home-kpi-attempts')).toBeVisible();
+    await expect(homeHeatmap.getByTestId('home-kpi-due')).toBeVisible();
 
     // Open & close .tracenote.zip bundle import modal
     const bundleBtn = page.getByTestId('home-import-bundle-btn');
@@ -310,7 +318,7 @@ test.describe('TraceNote v0.5.0 Local Mode E2E Regression', () => {
     errors.assertNoErrors();
   });
 
-  test('e) Settings v0.5.0 & Check Update button + Export Share Bundle modal privacy defaults', async ({
+  test('e) Settings v0.6.0 & Check Update button + Export Share Bundle modal privacy defaults', async ({
     page,
   }) => {
     const errors = attachErrorGuard(page);
@@ -549,6 +557,266 @@ test.describe('TraceNote v0.5.0 Local Mode E2E Regression', () => {
     await expect(qCard.locator('.quiz-answer-sheet')).toContainText('答案：');
     await expect(qCard.locator('.quiz-answer-sheet .katex').first()).toBeVisible();
     await expect(page.locator('.katex-error')).toHaveCount(0);
+
+    errors.assertNoErrors();
+  });
+
+  test('g) v0.6.0 Sprint UI: 1280x800 topbar zero clipping (light & dark), Ctrl+K search, Formula Handbook, Question Variants, and Mock Exam -> Mistake Book & Heatmap sync', async ({
+    page,
+  }) => {
+    const errors = attachErrorGuard(page);
+    expect(server.workbookCourseId).toBeTruthy();
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // 1. Verify 1280x800 topbar zero overflow & zero right-edge clipping with all 5 tabs + tools in both themes
+    await page.goto(`${server.url}/courses/${server.workbookCourseId}`, {
+      waitUntil: 'networkidle',
+    });
+    const topbar = page.getByTestId('workspace-topbar');
+    await expect(topbar).toBeVisible();
+    await expect(page.getByTestId('workspace-tab-reader')).toBeVisible();
+    await expect(page.getByTestId('workspace-tab-quiz')).toBeVisible();
+    await expect(page.getByTestId('workspace-tab-exam')).toBeVisible();
+    await expect(page.getByTestId('workspace-tab-anki')).toBeVisible();
+    await expect(page.getByTestId('workspace-tab-build')).toBeVisible();
+    await expect(page.getByTestId('workspace-global-search-btn')).toBeVisible();
+    await expect(page.getByTestId('workspace-formula-handbook-btn')).toBeVisible();
+
+    const assertTopbarWithin1280 = async (themeLabel: string) => {
+      const metrics = await page.evaluate(() => {
+        const docScrollWidth = document.documentElement.scrollWidth;
+        const bar = document.querySelector('[data-testid="workspace-topbar"]');
+        const titleEl = bar?.querySelector('.workspace-course-title') as HTMLElement | null;
+        const titleStyle = titleEl ? window.getComputedStyle(titleEl) : null;
+        const controls = Array.from(bar?.querySelectorAll('button, a') ?? []).filter((el) => {
+          const style = window.getComputedStyle(el);
+          return style.display !== 'none' && style.visibility !== 'hidden';
+        });
+        const boxes = controls.map((el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            text: (el.textContent ?? '').trim(),
+            left: Math.round(r.left * 10) / 10,
+            right: Math.round(r.right * 10) / 10,
+            width: Math.round(r.width * 10) / 10,
+          };
+        });
+        return {
+          docScrollWidth,
+          titleHasEllipsis: titleStyle?.textOverflow === 'ellipsis',
+          titleHasTooltip: Boolean(titleEl?.getAttribute('title')),
+          boxes,
+        };
+      });
+      expect(
+        metrics.docScrollWidth,
+        `${themeLabel}: horizontal scroll overflow`,
+      ).toBeLessThanOrEqual(1280);
+      expect(metrics.titleHasEllipsis, `${themeLabel}: title ellipsis`).toBe(true);
+      expect(metrics.titleHasTooltip, `${themeLabel}: title tooltip`).toBe(true);
+      expect(metrics.boxes.length).toBeGreaterThanOrEqual(10);
+      for (const b of metrics.boxes) {
+        expect(b.width, `${themeLabel}: zero-width button ${b.text}`).toBeGreaterThan(0);
+        expect(b.left, `${themeLabel}: left clipped ${b.text}`).toBeGreaterThanOrEqual(0);
+        expect(b.right, `${themeLabel}: right clipped ${b.text}`).toBeLessThanOrEqual(1280);
+      }
+    };
+
+    await assertTopbarWithin1280('light');
+    // Also verify at 1280x720 viewport (P3 audit check)
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await assertTopbarWithin1280('light-1280x720');
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await topbar.getByRole('button', { name: '切换亮暗主题' }).click();
+    await assertTopbarWithin1280('dark');
+    await topbar.getByRole('button', { name: '切换亮暗主题' }).click();
+
+    // 2. Global Instant Search (Ctrl+K) on Demo Course: formula jump & question jump
+    await page.goto(`${server.url}/courses/${DEMO_COURSE_ID}`, { waitUntil: 'networkidle' });
+    await page.keyboard.press('Control+k');
+    const searchModal = page.getByTestId('global-search-modal');
+    await expect(searchModal).toBeVisible();
+    const searchInput = searchModal.getByTestId('global-search-input');
+    await searchInput.fill('拉格朗日');
+    await expect(searchModal.getByTestId('global-search-group-formula')).toBeVisible();
+    await expect(page.locator('.katex-error')).toHaveCount(0);
+    await searchInput.press('Enter');
+    await expect(searchModal).toBeHidden();
+    await expect(page.getByRole('tab', { name: /公式速查/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await expect(page.locator('.notes-sheet .katex').first()).toBeVisible();
+    await expect(page.locator('.katex-error')).toHaveCount(0);
+
+    // Press Ctrl+K again to search for a question and jump directly to Quiz card
+    await page.goto(`${server.url}/courses/${server.workbookCourseId}`, {
+      waitUntil: 'networkidle',
+    });
+    await page.keyboard.press('Control+k');
+    await expect(searchModal).toBeVisible();
+    await searchInput.fill('习题1-1');
+    await expect(searchModal.getByTestId('global-search-group-question')).toBeVisible();
+    await searchModal
+      .getByTestId('global-search-group-question')
+      .getByTestId('global-search-hit')
+      .first()
+      .click();
+    await expect(searchModal).toBeHidden();
+    await expect(page.getByTestId('workspace-tab-quiz')).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('.quiz-item.is-highlighted').first()).toBeVisible();
+
+    // 3. Open Formula Handbook Modal & verify offline KaTeX zero errors + jump
+    await page.getByTestId('workspace-formula-handbook-btn').click();
+    const handbookModal = page.getByTestId('formula-handbook-modal');
+    await expect(handbookModal).toBeVisible();
+    await expect(handbookModal.getByTestId('formula-handbook-item').first()).toBeVisible();
+    await expect(handbookModal.locator('.katex').first()).toBeVisible();
+    await expect(page.locator('.katex-error')).toHaveCount(0);
+    await expect(handbookModal.getByTestId('formula-handbook-export-md-btn')).toBeVisible();
+    await expect(handbookModal.getByTestId('formula-handbook-print-btn')).toBeVisible();
+    await handbookModal.getByTestId('formula-handbook-jump-btn').first().click();
+    await expect(handbookModal).toBeHidden();
+    await expect(page.getByTestId('workspace-tab-reader')).toHaveAttribute('aria-selected', 'true');
+
+    // 4. Question Variants generation + locate badge 「原题变式」 + zero-API variant bridge prompt
+    await page.getByTestId('workspace-tab-quiz').click();
+    const firstQuizCard = page.getByTestId('quiz-question-card').first();
+    await expect(firstQuizCard).toBeVisible();
+    const optBtn = firstQuizCard.locator('button.quiz-opt').first();
+    if ((await optBtn.count()) > 0) {
+      await optBtn.click();
+    } else {
+      await firstQuizCard.getByRole('button', { name: /核对答案|展开状态/ }).click();
+    }
+
+    // Verify zero-API variant bridge modal opens cleanly on question_variant:<id>
+    await firstQuizCard.getByTestId('quiz-manual-variant-bridge-btn').click();
+    const varBridgeModal = page.getByTestId('quiz-bridge-modal');
+    await expect(varBridgeModal).toBeVisible();
+    await expect(varBridgeModal.getByTestId('quiz-bridge-mode-variant')).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    await expect(varBridgeModal.getByTestId('quiz-bridge-copy-prompt-btn')).toBeEnabled();
+    await varBridgeModal.getByRole('button', { name: '关闭单题桥接弹窗' }).click();
+    await expect(varBridgeModal).toBeHidden();
+
+    // Generate 2 mock variants & click locate button
+    await firstQuizCard.getByTestId('quiz-generate-variants-btn').click();
+    const varNotice = firstQuizCard.getByTestId('quiz-variant-result-notice');
+    await expect(varNotice).toBeVisible();
+    await varNotice.getByTestId('quiz-locate-variant-btn').click();
+    await expect(page.getByTestId('quiz-variant-badge').first()).toContainText('原题变式');
+    await expect(page.locator('.katex-error')).toHaveCount(0);
+
+    // 5. Timed Mock Exam: configure -> answer & flag -> submit & self-grade + sync mastery -> verify history & Home heatmap
+    await page.getByTestId('workspace-tab-exam').click();
+    await expect(page.getByTestId('exam-config-view')).toBeVisible();
+    await expect(page.getByTestId('course-weak-chapters-card')).toBeVisible();
+    await expect(page.getByTestId('chapter-mastery-ranking')).toBeVisible();
+
+    await page.getByTestId('exam-count-5').click();
+    await page.getByTestId('exam-duration-30').click();
+    await page.getByTestId('exam-start-btn').click();
+
+    // Immersive taking stage: answers strictly hidden, flag & answer sheet navigation
+    const takingView = page.getByTestId('exam-taking-view');
+    await expect(takingView).toBeVisible();
+    await expect(page.getByTestId('exam-timer-display')).toContainText('剩余');
+    await expect(takingView.locator('.quiz-answer-sheet')).toHaveCount(0);
+
+    const takingCards = takingView.getByTestId('exam-taking-question-card');
+    const paperCount = await takingCards.count();
+    expect(paperCount).toBeGreaterThan(0);
+
+    const q1 = takingCards.first();
+    const q1Choice = q1.getByTestId('exam-choice-option').first();
+    if ((await q1Choice.count()) > 0) {
+      await q1Choice.click();
+    } else {
+      await q1.getByTestId('exam-answer-textarea').fill('x = 1');
+    }
+    await q1.getByTestId('exam-flag-btn').click();
+    await expect(page.getByTestId('exam-nav-btn-1')).toHaveClass(/is-answered/);
+    await expect(page.getByTestId('exam-nav-btn-1')).toHaveClass(/is-flagged/);
+
+    if (paperCount >= 2) {
+      await page.getByTestId('exam-nav-btn-2').click();
+      const q2 = takingCards.nth(1);
+      const q2Choice = q2.getByTestId('exam-choice-option').first();
+      if ((await q2Choice.count()) > 0) {
+        await q2Choice.click();
+      } else {
+        await q2.getByTestId('exam-answer-textarea').fill('初步推导草稿');
+      }
+    }
+
+    await page.getByTestId('exam-submit-paper-btn').click();
+
+    // Review & self-grade stage
+    const reviewView = page.getByTestId('exam-review-view');
+    await expect(reviewView).toBeVisible();
+    await expect(page.getByTestId('exam-score-display')).toBeVisible();
+    await expect(page.locator('.katex-error')).toHaveCount(0);
+
+    // P3 Audit verification: actually emulate print media and verify .print-only sheet renders cleanly with white background & hidden topbar!
+    await page.emulateMedia({ media: 'print' });
+    const printCheck = await page.evaluate(() => {
+      const sheet = document.querySelector('[data-testid="exam-print-sheet"]') as HTMLElement | null;
+      const topbarEl = document.querySelector('[data-testid="workspace-topbar"]') as HTMLElement | null;
+      return {
+        sheetDisplay: sheet ? window.getComputedStyle(sheet).display : 'missing',
+        sheetTextLen: sheet?.textContent?.trim().length ?? 0,
+        topbarDisplay: topbarEl ? window.getComputedStyle(topbarEl).display : 'missing',
+        bodyBg: window.getComputedStyle(document.body).backgroundColor,
+      };
+    });
+    expect(printCheck.sheetDisplay).toBe('block');
+    expect(printCheck.sheetTextLen).toBeGreaterThan(20);
+    expect(printCheck.topbarDisplay).toBe('none');
+    expect(printCheck.bodyBg).toBe('rgb(255, 255, 255)');
+    const pdfBuf = await page.pdf({ format: 'A4', printBackground: true });
+    expect(pdfBuf.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+    await page.emulateMedia({ media: 'screen' });
+
+    // Self-grade Q1 as wrong and Q2 (if exists) as correct, ensure sync checkbox checked, and save
+    const reviewCards = reviewView.getByTestId('exam-review-question-card');
+    await reviewCards.first().getByTestId('exam-grade-wrong').click();
+    if (paperCount >= 2) {
+      await reviewCards.nth(1).getByTestId('exam-grade-correct').click();
+    }
+    const syncCheckbox = page.getByTestId('exam-sync-mastery-checkbox');
+    await expect(syncCheckbox).toBeChecked();
+
+    await page.getByTestId('exam-save-record-btn').click();
+    await expect(page.getByTestId('exam-save-success')).toBeVisible();
+
+    // Historical exam list updated with synced badge
+    const historyList = page.getByTestId('exam-history-list');
+    await expect(historyList).toBeVisible();
+    await expect(historyList.getByTestId('exam-history-item').first()).toContainText(
+      '已同步错题本',
+    );
+
+    // Verify mistake book in Quiz tab received the synced wrong question
+    await page.getByTestId('workspace-tab-quiz').click();
+    await expect(page.getByTestId('quiz-question-card').first()).toBeVisible();
+    await expect
+      .poll(async () =>
+        Number(
+          await page.getByTestId('quiz-filter-needs-review').locator('.seg-count').textContent(),
+        ),
+      )
+      .toBeGreaterThanOrEqual(1);
+
+    // Return to Home and verify today's check-in heatmap cell & total attempts updated
+    await page.goto(server.url, { waitUntil: 'networkidle' });
+    const todayCell = page.locator('[data-testid="heatmap-day-cell"].is-today');
+    await expect(todayCell).toBeVisible();
+    const todayCount = Number(await todayCell.getAttribute('data-count'));
+    expect(todayCount).toBeGreaterThanOrEqual(1);
+    await expect(page.getByTestId('home-kpi-streak')).toContainText('1 天');
 
     errors.assertNoErrors();
   });

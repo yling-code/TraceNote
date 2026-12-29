@@ -5,6 +5,7 @@ import {
   jaccardSimilarity,
   mathAwareContainmentRatio,
   normalizeForDedupe,
+  normalizeMathPreservingForDedupe,
   normalizeSourceNumber,
 } from '../utils/text-utils.js';
 
@@ -13,8 +14,10 @@ export function computeQuestionDedupeHash(
   _answer?: string,
   options?: string[],
 ): string {
-  const optsPart = options?.length ? `|${options.map((o) => normalizeForDedupe(o)).join(';')}` : '';
-  return sha256Hex(`${normalizeForDedupe(stem)}${optsPart}`, 16);
+  const optsPart = options?.length
+    ? `|${options.map((o) => normalizeMathPreservingForDedupe(o)).join(';')}`
+    : '';
+  return sha256Hex(`${normalizeMathPreservingForDedupe(stem)}${optsPart}`, 16);
 }
 
 /**

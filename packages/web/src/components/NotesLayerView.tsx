@@ -39,6 +39,7 @@ export function NotesLayerView({
   useMock = false,
   regenerating = false,
   externalEditTarget = null,
+  externalLayerRequest = null,
   onJump,
   onOpenQuizForChapter,
   onSelectPdfPage,
@@ -58,6 +59,7 @@ export function NotesLayerView({
   useMock?: boolean;
   regenerating?: boolean;
   externalEditTarget?: { sourceId: string; page: number; nonce: number } | null;
+  externalLayerRequest?: { layer: 'summary' | 'formulas' | 'full'; nonce: number } | null;
   onJump: (c: Citation) => void;
   onOpenQuizForChapter?: (chapterId: string) => void;
   onSelectPdfPage?: (sourceId: string, page: number) => void;
@@ -66,6 +68,12 @@ export function NotesLayerView({
 }) {
   const [layer, setLayer] = useState<'summary' | 'formulas' | 'full'>('summary');
   const [isPrinting, setIsPrinting] = useState(false);
+
+  useEffect(() => {
+    if (externalLayerRequest) {
+      setLayer(externalLayerRequest.layer);
+    }
+  }, [externalLayerRequest]);
   const canEdit = !readOnlyDemo && !isDemo;
   const isExerciseChapter = chapter.kind === 'exercise' || notes?.chapterKind === 'exercise';
 

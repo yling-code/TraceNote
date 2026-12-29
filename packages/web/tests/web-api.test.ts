@@ -72,6 +72,16 @@ import {
 import { POST as postBridgeExport } from '@/app/api/courses/[id]/bridge/export/route';
 import { POST as postBridgeImport } from '@/app/api/courses/[id]/bridge/import/route';
 import { POST as postBridgeFinalize } from '@/app/api/courses/[id]/bridge/finalize/route';
+import { GET as getGlobalAnalytics } from '@/app/api/analytics/route';
+import { GET as getCourseAnalytics } from '@/app/api/courses/[id]/analytics/route';
+import {
+  GET as getCourseExams,
+  POST as postCourseExams,
+  DELETE as deleteCourseExams,
+} from '@/app/api/courses/[id]/exams/route';
+import { GET as getCourseSearch } from '@/app/api/courses/[id]/search/route';
+import { GET as getCourseFormulas } from '@/app/api/courses/[id]/formulas/route';
+import { POST as postQuestionVariants } from '@/app/api/courses/[id]/questions/[questionId]/variants/route';
 
 async function findAllApiRouteFiles(dir: string): Promise<string[]> {
   const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -625,8 +635,8 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
         }
       }
 
-      // Verify we scanned all expected mutating handlers across v0.1-v0.4 routes
-      expect(checkedMutatingHandlers).toBeGreaterThanOrEqual(19);
+      // Verify we scanned all expected mutating handlers across v0.1-v0.6 routes
+      expect(checkedMutatingHandlers).toBeGreaterThanOrEqual(22);
     } finally {
       if (prevFlag === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
       else process.env.COURSE_NOTES_READONLY_DEMO = prevFlag;
@@ -2677,6 +2687,625 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
         if (prevRo === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
         else process.env.COURSE_NOTES_READONLY_DEMO = prevRo;
       }
+    } finally {
+      await deleteCourse(new Request(`http://localhost/api/courses/${cid}`, { method: 'DELETE' }), {
+        params: Promise.resolve({ id: cid }),
+      }).catch(() => undefined);
+    }
+  });
+
+  it('covers v0.6.0 Web APIs: mock exams (+mastery sync & delete), analytics, global search, formula handbook (JSON & MD), question variants (+bridge), CSRF/413/415, and COURSE_NOTES_READONLY_DEMO=1 isolation', async () => {
+    const pdfBuf = buildSyntheticPdf({
+      bookmarks: [
+        { title: '第一章 拉格朗日讲义', page: 1, level: 0 },
+        { title: '第二章 强化习题', page: 2, level: 0 },
+      ],
+      pages: [
+        {
+          lines: [
+            { text: '第一章 拉格朗日讲义', size: 16, bold: true },
+            { text: "拉格朗日中值定理公式 (f(b)-f(a))/(b-a)=f'(xi)。", size: 11 },
+          ],
+        },
+        {
+          lines: [
+            { text: '习题2-1 求函数 y = x^2 + 3x 的导数。', size: 11 },
+            { text: '答：2x + 3', size: 11 },
+            { text: '习题2-2 求定积分 int_0^2 x dx。', size: 11 },
+            { text: '答：2', size: 11 },
+          ],
+        },
+      ],
+    });
+
+    const createRes = await createCourse(
+      new Request('http://localhost/api/courses', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'v0.6 Web API 回归课',
+          exercisePageRanges: '2',
+          files: [{ name: 'v06.pdf', kind: 'pdf', base64: pdfBuf.toString('base64') }],
+        }),
+      }),
+    );
+    expect(createRes.status).toBe(201);
+    const cid = ((await createRes.json()) as { course: { id: string } }).course.id;
+
+    try {
+      const buildRes = await postCourseAction(
+        new Request(`http://localhost/api/courses/${cid}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'build', mode: 'full', useMock: true }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(buildRes.status).toBe(202);
+      expect(
+        await waitForJobCompletion(((await buildRes.json()) as { job: { id: string } }).job.id),
+      ).toBe('completed');
+
+      // 1. Mock Exam generate + submit (with syncMastery) + list + delete
+      const genRes = await postCourseExams(
+        new Request(`http://localhost/api/courses/${cid}/exams`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'generate', count: 3, seed: 'web-seed-1' }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(genRes.status).toBe(200);
+      const { paper } = (await genRes.json()) as {
+        paper: {
+          id: string;
+          questionCount: number;
+          questions: Array<{ questionId: string; answer: string }>;
+        };
+      };
+      expect(paper.questionCount).toBe(3);
+
+      const submitRes = await postCourseExams(
+        new Request(`http://localhost/api/courses/${cid}/exams`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            paper,
+            responses: [
+              {
+                questionId: paper.questions[0]!.questionId,
+                userAnswer: paper.questions[0]!.answer,
+                manualOutcome: 'correct',
+              },
+              {
+                questionId: paper.questions[1]!.questionId,
+                userAnswer: 'wrong',
+                manualOutcome: 'wrong',
+              },
+              { questionId: paper.questions[2]!.questionId, userAnswer: '' },
+            ],
+            elapsedSec: 420,
+            syncMastery: true,
+          }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(submitRes.status).toBe(201);
+      const submitBody = (await submitRes.json()) as {
+        record: { id: string; masterySynced: boolean };
+        syncedMasteryCount: number;
+      };
+      expect(submitBody.record.masterySynced).toBe(true);
+      expect(submitBody.syncedMasteryCount).toBe(2);
+
+      const listExamRes = await getCourseExams(
+        new Request(`http://localhost/api/courses/${cid}/exams`),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(listExamRes.status).toBe(200);
+      const listExamBody = (await listExamRes.json()) as { exams: Array<{ id: string }> };
+      expect(listExamBody.exams.map((e) => e.id)).toContain(submitBody.record.id);
+
+      // 2. Global & Course Analytics
+      const courseAnRes = await getCourseAnalytics(
+        new Request(`http://localhost/api/courses/${cid}/analytics?days=30&tzOffsetMinutes=480`),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(courseAnRes.status).toBe(200);
+      const courseAn = (await courseAnRes.json()) as {
+        heatmap: unknown[];
+        streak: { totalExamSessions: number; totalAttempts: number };
+        weakChapters: Array<{ chapterId: string }>;
+      };
+      expect(courseAn.heatmap).toHaveLength(30);
+      expect(courseAn.streak.totalExamSessions).toBe(1);
+      expect(courseAn.streak.totalAttempts).toBe(2);
+      expect(courseAn.weakChapters.length).toBeGreaterThanOrEqual(1);
+
+      const globalAnRes = await getGlobalAnalytics(
+        new Request('http://localhost/api/analytics?days=28&tzOffsetMinutes=480'),
+      );
+      expect(globalAnRes.status).toBe(200);
+      const globalAn = (await globalAnRes.json()) as {
+        heatmap: unknown[];
+        courses: Array<{ courseId: string }>;
+      };
+      expect(globalAn.heatmap).toHaveLength(28);
+      expect(globalAn.courses.some((c) => c.courseId === cid)).toBe(true);
+
+      // 3. Global Search (query + empty preview + invalid kind -> 400)
+      const searchRes = await getCourseSearch(
+        new Request(
+          `http://localhost/api/courses/${cid}/search?q=${encodeURIComponent('恒等式')}&limit=10`,
+        ),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(searchRes.status).toBe(200);
+      const searchBody = (await searchRes.json()) as {
+        totalHits: number;
+        hits: Array<{ kind: string; tab: string; chapterId: string }>;
+      };
+      expect(searchBody.totalHits).toBeGreaterThanOrEqual(1);
+      expect(searchBody.hits[0]!.tab).toBe('reader');
+
+      const emptySearchRes = await getCourseSearch(
+        new Request(`http://localhost/api/courses/${cid}/search?q=`),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(emptySearchRes.status).toBe(200);
+      const emptySearchBody = (await emptySearchRes.json()) as {
+        counts: { total: number };
+        preview: unknown[];
+      };
+      expect(emptySearchBody.counts.total).toBeGreaterThan(0);
+      expect(emptySearchBody.preview.length).toBeGreaterThan(0);
+
+      const badKindRes = await getCourseSearch(
+        new Request(`http://localhost/api/courses/${cid}/search?q=x&kind=invalid_kind`),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(badKindRes.status).toBe(400);
+
+      // 4. Formula Handbook (JSON + Markdown download)
+      const formJsonRes = await getCourseFormulas(
+        new Request(`http://localhost/api/courses/${cid}/formulas`),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(formJsonRes.status).toBe(200);
+      const formJson = (await formJsonRes.json()) as {
+        handbook: { totalUniqueFormulas: number };
+      };
+      expect(formJson.handbook.totalUniqueFormulas).toBeGreaterThanOrEqual(1);
+
+      const formMdRes = await getCourseFormulas(
+        new Request(`http://localhost/api/courses/${cid}/formulas?format=md`),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(formMdRes.status).toBe(200);
+      expect(formMdRes.headers.get('content-type')).toContain('text/markdown');
+      expect(formMdRes.headers.get('content-disposition')).toContain('attachment');
+      expect(await formMdRes.text()).toContain('全书公式速查手账');
+
+      // 5. Question Variants API (mock) + invalid count -> 400 + Web Bridge question_variant
+      const allQs = await getService().getCourseQuestions(cid, { chapterId: 'ch_02' });
+      const targetQ = allQs[0]!;
+
+      const badVarRes = await postQuestionVariants(
+        new Request(`http://localhost/api/courses/${cid}/questions/${targetQ.id}/variants`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ count: 5, useMock: true }),
+        }),
+        { params: Promise.resolve({ id: cid, questionId: targetQ.id }) },
+      );
+      expect(badVarRes.status).toBe(400);
+
+      const varRes = await postQuestionVariants(
+        new Request(`http://localhost/api/courses/${cid}/questions/${targetQ.id}/variants`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ count: 2, useMock: true }),
+        }),
+        { params: Promise.resolve({ id: cid, questionId: targetQ.id }) },
+      );
+      expect(varRes.status).toBe(200);
+      const varBody = (await varRes.json()) as {
+        added: Array<{ variantOfQuestionId?: string; variantOfLabel?: string }>;
+      };
+      expect(varBody.added).toHaveLength(2);
+      expect(varBody.added[0]!.variantOfQuestionId).toBe(targetQ.id);
+
+      // Web bridge question_variant export + import
+      const brVarTasksRes = await getBridgeTasks(
+        new Request(
+          `http://localhost/api/courses/${cid}/bridge/tasks?kind=question_variant&includeCompleted=1`,
+        ),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(brVarTasksRes.status).toBe(200);
+      const brVarTasks = (await brVarTasksRes.json()) as { tasks: Array<{ kind: string }> };
+      expect(brVarTasks.tasks.every((t) => t.kind === 'question_variant')).toBe(true);
+
+      const brVarExpRes = await postBridgeExport(
+        new Request(`http://localhost/api/courses/${cid}/bridge/export`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ taskId: `question_variant:${targetQ.id}`, variantCount: 1 }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(brVarExpRes.status).toBe(200);
+
+      const brVarImpRes = await postBridgeImport(
+        new Request(`http://localhost/api/courses/${cid}/bridge/import`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            taskId: `question_variant:${targetQ.id}`,
+            variantCount: 1,
+            rawText: JSON.stringify({
+              questions: [
+                {
+                  type: 'calculation',
+                  difficulty: 'easy',
+                  stem: '【Web桥接变式】计算函数 $h(x) = 7x^2 - 4x$ 的一阶导数。',
+                  answer: "$h'(x) = 14x - 4$",
+                  explanation: '按幂函数求导法则计算即可。',
+                  refs: ['P2'],
+                },
+              ],
+            }),
+          }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(brVarImpRes.status).toBe(200);
+      expect(
+        ((await brVarImpRes.json()) as { details: { questionCount: number } }).details
+          .questionCount,
+      ).toBe(1);
+
+      // 6. CSRF / Content-Type / 413 body size guards on new mutating endpoints
+      const csrfExam = await postCourseExams(
+        new Request(`http://localhost:3000/api/courses/${cid}/exams`, {
+          method: 'POST',
+          headers: {
+            Host: 'localhost:3000',
+            Origin: 'https://evil.example',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ action: 'generate', count: 2 }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(csrfExam.status).toBe(403);
+      expect(((await csrfExam.json()) as { code?: string }).code).toBe('FORBIDDEN_ORIGIN');
+
+      const csrfVar = await postQuestionVariants(
+        new Request(`http://localhost:3000/api/courses/${cid}/questions/${targetQ.id}/variants`, {
+          method: 'POST',
+          headers: {
+            Host: 'localhost:3000',
+            'Sec-Fetch-Site': 'cross-site',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ count: 1, useMock: true }),
+        }),
+        { params: Promise.resolve({ id: cid, questionId: targetQ.id }) },
+      );
+      expect(csrfVar.status).toBe(403);
+      expect(((await csrfVar.json()) as { code?: string }).code).toBe('FORBIDDEN_ORIGIN');
+
+      const badCtExam = await postCourseExams(
+        new Request(`http://localhost:3000/api/courses/${cid}/exams`, {
+          method: 'POST',
+          headers: { Host: 'localhost:3000', 'Content-Type': 'text/plain' },
+          body: 'not-json',
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(badCtExam.status).toBe(415);
+
+      const hugeExamStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const chunk = new Uint8Array(256 * 1024).fill(0x61);
+          for (let i = 0; i < 6; i++) controller.enqueue(chunk); // 1.5 MiB > 1 MiB cap
+          controller.close();
+        },
+      });
+      const hugeExamRes = await postCourseExams(
+        new Request(`http://localhost/api/courses/${cid}/exams`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: hugeExamStream,
+          duplex: 'half',
+        } as RequestInit),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(hugeExamRes.status).toBe(413);
+
+      // 7. COURSE_NOTES_READONLY_DEMO=1: non-demo GET routes return 403 READONLY_DEMO; DEMO_COURSE_ID GET succeeds; all writes 403
+      const prevRo = process.env.COURSE_NOTES_READONLY_DEMO;
+      process.env.COURSE_NOTES_READONLY_DEMO = '1';
+      try {
+        for (const [label, res] of [
+          [
+            'GET non-demo exams',
+            await getCourseExams(new Request(`http://localhost/api/courses/${cid}/exams`), {
+              params: Promise.resolve({ id: cid }),
+            }),
+          ],
+          [
+            'GET non-demo analytics',
+            await getCourseAnalytics(new Request(`http://localhost/api/courses/${cid}/analytics`), {
+              params: Promise.resolve({ id: cid }),
+            }),
+          ],
+          [
+            'GET non-demo search',
+            await getCourseSearch(new Request(`http://localhost/api/courses/${cid}/search?q=a`), {
+              params: Promise.resolve({ id: cid }),
+            }),
+          ],
+          [
+            'GET non-demo formulas',
+            await getCourseFormulas(new Request(`http://localhost/api/courses/${cid}/formulas`), {
+              params: Promise.resolve({ id: cid }),
+            }),
+          ],
+          [
+            'POST exams',
+            await postCourseExams(
+              new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/exams`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'generate', count: 2 }),
+              }),
+              { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+            ),
+          ],
+          [
+            'DELETE exams',
+            await deleteCourseExams(
+              new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/exams?examId=exam_1`, {
+                method: 'DELETE',
+              }),
+              { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+            ),
+          ],
+          [
+            'POST variants',
+            await postQuestionVariants(
+              new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/questions/q1/variants`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ count: 1 }),
+              }),
+              { params: Promise.resolve({ id: DEMO_COURSE_ID, questionId: 'q1' }) },
+            ),
+          ],
+        ] as const) {
+          expect(res.status, `${label} must return 403`).toBe(403);
+          expect(((await res.json()) as { code?: string }).code, `${label} code`).toBe(
+            'READONLY_DEMO',
+          );
+        }
+
+        // DEMO_COURSE_ID GET endpoints succeed cleanly in readonly mode
+        const roDemoExams = await getCourseExams(
+          new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/exams`),
+          { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+        );
+        expect(roDemoExams.status).toBe(200);
+        expect(((await roDemoExams.json()) as { exams: unknown[] }).exams).toEqual([]);
+
+        const roDemoSearch = await getCourseSearch(
+          new Request(
+            `http://localhost/api/courses/${DEMO_COURSE_ID}/search?q=${encodeURIComponent('泰勒')}`,
+          ),
+          { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+        );
+        expect(roDemoSearch.status).toBe(200);
+        expect(((await roDemoSearch.json()) as { totalHits: number }).totalHits).toBeGreaterThan(0);
+
+        const roDemoFormulas = await getCourseFormulas(
+          new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/formulas`),
+          { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+        );
+        expect(roDemoFormulas.status).toBe(200);
+        expect(
+          ((await roDemoFormulas.json()) as { handbook: { totalUniqueFormulas: number } }).handbook
+            .totalUniqueFormulas,
+        ).toBeGreaterThan(0);
+
+        const roDemoAnalytics = await getCourseAnalytics(
+          new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/analytics`),
+          { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+        );
+        expect(roDemoAnalytics.status).toBe(200);
+
+        // Global /api/analytics in readonly mode ONLY reflects DEMO_COURSE_ID (never leaks private cid!)
+        const roGlobal = await getGlobalAnalytics(new Request('http://localhost/api/analytics'));
+        expect(roGlobal.status).toBe(200);
+        const roGlobalBody = (await roGlobal.json()) as {
+          courses: Array<{ courseId: string }>;
+        };
+        expect(roGlobalBody.courses.every((c) => c.courseId === DEMO_COURSE_ID)).toBe(true);
+        expect(roGlobalBody.courses.some((c) => c.courseId === cid)).toBe(false);
+      } finally {
+        if (prevRo === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
+        else process.env.COURSE_NOTES_READONLY_DEMO = prevRo;
+      }
+
+      // 8. Audit hardening regressions on v0.6.0 Web APIs:
+      // 8a. Reject client-supplied `record` & forged/unknown `paperId` & unconfirmed subjective `pending_review`
+      const spoofRecordRes = await postCourseExams(
+        new Request(`http://localhost/api/courses/${cid}/exams`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'submit',
+            record: { id: 'exam_fake', courseId: cid, title: 'spoof', results: [] },
+            syncMastery: true,
+          }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(spoofRecordRes.status).toBe(400);
+
+      const forgedPaperRes = await postCourseExams(
+        new Request(`http://localhost/api/courses/${cid}/exams`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'submit',
+            paperId: 'paper_forged_not_issued',
+            responses: [],
+            syncMastery: true,
+          }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(forgedPaperRes.status).toBe(400);
+
+      // 8b. Idempotent replay with submissionId (returns 200 and same record.id without inflating exam count!)
+      const subId = 'sub_web_idem_01';
+      const idem1 = await postCourseExams(
+        new Request(`http://localhost/api/courses/${cid}/exams`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'submit',
+            paperId: paper.id,
+            submissionId: subId,
+            responses: [
+              {
+                questionId: paper.questions[0]!.questionId,
+                userAnswer: 'ans',
+                manualOutcome: 'wrong',
+              },
+            ],
+            syncMastery: true,
+          }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(idem1.status).toBe(201);
+      const idem1Body = (await idem1.json()) as { record: { id: string } };
+      const idem2 = await postCourseExams(
+        new Request(`http://localhost/api/courses/${cid}/exams`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'submit',
+            paperId: paper.id,
+            submissionId: subId,
+            responses: [
+              {
+                questionId: paper.questions[0]!.questionId,
+                userAnswer: 'ans',
+                manualOutcome: 'wrong',
+              },
+            ],
+            syncMastery: true,
+          }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(idem2.status).toBe(200);
+      const idem2Body = (await idem2.json()) as {
+        record: { id: string };
+        idempotentReplay?: boolean;
+      };
+      expect(idem2Body.idempotentReplay).toBe(true);
+      expect(idem2Body.record.id).toBe(idem1Body.record.id);
+
+      // Clean up idempotent exam record before delete assertion below
+      await deleteCourseExams(
+        new Request(`http://localhost/api/courses/${cid}/exams?examId=${idem1Body.record.id}`, {
+          method: 'DELETE',
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+
+      // 8c. assertSafeReadRequest blocks cross-site reads on ALL 5 new GET routes!
+      for (const [label, res] of [
+        [
+          'GET /api/analytics cross-site',
+          await getGlobalAnalytics(
+            new Request('http://localhost:3000/api/analytics', {
+              headers: { Host: 'localhost:3000', 'Sec-Fetch-Site': 'cross-site' },
+            }),
+          ),
+        ],
+        [
+          'GET /courses/[id]/analytics cross-origin',
+          await getCourseAnalytics(
+            new Request(`http://localhost:3000/api/courses/${cid}/analytics`, {
+              headers: { Host: 'localhost:3000', Origin: 'https://evil.example' },
+            }),
+            { params: Promise.resolve({ id: cid }) },
+          ),
+        ],
+        [
+          'GET /courses/[id]/exams cross-site',
+          await getCourseExams(
+            new Request(`http://localhost:3000/api/courses/${cid}/exams`, {
+              headers: { Host: 'localhost:3000', 'Sec-Fetch-Site': 'cross-site' },
+            }),
+            { params: Promise.resolve({ id: cid }) },
+          ),
+        ],
+        [
+          'GET /courses/[id]/search cross-origin',
+          await getCourseSearch(
+            new Request(`http://localhost:3000/api/courses/${cid}/search?q=a`, {
+              headers: { Host: 'localhost:3000', Origin: 'https://evil.example' },
+            }),
+            { params: Promise.resolve({ id: cid }) },
+          ),
+        ],
+        [
+          'GET /courses/[id]/formulas cross-site',
+          await getCourseFormulas(
+            new Request(`http://localhost:3000/api/courses/${cid}/formulas`, {
+              headers: { Host: 'localhost:3000', 'Sec-Fetch-Site': 'cross-site' },
+            }),
+            { params: Promise.resolve({ id: cid }) },
+          ),
+        ],
+      ] as const) {
+        expect(res.status, `${label} must return 403`).toBe(403);
+        expect(((await res.json()) as { code?: string }).code).toBe('FORBIDDEN_ORIGIN');
+      }
+
+      // 8d. Valid IANA timeZone accepted & invalid timeZone rejected with 400
+      const tzOk = await getGlobalAnalytics(
+        new Request('http://localhost/api/analytics?timeZone=America%2FNew_York'),
+      );
+      expect(tzOk.status).toBe(200);
+      expect(((await tzOk.json()) as { timeZone?: string }).timeZone).toBe('America/New_York');
+
+      const tzBad = await getCourseAnalytics(
+        new Request(`http://localhost/api/courses/${cid}/analytics?timeZone=Mars%2FOlympus`),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(tzBad.status).toBe(400);
+
+      // 9. Delete exam record via DELETE /api/courses/[id]/exams
+      const delExamRes = await deleteCourseExams(
+        new Request(`http://localhost/api/courses/${cid}/exams?examId=${submitBody.record.id}`, {
+          method: 'DELETE',
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(delExamRes.status).toBe(200);
+      const afterDelList = (await (
+        await getCourseExams(new Request(`http://localhost/api/courses/${cid}/exams`), {
+          params: Promise.resolve({ id: cid }),
+        })
+      ).json()) as { exams: unknown[] };
+      expect(afterDelList.exams).toHaveLength(0);
     } finally {
       await deleteCourse(new Request(`http://localhost/api/courses/${cid}`, { method: 'DELETE' }), {
         params: Promise.resolve({ id: cid }),

@@ -28,11 +28,13 @@ import {
   ChapterSchema,
   CourseBundleManifestSchema,
   CourseSchema,
+  ExamLogRecordSchema,
   ExerciseBatchArtifactSchema,
   ManualPageOverrideSchema,
   MasteryLogRecordSchema,
   QuestionOverridesArtifactSchema,
   SegmentSchema,
+  StudyActivityEventSchema,
   VlmPageArtifactSchema,
   type ChapterKind,
   type Course,
@@ -141,6 +143,7 @@ export interface ImportCourseBundleStats {
   ankiCardCount: number;
   importedRawFiles: number;
   importedMasteryCount: number;
+  importedExamCount: number;
   importedOverrideCount: number;
   importedImageCount: number;
 }
@@ -149,6 +152,7 @@ export interface ImportCourseBundleResult {
   course: Course;
   manifest: CourseBundleManifest;
   stats: ImportCourseBundleStats;
+  warnings?: string[];
 }
 
 function assertSafeIdentifier(id: string, label: string): void {
@@ -382,11 +386,19 @@ export async function exportCourseBundle(
     }
   }
 
-  // 5. Optional mastery log
+  // 5. Optional mastery log, study activity & exam history (strictly opt-in via includeMastery for privacy!)
   if (includeMastery) {
     const mPath = store.masteryPath(courseId);
     if (await fileExistsStrict(mPath)) {
       entries.push({ name: 'mastery.jsonl', filePath: mPath });
+    }
+    const ePath = store.examsPath(courseId);
+    if (await fileExistsStrict(ePath)) {
+      entries.push({ name: 'exams.jsonl', filePath: ePath });
+    }
+    const actPath = store.studyActivityPath(courseId);
+    if (await fileExistsStrict(actPath)) {
+      entries.push({ name: 'study-activity.jsonl', filePath: actPath });
     }
   }
 
@@ -651,8 +663,10 @@ export async function importCourseBundle(
     let importedNotesCount = 0;
     let importedRawFiles = 0;
     let importedMasteryCount = 0;
+    let importedExamCount = 0;
     let importedOverrideCount = 0;
     let importedImageCount = 0;
+    const warnings: string[] = [];
 
     // Strict allowlist pass over ZIP entries (ignores unknown/forbidden entries such as config.json, .env, jobs/, .lock)
     for (const entry of zip.entries) {
@@ -927,6 +941,69 @@ export async function importCourseBundle(
         continue;
       }
 
+      // Exam history JSONL: `exams.jsonl` (fault-tolerant per-line parse matching runtime readJsonl)
+      if (name === 'exams.jsonl') {
+        claimDestination('exams.jsonl', name);
+        const buf = await zip.readEntryBuffer(name, limits.maxJsonEntryBytes);
+        const validLines: string[] = [];
+        const rawLines = buf.toString('utf8').split(/\r?\n/);
+        for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+          const line = rawLines[lineIdx]!;
+          if (!line.trim()) continue;
+          try {
+            const decoded = JSON.parse(line) as unknown;
+            const parsedLine = ExamLogRecordSchema.parse(decoded);
+            const rewritten = parsedLine.record
+              ? {
+                  ...parsedLine,
+                  record: {
+                    ...parsedLine.record,
+                    courseId: newCourseId,
+                  },
+                }
+              : parsedLine;
+            validLines.push(JSON.stringify(rewritten));
+          } catch (err) {
+            const msg = `已跳过课程包 exams.jsonl 第 ${lineIdx + 1} 行损坏记录：${err instanceof Error ? err.message : String(err)}`;
+            warnings.push(msg);
+            console.warn(`[TraceNote] ${msg}`);
+          }
+        }
+        importedExamCount = validLines.length;
+        if (validLines.length > 0) {
+          await writeFileAtomic(path.join(stagingDir, 'exams.jsonl'), `${validLines.join('\n')}\n`);
+        }
+        continue;
+      }
+
+      // Append-only study activity JSONL: `study-activity.jsonl`
+      if (name === 'study-activity.jsonl') {
+        claimDestination('study-activity.jsonl', name);
+        const buf = await zip.readEntryBuffer(name, limits.maxJsonEntryBytes);
+        const validLines: string[] = [];
+        const rawLines = buf.toString('utf8').split(/\r?\n/);
+        for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+          const line = rawLines[lineIdx]!;
+          if (!line.trim()) continue;
+          try {
+            const decoded = JSON.parse(line) as unknown;
+            const parsedEv = StudyActivityEventSchema.parse(decoded);
+            validLines.push(JSON.stringify(parsedEv));
+          } catch (err) {
+            const msg = `已跳过课程包 study-activity.jsonl 第 ${lineIdx + 1} 行损坏记录：${err instanceof Error ? err.message : String(err)}`;
+            warnings.push(msg);
+            console.warn(`[TraceNote] ${msg}`);
+          }
+        }
+        if (validLines.length > 0) {
+          await writeFileAtomic(
+            path.join(stagingDir, 'study-activity.jsonl'),
+            `${validLines.join('\n')}\n`,
+          );
+        }
+        continue;
+      }
+
       // Raw source files: `raw/<filename>` (O(1) RAM stream extraction + SHA-256 & byteSize check)
       if (name.startsWith('raw/')) {
         const safeRel = normalizeSafeRawRelativePath(name);
@@ -1010,9 +1087,11 @@ export async function importCourseBundle(
         ankiCardCount: rewrittenCourse.stats.ankiCardCount,
         importedRawFiles,
         importedMasteryCount,
+        importedExamCount,
         importedOverrideCount,
         importedImageCount,
       },
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   } catch (err) {
     if (stagingDir) {

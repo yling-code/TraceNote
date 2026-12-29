@@ -1,0 +1,2078 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  CourseNotesError,
+  CourseNotesService,
+  DEMO_COURSE_ID,
+  ReadOnlyCourseError,
+  ReadOnlyDemoError,
+  ValidationError,
+  buildSyntheticPdf,
+  computeQuestionDedupeHash,
+  generateQuestionVariantsWithLLM,
+  materializeQuestionVariants,
+  openZipArchive,
+  parseBridgeTaskId,
+  writeZipArchiveToFile,
+  type LLMProvider,
+} from '../src/index.js';
+import {
+  ExamLogRecordSchema,
+  QuestionSchema,
+  SCHEMA_VERSION,
+  buildCourseGlobalIndex,
+  collectCourseFormulaHandbook,
+  computeStudyAnalytics,
+  exportExamPaperToMarkdown,
+  exportFormulaHandbookMarkdown,
+  extractChoiceLetters,
+  formatLocalDateKey,
+  generateMockExamPaper,
+  getFormulaCitationKey,
+  gradeChoiceAnswer,
+  gradeExamSubmission,
+  mapExamOutcomeToMastery,
+  resolveQuestionOrigin,
+  searchCourseGlobal,
+  suggestExamQuestionOutcome,
+  type Chapter,
+  type ChapterNotesJSON,
+  type ExamSessionRecord,
+  type MasteryLogRecord,
+  type Question,
+  type QuestionMasteryEntry,
+} from '../src/shared.js';
+
+const tmpDirs: string[] = [];
+
+async function makeTmpDir(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cn-v06-sprint-'));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tmpDirs.length > 0) {
+    await fs.rm(tmpDirs.pop()!, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+function makeTestChapters(): Chapter[] {
+  return [
+    {
+      id: 'ch_01',
+      courseId: 'crs_test',
+      index: 1,
+      title: '第一章 微分中值定理',
+      level: 0,
+      kind: 'lecture',
+      origin: 'pdf_outline',
+      pdfSourceId: 'src_1',
+      pageStart: 1,
+      pageEnd: 3,
+      pdfSegmentIds: [],
+      transcriptSegmentIds: [],
+      alignment: null,
+      charCount: 1200,
+      warnings: [],
+    },
+    {
+      id: 'ch_02',
+      courseId: 'crs_test',
+      index: 2,
+      title: '第二章 泰勒公式与极限',
+      level: 0,
+      kind: 'lecture',
+      origin: 'pdf_outline',
+      pdfSourceId: 'src_1',
+      pageStart: 4,
+      pageEnd: 6,
+      pdfSegmentIds: [],
+      transcriptSegmentIds: [],
+      alignment: null,
+      charCount: 1400,
+      warnings: [],
+    },
+    {
+      id: 'ch_03',
+      courseId: 'crs_test',
+      index: 3,
+      title: '第三章 课后习题集',
+      level: 0,
+      kind: 'exercise',
+      origin: 'pdf_outline',
+      pdfSourceId: 'src_1',
+      pageStart: 7,
+      pageEnd: 9,
+      pdfSegmentIds: [],
+      transcriptSegmentIds: [],
+      alignment: null,
+      charCount: 900,
+      warnings: [],
+    },
+  ];
+}
+
+function makeTestQuestions(): Question[] {
+  return [
+    {
+      id: 'q1',
+      courseId: 'crs_test',
+      chapterId: 'ch_01',
+      type: 'choice',
+      difficulty: 'easy',
+      stem: '罗尔定理成立必须满足闭区间连续、开区间可导以及什么条件？',
+      options: ['A. 端点函数值相等', 'B. 单调递增', 'C. 二阶可导', 'D. 有界即可'],
+      answer: 'A',
+      explanation: '罗尔定理三条件为闭区间连续、开区间可导、f(a)=f(b)。',
+      citations: [{ kind: 'pdf', label: 'p.1', sourceId: 'src_1', page: 1, confidence: 'high' }],
+      inferred: false,
+      confidence: 'high',
+      dedupeHash: 'hash_q1',
+    },
+    {
+      id: 'q2',
+      courseId: 'crs_test',
+      chapterId: 'ch_01',
+      type: 'fill_blank',
+      difficulty: 'medium',
+      stem: '计算极限 $\\lim_{x\\to 0}\\frac{\\sin x}{2x}$ 的值为______。',
+      answer: '$1/2$',
+      explanation: '利用重要极限 $\\lim_{x\\to 0}\\frac{\\sin x}{x}=1$ 得 $1/2$。',
+      citations: [{ kind: 'pdf', label: 'p.2', sourceId: 'src_1', page: 2, confidence: 'high' }],
+      inferred: false,
+      confidence: 'high',
+      dedupeHash: 'hash_q2',
+    },
+    {
+      id: 'q3',
+      courseId: 'crs_test',
+      chapterId: 'ch_02',
+      type: 'choice',
+      difficulty: 'medium',
+      stem: '使用泰勒展开求局部极限时，应优先选用哪种余项形式？',
+      options: ['A. 拉格朗日余项', 'B. 佩亚诺余项', 'C. 积分余项', 'D. 柯西余项'],
+      answer: 'B',
+      explanation: '佩亚诺余项刻画局部高阶无穷小，最适合极限化简。',
+      citations: [{ kind: 'pdf', label: 'p.5', sourceId: 'src_1', page: 5, confidence: 'high' }],
+      inferred: false,
+      confidence: 'high',
+      dedupeHash: 'hash_q3',
+    },
+    {
+      id: 'q4',
+      courseId: 'crs_test',
+      chapterId: 'ch_02',
+      type: 'short_answer',
+      difficulty: 'medium',
+      stem: '简述洛必达法则失效的典型情形及处理策略。',
+      answer: '导数比值极限震荡不存在时法则失效，应改用等价无穷小或拆项约分。',
+      explanation: '洛必达法则为充分非必要条件。',
+      citations: [{ kind: 'pdf', label: 'p.4', sourceId: 'src_1', page: 4, confidence: 'high' }],
+      inferred: false,
+      confidence: 'high',
+      dedupeHash: 'hash_q4',
+    },
+    {
+      id: 'q5',
+      courseId: 'crs_test',
+      chapterId: 'ch_03',
+      sourceNumber: '习题3-1',
+      type: 'calculation',
+      difficulty: 'hard',
+      stem: '求函数 $f(x)=x^3-3x$ 在 $[-2,2]$ 上的最大值与最小值。',
+      answer: '最大值为 2，最小值为 -2',
+      explanation: "求导 $f'(x)=3x^2-3=0$ 得驻点 $x=\\pm 1$，比较端点与驻点值即得。",
+      userNote: '容易忘记比较闭区间端点 $x=-2$ 和 $x=2$！',
+      stemImageIds: ['qimg_stem0001.png'],
+      citations: [{ kind: 'pdf', label: 'p.7', sourceId: 'src_1', page: 7, confidence: 'high' }],
+      inferred: false,
+      confidence: 'high',
+      dedupeHash: 'hash_q5',
+    },
+    {
+      id: 'q6',
+      courseId: 'crs_test',
+      chapterId: 'ch_03',
+      sourceNumber: '习题3-2',
+      type: 'choice',
+      difficulty: 'easy',
+      stem: '下列哪两个条件对多选正确？（多选示例）',
+      options: ['A. 连续', 'B. 可导', 'C. 恒为常数', 'D. 必须为偶函数'],
+      answer: 'A, B',
+      explanation: '多选题需要同时满足连续与可导。',
+      citations: [{ kind: 'pdf', label: 'p.8', sourceId: 'src_1', page: 8, confidence: 'high' }],
+      inferred: false,
+      confidence: 'high',
+      dedupeHash: 'hash_q6',
+    },
+    // Deliberate duplicate dedupeHash of q1 to test exam deduplication!
+    {
+      id: 'q1_dup',
+      courseId: 'crs_test',
+      chapterId: 'ch_01',
+      type: 'choice',
+      difficulty: 'easy',
+      stem: '罗尔定理成立必须满足闭区间连续、开区间可导以及什么条件？',
+      options: ['A. 端点函数值相等', 'B. 单调递增', 'C. 二阶可导', 'D. 有界即可'],
+      answer: 'A',
+      explanation: '重复题干，不得同时出现在同一张试卷。',
+      citations: [{ kind: 'pdf', label: 'p.1', sourceId: 'src_1', page: 1, confidence: 'high' }],
+      inferred: false,
+      confidence: 'high',
+      dedupeHash: 'hash_q1',
+    },
+  ];
+}
+
+function makeTestNotes(): Map<string, ChapterNotesJSON> {
+  const mk = (
+    chapterId: string,
+    chapterTitle: string,
+    formulas: ChapterNotesJSON['formulas'],
+    concepts: ChapterNotesJSON['full']['concepts'],
+    derivations: ChapterNotesJSON['full']['derivations'],
+    pitfalls: ChapterNotesJSON['full']['pitfalls'],
+  ): ChapterNotesJSON => ({
+    schemaVersion: SCHEMA_VERSION,
+    promptVersion: 'v1.0',
+    inputHash: `hash_${chapterId}`,
+    courseId: 'crs_test',
+    chapterId,
+    chapterTitle,
+    generatedAt: '2026-05-01T08:00:00.000Z',
+    providerModel: 'mock',
+    usage: { inputTokens: 100, outputTokens: 100, estimatedCost: 0, currency: 'CNY' },
+    summary: { overview: `${chapterTitle}概览`, keyTakeaways: [], examFocus: [] },
+    formulas,
+    full: { concepts, derivations, examples: [], pitfalls },
+    supplements: [],
+    warnings: [],
+  });
+
+  const m = new Map<string, ChapterNotesJSON>();
+  m.set(
+    'ch_01',
+    mk(
+      'ch_01',
+      '第一章 微分中值定理',
+      [
+        {
+          id: 'f_1',
+          name: '拉格朗日中值公式',
+          latex: "\\frac{f(b)-f(a)}{b-a} = f'(\\xi)",
+          variables: 'a, b 为区间端点，\\xi \\in (a,b)',
+          conditions: '在 [a,b] 连续、(a,b) 可导',
+          citations: [
+            { kind: 'pdf', label: 'p.2', sourceId: 'src_1', page: 2, confidence: 'high' },
+          ],
+          inferred: false,
+          confidence: 'high',
+        },
+      ],
+      [
+        {
+          title: '费马引理与驻点关系',
+          explanation: '可导极值点必为驻点，反之不成立（反例 $y=x^3$）。',
+          citations: [
+            { kind: 'pdf', label: 'p.1', sourceId: 'src_1', page: 1, confidence: 'high' },
+          ],
+          inferred: false,
+          confidence: 'high',
+        },
+      ],
+      [
+        {
+          title: '柯西中值定理辅助函数构造',
+          steps: [
+            '令 k=(f(b)-f(a))/(g(b)-g(a))',
+            '构造 phi(x)=f(x)-f(a)-k(g(x)-g(a)) 应用罗尔定理',
+          ],
+          citations: [
+            { kind: 'pdf', label: 'p.3', sourceId: 'src_1', page: 3, confidence: 'high' },
+          ],
+          inferred: false,
+          confidence: 'high',
+        },
+      ],
+      [
+        {
+          text: '漏写闭区间连续条件会导致中值定理证明丢步骤分。',
+          citations: [
+            { kind: 'pdf', label: 'p.1', sourceId: 'src_1', page: 1, confidence: 'high' },
+          ],
+          inferred: false,
+          confidence: 'high',
+        },
+      ],
+    ),
+  );
+
+  m.set(
+    'ch_02',
+    mk(
+      'ch_02',
+      '第二章 泰勒公式与极限',
+      [
+        // Duplicate of f_1 with extra spacing & math delimiters -> should deduplicate!
+        {
+          id: 'f_2_dup',
+          name: '拉格朗日中值公式',
+          latex: "$$\\frac{f(b) - f(a)}{b - a} = f'(\\xi) \\quad$$",
+          variables: 'a, b 为端点',
+          citations: [
+            { kind: 'pdf', label: 'p.4', sourceId: 'src_1', page: 4, confidence: 'high' },
+          ],
+          inferred: false,
+          confidence: 'high',
+        },
+        {
+          id: 'f_2_taylor',
+          name: '带佩亚诺余项的泰勒公式',
+          latex: 'f(x) = \\sum_{k=0}^n \\frac{f^{(k)}(x_0)}{k!}(x-x_0)^k + o((x-x_0)^n)',
+          variables: 'x_0 为展开中心，o((x-x_0)^n) 为高阶无穷小',
+          conditions: 'f 在 x_0 处具有 n 阶导数',
+          citations: [
+            { kind: 'pdf', label: 'p.5', sourceId: 'src_1', page: 5, confidence: 'high' },
+          ],
+          inferred: false,
+          confidence: 'high',
+        },
+      ],
+      [
+        {
+          title: '上下同阶展开原则',
+          explanation: '求分式极限时分子分母展开到同一最低非零阶次。',
+          citations: [
+            { kind: 'pdf', label: 'p.5', sourceId: 'src_1', page: 5, confidence: 'high' },
+          ],
+          inferred: false,
+          confidence: 'high',
+        },
+      ],
+      [],
+      [
+        {
+          text: '遇到震荡项盲目套用洛必达法则可能误判极限不存在。',
+          citations: [
+            { kind: 'pdf', label: 'p.4', sourceId: 'src_1', page: 4, confidence: 'high' },
+          ],
+          inferred: false,
+          confidence: 'high',
+        },
+      ],
+    ),
+  );
+
+  return m;
+}
+
+describe('v0.6.0 Sprint Features — Core Engines, Persistence, Bundle Privacy & Bridge', () => {
+  it('1. Mock exam engine: chapter-balanced sampling, dedupeHash dedup, typeMix/origin/pool/seed, grading, mastery mapping & blank/answer Markdown export', () => {
+    const chapters = makeTestChapters();
+    const questions = makeTestQuestions();
+    const nowMs = Date.parse('2026-05-10T10:00:00.000Z');
+
+    const masteryMap: Record<string, QuestionMasteryEntry> = {
+      q1: {
+        questionId: 'q1',
+        chapterId: 'ch_01',
+        dedupeHash: 'hash_q1',
+        status: 'wrong',
+        attempts: 1,
+        updatedAt: '2026-05-09T10:00:00.000Z',
+        nextReviewAt: '2026-05-09T10:00:00.000Z',
+      },
+      q3: {
+        questionId: 'q3',
+        chapterId: 'ch_02',
+        dedupeHash: 'hash_q3',
+        status: 'review',
+        attempts: 1,
+        updatedAt: '2026-05-09T10:00:00.000Z',
+        nextReviewAt: '2026-05-15T10:00:00.000Z', // future -> NOT due today
+      },
+      q5: {
+        questionId: 'q5',
+        chapterId: 'ch_03',
+        dedupeHash: 'hash_q5',
+        status: 'mastered',
+        attempts: 2,
+        updatedAt: '2026-05-08T10:00:00.000Z',
+        nextReviewAt: '2026-05-20T10:00:00.000Z',
+      },
+    };
+
+    // 1a. Full pool with seed determinism + zero duplicates (q1_dup dropped!)
+    const paperA = generateMockExamPaper({
+      courseId: 'crs_test',
+      courseTitle: '高等数学',
+      chapters,
+      questions,
+      masteryMap,
+      count: 6,
+      seed: 'fixed-seed-2026',
+      nowMs,
+    });
+    const paperB = generateMockExamPaper({
+      courseId: 'crs_test',
+      courseTitle: '高等数学',
+      chapters,
+      questions,
+      masteryMap,
+      count: 6,
+      seed: 'fixed-seed-2026',
+      nowMs,
+    });
+    expect(paperA.questionCount).toBe(6);
+    expect(paperA.questions.map((q) => q.questionId)).toEqual(
+      paperB.questions.map((q) => q.questionId),
+    );
+    const dedupeSet = new Set(paperA.questions.map((q) => q.dedupeHash));
+    expect(dedupeSet.size).toBe(6);
+
+    // 1b. Chapter-balanced sampling when picking 3 from 3 chapters -> exactly 1 per chapter!
+    const balanced = generateMockExamPaper({
+      courseId: 'crs_test',
+      chapters,
+      questions,
+      count: 3,
+      seed: 'balance-check',
+      nowMs,
+    });
+    expect(balanced.questionCount).toBe(3);
+    expect(new Set(balanced.questions.map((q) => q.chapterId)).size).toBe(3);
+
+    // 1c. Origin filter ('book' vs 'ai_generated'), chapterIds multi-select, and pool filters
+    const bookPaper = generateMockExamPaper({
+      courseId: 'crs_test',
+      chapters,
+      questions,
+      origin: 'book',
+      count: 10,
+      seed: 'book-only',
+      nowMs,
+    });
+    expect(bookPaper.questions.map((q) => q.questionId).sort()).toEqual(['q5', 'q6']);
+
+    const aiPaper = generateMockExamPaper({
+      courseId: 'crs_test',
+      chapters,
+      questions,
+      origin: 'ai_generated',
+      chapterIds: ['ch_01', 'ch_02'],
+      count: 10,
+      seed: 'ai-only',
+      nowMs,
+    });
+    expect(aiPaper.questions.every((q) => q.chapterId === 'ch_01' || q.chapterId === 'ch_02')).toBe(
+      true,
+    );
+    expect(aiPaper.questionCount).toBe(4);
+
+    const needsReviewPaper = generateMockExamPaper({
+      courseId: 'crs_test',
+      chapters,
+      questions,
+      masteryMap,
+      pool: 'needs_review',
+      count: 10,
+      nowMs,
+    });
+    expect(needsReviewPaper.questions.map((q) => q.questionId).sort()).toEqual(['q1', 'q3']);
+
+    const dueTodayPaper = generateMockExamPaper({
+      courseId: 'crs_test',
+      chapters,
+      questions,
+      masteryMap,
+      pool: 'due_today',
+      count: 10,
+      nowMs,
+    });
+    expect(dueTodayPaper.questions.map((q) => q.questionId)).toEqual(['q1']);
+
+    const unmarkedPaper = generateMockExamPaper({
+      courseId: 'crs_test',
+      chapters,
+      questions,
+      masteryMap,
+      pool: 'unmarked',
+      count: 10,
+      nowMs,
+    });
+    expect(unmarkedPaper.questions.map((q) => q.questionId).sort()).toEqual(['q2', 'q4', 'q6']);
+
+    // 1d. TypeMix quota: 1 choice + 1 calculation = 2 questions
+    const mixPaper = generateMockExamPaper({
+      courseId: 'crs_test',
+      chapters,
+      questions,
+      typeMix: { choice: 1, calculation: 1 },
+      seed: 'mix-seed',
+      nowMs,
+    });
+    expect(mixPaper.questionCount).toBe(2);
+    expect(mixPaper.questions.filter((q) => q.type === 'choice')).toHaveLength(1);
+    expect(mixPaper.questions.filter((q) => q.type === 'calculation')).toHaveLength(1);
+
+    // 1e. Grading: choice normalization ("a.", "A"), multi-choice partial ("A"), numeric fill_blank ("0.5" == "$1/2$"), manual override, unanswered
+    const graded = gradeExamSubmission(
+      paperA,
+      [
+        { questionId: 'q1', userAnswer: 'a.' }, // normalized lowercase + dot -> correct (5/5)
+        { questionId: 'q2', userAnswer: '0.5' }, // numeric equivalence to $1/2$ -> correct (5/5)
+        { questionId: 'q3', userAnswer: 'D' }, // wrong (0/5)
+        { questionId: 'q4', userAnswer: '拆项约分', manualOutcome: 'partial' }, // manual override -> partial (5/10)
+        { questionId: 'q5', userAnswer: '' }, // unanswered (0/15)
+        { questionId: 'q6', userAnswer: 'A' }, // multi-choice subset -> auto partial (2.5/5)
+      ],
+      {
+        startedAt: '2026-05-10T09:30:00.000Z',
+        submittedAt: '2026-05-10T10:00:00.000Z',
+      },
+    );
+
+    const byQ = new Map(graded.results.map((r) => [r.questionId, r]));
+    expect(byQ.get('q1')?.outcome).toBe('correct');
+    expect(byQ.get('q2')?.outcome).toBe('correct');
+    expect(byQ.get('q3')?.outcome).toBe('wrong');
+    expect(byQ.get('q4')?.outcome).toBe('partial');
+    expect(byQ.get('q4')?.earnedPoints).toBe(5);
+    expect(byQ.get('q5')?.outcome).toBe('unanswered');
+    expect(byQ.get('q6')?.autoSuggestedOutcome).toBe('partial');
+    expect(byQ.get('q6')?.earnedPoints).toBe(2.5);
+
+    expect(graded.elapsedSec).toBe(1800);
+    expect(graded.totalPoints).toBe(45);
+    expect(graded.earnedPoints).toBe(17.5);
+    expect(graded.weakChapterIds).toContain('ch_02');
+    expect(graded.weakChapterIds).toContain('ch_03');
+    expect(graded.weakChapterIds).not.toContain('ch_01'); // ch_01 scored 10/10 (100%)
+
+    // 1f. Outcome -> Mastery mapping
+    expect(mapExamOutcomeToMastery('correct')).toBe('mastered');
+    expect(mapExamOutcomeToMastery('partial')).toBe('review');
+    expect(mapExamOutcomeToMastery('wrong')).toBe('wrong');
+    expect(mapExamOutcomeToMastery('unanswered')).toBeNull();
+
+    // 1g. Markdown export: blank_paper MUST NOT leak any answer or explanation; answer_key MUST include them
+    const blankMd = exportExamPaperToMarkdown(paperA, 'blank_paper');
+    expect(blankMd).toContain('罗尔定理成立必须满足');
+    expect(blankMd).toContain('qimg_stem0001.png');
+    expect(blankMd).toContain('5 分');
+    expect(blankMd).not.toContain('最大值为 2，最小值为 -2');
+    expect(blankMd).not.toContain('佩亚诺余项刻画局部高阶无穷小');
+    expect(blankMd).not.toContain('参考答案');
+
+    const keyMd = exportExamPaperToMarkdown(paperA, 'answer_key');
+    expect(keyMd).toContain('参考答案与解析');
+    expect(keyMd).toContain('最大值为 2，最小值为 -2');
+    expect(keyMd).toContain('佩亚诺余项刻画局部高阶无穷小');
+    expect(keyMd).toContain('`[p.7]`');
+
+    const combinedMd = exportExamPaperToMarkdown(paperA, 'combined');
+    expect(combinedMd).toContain('**作答**');
+    expect(combinedMd).toContain('## 参考答案与解析');
+    expect(combinedMd).toContain('最大值为 2，最小值为 -2');
+  });
+
+  it('2. Study analytics: cross-midnight timezone heatmap, streaks, weak chapter ranking, and readonly localStorage compatibility', () => {
+    const chapters = makeTestChapters();
+    const questions = makeTestQuestions().filter((q) => q.id !== 'q1_dup');
+    // Reference "today" in UTC+8 (+480): 2026-05-10 12:00 CST (2026-05-10T04:00:00Z)
+    const nowMs = Date.parse('2026-05-10T04:00:00.000Z');
+
+    // Cross-midnight timestamp: 2026-05-09T17:30:00Z is 2026-05-10 01:30 in UTC+8 (+480),
+    // but 2026-05-09 in UTC (0)!
+    const logs: MasteryLogRecord[] = [
+      // Historical 4-day streak: May 1..4 (UTC+8)
+      {
+        op: 'set',
+        questionId: 'q1',
+        chapterId: 'ch_01',
+        at: '2026-05-01T02:00:00.000Z',
+        entry: {
+          questionId: 'q1',
+          chapterId: 'ch_01',
+          dedupeHash: 'hash_q1',
+          status: 'wrong',
+          attempts: 1,
+          updatedAt: '2026-05-01T02:00:00.000Z',
+        },
+      },
+      {
+        op: 'set',
+        questionId: 'q2',
+        chapterId: 'ch_01',
+        at: '2026-05-02T02:00:00.000Z',
+        entry: {
+          questionId: 'q2',
+          chapterId: 'ch_01',
+          dedupeHash: 'hash_q2',
+          status: 'mastered',
+          attempts: 1,
+          updatedAt: '2026-05-02T02:00:00.000Z',
+        },
+      },
+      {
+        op: 'set',
+        questionId: 'q3',
+        chapterId: 'ch_02',
+        at: '2026-05-03T02:00:00.000Z',
+        entry: {
+          questionId: 'q3',
+          chapterId: 'ch_02',
+          dedupeHash: 'hash_q3',
+          status: 'review',
+          attempts: 1,
+          updatedAt: '2026-05-03T02:00:00.000Z',
+        },
+      },
+      {
+        op: 'set',
+        questionId: 'q4',
+        chapterId: 'ch_02',
+        at: '2026-05-04T02:00:00.000Z',
+        entry: {
+          questionId: 'q4',
+          chapterId: 'ch_02',
+          dedupeHash: 'hash_q4',
+          status: 'mastered',
+          attempts: 1,
+          updatedAt: '2026-05-04T02:00:00.000Z',
+        },
+      },
+      // Current 2-day streak in UTC+8: May 9 + May 10 (cross-midnight 17:30Z -> May 10 01:30+08:00)
+      {
+        op: 'set',
+        questionId: 'q5',
+        chapterId: 'ch_03',
+        at: '2026-05-09T03:00:00.000Z',
+        entry: {
+          questionId: 'q5',
+          chapterId: 'ch_03',
+          dedupeHash: 'hash_q5',
+          status: 'wrong',
+          attempts: 1,
+          updatedAt: '2026-05-09T03:00:00.000Z',
+        },
+      },
+      {
+        op: 'set',
+        questionId: 'q6',
+        chapterId: 'ch_03',
+        at: '2026-05-09T17:30:00.000Z', // May 10 in UTC+8!
+        entry: {
+          questionId: 'q6',
+          chapterId: 'ch_03',
+          dedupeHash: 'hash_q6',
+          status: 'wrong',
+          attempts: 1,
+          updatedAt: '2026-05-09T17:30:00.000Z',
+        },
+      },
+    ];
+
+    const utc8Analytics = computeStudyAnalytics({
+      chapters,
+      questions,
+      masteryRecords: logs,
+      days: 84,
+      nowMs,
+      tzOffsetMinutes: 480,
+    });
+
+    expect(utc8Analytics.heatmap).toHaveLength(84);
+    expect(utc8Analytics.todayDate).toBe('2026-05-10');
+    expect(utc8Analytics.streak.studiedToday).toBe(true);
+    expect(utc8Analytics.streak.currentStreak).toBe(2);
+    expect(utc8Analytics.streak.longestStreak).toBe(4);
+    expect(utc8Analytics.streak.totalAttempts).toBe(6);
+
+    // Same timestamps under UTC (0): 17:30Z stays on May 9 -> studiedToday=false, currentStreak=1 (yesterday active)
+    const utc0Analytics = computeStudyAnalytics({
+      chapters,
+      questions,
+      masteryRecords: logs,
+      days: 14,
+      nowMs,
+      tzOffsetMinutes: 0,
+    });
+    expect(utc0Analytics.streak.studiedToday).toBe(false);
+    expect(utc0Analytics.streak.currentStreak).toBe(1);
+    const may9Utc0 = utc0Analytics.heatmap.find((d) => d.date === '2026-05-09')!;
+    expect(may9Utc0.count).toBe(2);
+    expect(may9Utc0.level).toBe(1);
+
+    // Weak chapters ranking: ch_03 has 2/2 wrong (100% wrongDensity) -> MUST rank #1 weakest!
+    // ch_01 has 1 wrong + 1 mastered (50% wrongDensity) -> #2; ch_02 has 1 review + 1 mastered -> #3
+    expect(utc8Analytics.weakChapters.map((c) => c.chapterId)).toEqual(['ch_03', 'ch_01', 'ch_02']);
+    expect(utc8Analytics.weakChapters[0]!.wrongDensity).toBe(1);
+    expect(utc8Analytics.weakChapters[0]!.recommendedAction).toBe('drill_wrong');
+
+    // Also works with browser readonly localStorage Record<string, QuestionMasteryEntry> + non-synced exam record!
+    const localMap: Record<string, QuestionMasteryEntry> = {
+      q5: {
+        questionId: 'q5',
+        chapterId: 'ch_03',
+        dedupeHash: 'hash_q5',
+        status: 'wrong',
+        attempts: 3,
+        updatedAt: '2026-05-10T02:00:00.000Z',
+      },
+    };
+    const fakeExam: ExamSessionRecord = {
+      id: 'exam_local1',
+      courseId: 'crs_test',
+      title: '冲刺卷',
+      startedAt: '2026-05-10T01:00:00.000Z',
+      submittedAt: '2026-05-10T01:30:00.000Z',
+      elapsedSec: 1800,
+      totalQuestions: 4,
+      answeredCount: 4,
+      correctCount: 3,
+      partialCount: 0,
+      wrongCount: 1,
+      unansweredCount: 0,
+      totalPoints: 20,
+      earnedPoints: 15,
+      scorePercent: 75,
+      accuracy: 0.75,
+      chapterScores: [],
+      weakChapterIds: ['ch_03'],
+      results: [],
+      masterySynced: false,
+    };
+    const localAnalytics = computeStudyAnalytics({
+      chapters,
+      questions,
+      masteryRecords: localMap,
+      examRecords: [fakeExam],
+      days: 14,
+      nowMs,
+      tzOffsetMinutes: 480,
+    });
+    const todayBucket = localAnalytics.heatmap[localAnalytics.heatmap.length - 1]!;
+    expect(todayBucket.date).toBe('2026-05-10');
+    // Snapshot-only map counts at most 1 per card (never dumps historical attempts: 3 onto a single day!)
+    expect(todayBucket.count).toBe(5); // 1 snapshot practice + 4 unsynced exam questions
+    expect(todayBucket.level).toBe(2);
+    expect(localAnalytics.streak.averageExamScorePercent).toBe(75);
+  });
+
+  it('3. Global cross-chapter search & deduplicated formula handbook with Markdown export', () => {
+    const chapters = makeTestChapters();
+    const notesByChapter = makeTestNotes();
+    const questions = makeTestQuestions().filter((q) => q.id !== 'q1_dup');
+
+    const index = buildCourseGlobalIndex({
+      courseId: 'crs_test',
+      chapters,
+      notesByChapterId: notesByChapter,
+      questions,
+    });
+    expect(index.counts.formula).toBe(3);
+    expect(index.counts.concept).toBe(3); // 2 concepts + 1 derivation
+    expect(index.counts.pitfall).toBe(2);
+    expect(index.counts.question).toBe(6);
+
+    // Search across chapters for formula by LaTeX / name
+    const fRes = searchCourseGlobal(index, '佩亚诺');
+    expect(fRes.totalHits).toBeGreaterThanOrEqual(2);
+    expect(fRes.hits[0]!.kind).toBe('formula');
+    expect(fRes.hits[0]!.tab).toBe('reader');
+    expect(fRes.hits[0]!.targetId).toBe('f_2_taylor');
+    expect(fRes.hits[0]!.citations[0]?.page).toBe(5);
+
+    // Search question by sourceNumber ("3-1") AND by userNote ("闭区间端点")
+    const qNumRes = searchCourseGlobal(index, '3-1', { kinds: ['question'] });
+    expect(qNumRes.hits[0]!.targetId).toBe('q5');
+    expect(qNumRes.hits[0]!.tab).toBe('quiz');
+    expect(qNumRes.hits[0]!.citations[0]?.page).toBe(7);
+
+    const noteRes = searchCourseGlobal(index, '闭区间端点');
+    expect(noteRes.hits.some((h) => h.targetId === 'q5' && h.matchedField === 'userNote')).toBe(
+      true,
+    );
+
+    // Search derivation & pitfall
+    const derivRes = searchCourseGlobal(index, '柯西中值定理辅助函数');
+    expect(derivRes.hits[0]!.kind).toBe('concept');
+    expect(derivRes.hits[0]!.subKind).toBe('derivation');
+
+    const pitRes = searchCourseGlobal(index, '震荡项', { kinds: ['pitfall'] });
+    expect(pitRes.hits).toHaveLength(1);
+    expect(pitRes.hits[0]!.chapterId).toBe('ch_02');
+
+    // Empty query returns counts + quick preview
+    const emptyRes = searchCourseGlobal(index, '   ');
+    expect(emptyRes.hits).toEqual([]);
+    expect(emptyRes.counts.total).toBe(index.counts.total);
+    expect(emptyRes.preview && emptyRes.preview.length).toBeGreaterThan(0);
+
+    // Formula handbook: deduplicates identical (name + normalized LaTeX) across ch_01 & ch_02!
+    const handbook = collectCourseFormulaHandbook(chapters, notesByChapter);
+    expect(handbook.totalRawFormulas).toBe(3);
+    expect(handbook.totalUniqueFormulas).toBe(2);
+    expect(handbook.dedupedCount).toBe(1);
+    expect(handbook.chapters).toHaveLength(2);
+    const lagrange = handbook.formulas.find((f) => f.name === '拉格朗日中值公式')!;
+    expect(lagrange.alsoInChapters?.map((c) => c.chapterId)).toEqual(['ch_02']);
+    expect(lagrange.citations.map((c) => c.page)).toEqual([2, 4]);
+
+    const handbookMd = exportFormulaHandbookMarkdown({
+      courseTitle: '高等数学',
+      handbook,
+      exportedAt: '2026-05-10',
+    });
+    expect(handbookMd).toContain('# 高等数学 · 全书公式速查手账');
+    expect(handbookMd).toContain('带佩亚诺余项的泰勒公式');
+    expect(handbookMd).toContain('$$');
+    expect(handbookMd).toContain('已去重合并 1 条重复公式');
+  });
+
+  it('4. Service persistence: exam submit + atomic SM-2 mastery sync + delete + global analytics cache + bundle privacy (exams.jsonl excluded by default)', async () => {
+    const dir = await makeTmpDir();
+    const svc = new CourseNotesService({ dataDir: path.join(dir, 'data') });
+
+    const pdfBuf = buildSyntheticPdf({
+      bookmarks: [
+        { title: '第一章 导数讲义', page: 1, level: 0 },
+        { title: '第二章 积分习题', page: 2, level: 0 },
+      ],
+      pages: [
+        {
+          lines: [
+            { text: '第一章 导数讲义', size: 16, bold: true },
+            { text: "导数定义与拉格朗日中值定理：(f(b)-f(a))/(b-a)=f'(xi)。", size: 11 },
+          ],
+        },
+        {
+          lines: [
+            { text: '习题2-1 计算定积分 int_0^1 x dx。', size: 11 },
+            { text: '答：1/2', size: 11 },
+            { text: '习题2-2 求函数 y=x^2 的导数。', size: 11 },
+            { text: '答：2x', size: 11 },
+          ],
+        },
+      ],
+    });
+
+    const course = await svc.createCourse({
+      title: 'v0.6 服务全链路测试课',
+      files: [
+        {
+          name: 'sprint.pdf',
+          kind: 'pdf',
+          buffer: pdfBuf,
+          exercisePageRanges: [{ start: 2, end: 2 }],
+        },
+      ],
+    });
+    await svc.ingestCourse(course.id);
+    const job = await svc.startBuildJob(course.id, {
+      mode: 'full',
+      useMock: true,
+      awaitCompletion: true,
+    });
+    expect(job.status).toBe('completed');
+
+    // Generate mock exam via service & submit with syncMastery=true
+    const paper = await svc.generateMockExam(course.id, { count: 4, seed: 'svc-exam-1' });
+    expect(paper.questionCount).toBe(4);
+
+    const submittedAt = '2026-05-10T08:00:00.000Z';
+    const submitRes = await svc.submitExamSession(course.id, {
+      paper,
+      responses: [
+        {
+          questionId: paper.questions[0]!.questionId,
+          userAnswer: paper.questions[0]!.answer,
+          manualOutcome: 'correct',
+        },
+        {
+          questionId: paper.questions[1]!.questionId,
+          userAnswer: '部分',
+          manualOutcome: 'partial',
+        },
+        { questionId: paper.questions[2]!.questionId, userAnswer: '错', manualOutcome: 'wrong' },
+        { questionId: paper.questions[3]!.questionId, userAnswer: '' }, // unanswered -> untouched!
+      ],
+      startedAt: '2026-05-10T07:45:00.000Z',
+      submittedAt,
+      syncMastery: true,
+    });
+    expect(submitRes.syncedMasteryCount).toBe(3); // unanswered skipped
+    expect(submitRes.record.masterySynced).toBe(true);
+    expect(submitRes.masterySummary?.mastered).toBe(1);
+    expect(submitRes.masterySummary?.review).toBe(1);
+    expect(submitRes.masterySummary?.wrong).toBe(1);
+
+    const masteryAfter = await svc.getCourseMastery(course.id);
+    expect(masteryAfter.items[paper.questions[0]!.questionId]?.status).toBe('mastered');
+    expect(masteryAfter.items[paper.questions[0]!.questionId]?.nextReviewAt).toBeTruthy();
+    expect(masteryAfter.items[paper.questions[1]!.questionId]?.status).toBe('review');
+    expect(masteryAfter.items[paper.questions[2]!.questionId]?.status).toBe('wrong');
+    expect(masteryAfter.items[paper.questions[3]!.questionId]).toBeUndefined();
+
+    // History listing + global analytics + course analytics
+    const history = await svc.listExamSessions(course.id);
+    expect(history).toHaveLength(1);
+    expect(history[0]!.id).toBe(submitRes.record.id);
+
+    const courseAnalytics = await svc.getCourseStudyAnalytics(course.id, {
+      nowMs: Date.parse('2026-05-10T10:00:00.000Z'),
+      tzOffsetMinutes: 480,
+    });
+    // Synced exam should NOT double-count 3 mastery writes + 3 exam questions as 6!
+    expect(courseAnalytics.streak.totalAttempts).toBe(3);
+    expect(courseAnalytics.streak.totalExamSessions).toBe(1);
+
+    const global1 = await svc.getGlobalStudyAnalytics({
+      nowMs: Date.parse('2026-05-10T10:00:00.000Z'),
+      tzOffsetMinutes: 480,
+    });
+    expect(global1.streak.totalAttempts).toBe(3);
+    expect(global1.streak.totalExamSessions).toBe(1);
+
+    // Course bundle privacy: default export MUST NOT leak exams.jsonl!
+    const privBundle = await svc.exportCourseBundle(course.id);
+    try {
+      const zip = await openZipArchive(privBundle.tempZipPath);
+      try {
+        expect(zip.getEntry('exams.jsonl')).toBeUndefined();
+        expect(zip.getEntry('mastery.jsonl')).toBeUndefined();
+      } finally {
+        await zip.close();
+      }
+    } finally {
+      await privBundle.cleanup();
+    }
+
+    // Opt-in includeMastery=true packages exams.jsonl and restores it on import with rewritten courseId!
+    let importedCourseId = '';
+    const fullBundle = await svc.exportCourseBundle(course.id, { includeMastery: true });
+    try {
+      const zip = await openZipArchive(fullBundle.tempZipPath);
+      try {
+        expect(zip.getEntry('exams.jsonl')).toBeDefined();
+      } finally {
+        await zip.close();
+      }
+      const imported = await svc.importCourseBundle(fullBundle.tempZipPath, {
+        titleOverride: '导入含模考记录课',
+      });
+      importedCourseId = imported.course.id;
+      expect(imported.stats.importedExamCount).toBe(1);
+      const importedExams = await svc.listExamSessions(imported.course.id);
+      expect(importedExams).toHaveLength(1);
+      expect(importedExams[0]!.courseId).toBe(imported.course.id);
+    } finally {
+      await fullBundle.cleanup();
+    }
+
+    // Global analytics aggregates across both original & imported courses (2 exam sessions total)
+    const globalBoth = await svc.getGlobalStudyAnalytics({
+      nowMs: Date.parse('2026-05-10T10:00:00.000Z'),
+      tzOffsetMinutes: 480,
+    });
+    expect(globalBoth.streak.totalExamSessions).toBe(2);
+
+    // Delete single exam session cleanly from original course -> global drops to 1
+    expect(await svc.deleteExamSession(course.id, submitRes.record.id)).toBe(true);
+    expect(await svc.deleteExamSession(course.id, submitRes.record.id)).toBe(false);
+    expect(await svc.listExamSessions(course.id)).toHaveLength(0);
+
+    const globalAfterDeleteOne = await svc.getGlobalStudyAnalytics({
+      nowMs: Date.parse('2026-05-10T10:00:00.000Z'),
+      tzOffsetMinutes: 480,
+    });
+    expect(globalAfterDeleteOne.streak.totalExamSessions).toBe(1);
+
+    // Delete imported course -> global drops to 0 (cache invalidated cleanly)
+    await svc.deleteCourse(importedCourseId);
+    const global2 = await svc.getGlobalStudyAnalytics({
+      nowMs: Date.parse('2026-05-10T10:00:00.000Z'),
+      tzOffsetMinutes: 480,
+    });
+    expect(global2.streak.totalExamSessions).toBe(0);
+  });
+
+  it('5. Same-concept variant generation (API mock + dedup + questions-extra persistence + Anki refresh) AND zero-API question_variant bridge task', async () => {
+    const dir = await makeTmpDir();
+    const svc = new CourseNotesService({ dataDir: path.join(dir, 'data') });
+
+    const pdfBuf = buildSyntheticPdf({
+      bookmarks: [
+        { title: '第一章 微分基础', page: 1, level: 0 },
+        { title: '第二章 课后习题', page: 2, level: 0 },
+      ],
+      pages: [
+        { lines: [{ text: '第一章 微分基础：导数定义与链式法则。', size: 12 }] },
+        {
+          lines: [
+            { text: '习题2-1 求函数 y = x^3 + 2x 的导数。', size: 11 },
+            { text: '答：3x^2 + 2', size: 11 },
+          ],
+        },
+      ],
+    });
+
+    const course = await svc.createCourse({
+      title: '变式出题与桥接测试课',
+      files: [
+        {
+          name: 'variants.pdf',
+          kind: 'pdf',
+          buffer: pdfBuf,
+          exercisePageRanges: [{ start: 2, end: 2 }],
+        },
+      ],
+    });
+    await svc.ingestCourse(course.id);
+    await svc.startBuildJob(course.id, { mode: 'full', useMock: true, awaitCompletion: true });
+
+    const exQuestions = await svc.getCourseQuestions(course.id, { chapterId: 'ch_02' });
+    const srcQ = exQuestions[0]!;
+    expect(srcQ.sourceNumber).toBe('习题2-1');
+    await svc.updateQuestionOverride(course.id, srcQ.id, {
+      userNote: '经常把常数项求导写错，需重点练习多项式求导。',
+    });
+
+    const ankiBefore = (await svc.getCourseAnkiCards(course.id)).length;
+
+    // 5a. API mode (useMock: true) -> persists into questions-extra/, marks variantOfQuestionId/variantOfLabel,
+    //     classified as 'ai_generated' even in exercise chapter, and refreshes Anki flashcards!
+    const varRes = await svc.generateQuestionVariants(course.id, srcQ.id, {
+      count: 2,
+      useMock: true,
+    });
+    expect(varRes.added).toHaveLength(2);
+    for (const v of varRes.added) {
+      expect(v.variantOfQuestionId).toBe(srcQ.id);
+      expect(v.variantOfLabel).toBe('习题2-1');
+      expect(v.sourceNumber).toBeUndefined();
+      expect(resolveQuestionOrigin(v, 'exercise')).toBe('ai_generated');
+    }
+
+    const extraArt = await svc.store.loadChapterExtraQuestions(course.id, 'ch_02');
+    expect(extraArt?.questions.length).toBe(2);
+    const ankiAfter = (await svc.getCourseAnkiCards(course.id)).length;
+    expect(ankiAfter).toBeGreaterThan(ankiBefore);
+
+    // Invalid count rejected with ValidationError
+    await expect(
+      svc.generateQuestionVariants(course.id, srcQ.id, { count: 4 as 3, useMock: true }),
+    ).rejects.toThrow(ValidationError);
+
+    // Demo course rejected with ReadOnlyCourseError
+    await svc.ensureDemoCourse();
+    const demoQs = await svc.getCourseQuestions(DEMO_COURSE_ID);
+    await expect(
+      svc.generateQuestionVariants(DEMO_COURSE_ID, demoQs[0]!.id, { count: 1, useMock: true }),
+    ).rejects.toThrow(ReadOnlyCourseError);
+
+    // Readonly demo service rejects mutation with ReadOnlyDemoError and blocks non-demo search/analytics/formulas
+    const roSvc = new CourseNotesService({ dataDir: path.join(dir, 'data'), readOnly: true });
+    await expect(
+      roSvc.generateQuestionVariants(course.id, srcQ.id, { count: 1, useMock: true }),
+    ).rejects.toThrow(ReadOnlyDemoError);
+    await expect(roSvc.searchCourse(course.id, '导数')).rejects.toThrow(ReadOnlyDemoError);
+    await expect(roSvc.getCourseFormulaHandbook(course.id)).rejects.toThrow(ReadOnlyDemoError);
+    await expect(roSvc.getCourseStudyAnalytics(course.id)).rejects.toThrow(ReadOnlyDemoError);
+    await expect(roSvc.listExamSessions(course.id)).rejects.toThrow(ReadOnlyDemoError);
+    const roDemoSearch = await roSvc.searchCourse(DEMO_COURSE_ID, '拉格朗日');
+    expect(roDemoSearch.totalHits).toBeGreaterThanOrEqual(1);
+
+    // 5b. Zero-API Bridge 5th task: question_variant:<questionId>
+    expect(parseBridgeTaskId(`question_variant:${srcQ.id}`)).toEqual({
+      kind: 'question_variant',
+      questionId: srcQ.id,
+      canonicalId: `question_variant:${srcQ.id}`,
+    });
+    expect(parseBridgeTaskId(`question_variant:${srcQ.id}:c3`)).toEqual({
+      kind: 'question_variant',
+      questionId: srcQ.id,
+      variantCount: 3,
+      canonicalId: `question_variant:${srcQ.id}:c3`,
+    });
+
+    // Default bridge task queue MUST NOT be polluted by on-demand question_variant tasks!
+    const defaultQueue = await svc.listBridgeTasks(course.id);
+    expect(defaultQueue.tasks.some((t) => t.kind === 'question_variant')).toBe(false);
+
+    // Explicit kinds: ['question_variant'] surfaces variant tasks cleanly
+    const varQueue = await svc.listBridgeTasks(course.id, {
+      kinds: ['question_variant'],
+      includeCompleted: true,
+    });
+    expect(varQueue.tasks.some((t) => t.taskId === `question_variant:${srcQ.id}`)).toBe(true);
+    expect(varQueue.tasks.find((t) => t.taskId === `question_variant:${srcQ.id}`)?.status).toBe(
+      'completed',
+    );
+
+    // Export bridge prompt includes source stem & userNote
+    const exported = await svc.exportBridgeTask(course.id, `question_variant:${srcQ.id}:c2`);
+    expect(exported.kind).toBe('question_variant');
+    expect(exported.userPrompt).toContain('习题2-1');
+    expect(exported.userPrompt).toContain('经常把常数项求导写错');
+
+    // Duplicate-only bridge import MUST be rejected with ValidationError
+    await expect(
+      svc.importBridgeResult(course.id, `question_variant:${srcQ.id}`, {
+        rawText: JSON.stringify({
+          questions: [
+            {
+              type: srcQ.type,
+              difficulty: srcQ.difficulty,
+              stem: srcQ.stem,
+              answer: srcQ.answer,
+              explanation: srcQ.explanation,
+              refs: ['P2'],
+            },
+          ],
+        }),
+      }),
+    ).rejects.toThrow(ValidationError);
+
+    // Fresh non-duplicate bridge variant import succeeds and appends to questions-extra/
+    const imp = await svc.importBridgeResult(course.id, `question_variant:${srcQ.id}:c2`, {
+      providerLabel: 'claude-sub-variant',
+      expectedSnapshotHash: exported.snapshotHash,
+      rawText:
+        '```json\n' +
+        JSON.stringify({
+          questions: [
+            {
+              type: 'calculation',
+              difficulty: 'medium',
+              stem: '【桥接变式】求函数 $g(t) = 4t^3 - 5t + 9$ 的导数，并验证常数项导数为零。',
+              answer: "$g'(t) = 12t^2 - 5$",
+              explanation: '逐项求导，常数 9 的导数为 0，得 $12t^2 - 5$。',
+              refs: ['P2'],
+            },
+          ],
+        }) +
+        '\n```',
+    });
+    expect(imp.kind).toBe('question_variant');
+    expect(imp.details.questionCount).toBe(1);
+
+    const extraAfterBridge = await svc.store.loadChapterExtraQuestions(course.id, 'ch_02');
+    expect(extraAfterBridge?.questions.length).toBe(3);
+    const bridgeVar = extraAfterBridge!.questions[2]!;
+    expect(bridgeVar.variantOfQuestionId).toBe(srcQ.id);
+    expect(bridgeVar.variantOfLabel).toBe('习题2-1');
+    expect(resolveQuestionOrigin(bridgeVar, 'exercise')).toBe('ai_generated');
+
+    // Backward compatibility: legacy question JSON without variantOfQuestionId / variantOfLabel parses cleanly
+    const legacyParsed = QuestionSchema.parse({
+      id: 'legacy_q1',
+      courseId: 'crs_old',
+      chapterId: 'ch_01',
+      type: 'short_answer',
+      difficulty: 'easy',
+      stem: '旧版题干',
+      answer: '旧版答案',
+      explanation: '旧版解析',
+      citations: [],
+      inferred: false,
+      confidence: 'high',
+      dedupeHash: 'legacy_hash',
+    });
+    expect(legacyParsed.variantOfQuestionId).toBeUndefined();
+    expect(legacyParsed.variantOfLabel).toBeUndefined();
+  });
+
+  it('6. Dual-model audit P0/P1/P2 regressions: exam grading confirmation, choice/fill-blank/math normalization, typeMix strict quotas, seed determinism & math-preserving dedupe', () => {
+    const chapters = makeTestChapters();
+
+    // P0: Subjective & low-confidence fill-blank MUST return pending_review (0 points, NOT 50% partial or 100% mastered)
+    const subjPaper = generateMockExamPaper({
+      courseId: 'crs_audit',
+      chapters,
+      questions: [
+        {
+          id: 'qa_subj',
+          courseId: 'crs_audit',
+          chapterId: 'ch_01',
+          type: 'short_answer',
+          difficulty: 'medium',
+          stem: '证明闭区间连续函数必有最大值。',
+          answer: '由有界性与确界原理可得',
+          explanation: '解析步骤',
+          citations: [],
+          inferred: false,
+          confidence: 'high',
+          dedupeHash: 'h_qa_subj',
+        },
+        {
+          id: 'qa_long_fill',
+          courseId: 'crs_audit',
+          chapterId: 'ch_01',
+          type: 'fill_blank',
+          difficulty: 'medium',
+          stem: '完整叙述牛顿莱布尼茨公式的条件与结论______。',
+          answer:
+            '若函数在闭区间上连续且存在原函数则定积分等于原函数在区间端点处的增量之差且与分法无关',
+          explanation: '长参考填空',
+          citations: [],
+          inferred: false,
+          confidence: 'high',
+          dedupeHash: 'h_qa_long',
+        },
+        {
+          id: 'qa_calc_exact',
+          courseId: 'crs_audit',
+          chapterId: 'ch_02',
+          type: 'calculation',
+          difficulty: 'hard',
+          stem: '推导并计算结果。',
+          answer: '42',
+          explanation: '推导步骤',
+          citations: [],
+          inferred: false,
+          confidence: 'high',
+          dedupeHash: 'h_qa_calc',
+        },
+      ],
+      count: 3,
+      seed: 'p0-confirm-seed',
+    });
+
+    const unconfirmed = gradeExamSubmission(subjPaper, [
+      { questionId: 'qa_subj', userAnswer: '完全不会瞎写一通' },
+      { questionId: 'qa_long_fill', userAnswer: 'asdf' },
+      { questionId: 'qa_calc_exact', userAnswer: '42' }, // exact conclusion match on subjective still needs manual review!
+    ]);
+    expect(unconfirmed.pendingReviewCount).toBe(3);
+    expect(unconfirmed.earnedPoints).toBe(0);
+    for (const r of unconfirmed.results) {
+      expect(r.outcome).toBe('pending_review');
+      expect(r.needsManualReview).toBe(true);
+      expect(r.earnedPoints).toBe(0);
+      expect(mapExamOutcomeToMastery(r.outcome)).toBeNull();
+    }
+
+    // P1: Choice answer normalization (multi-choice with option body "A. 甲，B. 乙", NFKC, $, 【】, 。, 和/与)
+    expect(extractChoiceLetters('A. 甲，B. 乙')).toEqual(['A', 'B']);
+    expect(
+      gradeChoiceAnswer({ answer: 'A. 甲，B. 乙', options: ['A. 甲', 'B. 乙', 'C. 丙'] }, 'A. 甲'),
+    ).toBe(false);
+    const multiSuggestSingle = suggestExamQuestionOutcome(
+      { type: 'choice', answer: 'A. 甲，B. 乙', options: ['A. 甲', 'B. 乙', 'C. 丙'] },
+      'A',
+    );
+    expect(multiSuggestSingle.outcome).toBe('partial');
+    const multiSuggestBoth = suggestExamQuestionOutcome(
+      { type: 'choice', answer: 'A. 甲，B. 乙', options: ['A. 甲', 'B. 乙', 'C. 丙'] },
+      'A和B',
+    );
+    expect(multiSuggestBoth.outcome).toBe('correct');
+    for (const variant of ['A。', '$A$', 'Ａ', '【A】', '(A)']) {
+      expect(
+        suggestExamQuestionOutcome(
+          { type: 'choice', answer: 'A', options: ['A. 1', 'B. 2'] },
+          variant,
+        ).outcome,
+      ).toBe('correct');
+    }
+    expect(
+      suggestExamQuestionOutcome(
+        { type: 'choice', answer: 'A, C', options: ['A. 1', 'B. 2', 'C. 3'] },
+        'AC。',
+      ).outcome,
+    ).toBe('correct');
+
+    // P1 & P2: Fill-blank Unicode minus, braces, \dfrac, rounding, zero tolerance, complex LaTeX pending_review, multi-blank ratio & unordered roots
+    expect(suggestExamQuestionOutcome({ type: 'fill_blank', answer: '-2' }, '−2').outcome).toBe(
+      'correct',
+    );
+    expect(
+      suggestExamQuestionOutcome({ type: 'fill_blank', answer: '$x^{2}$' }, 'x^2').outcome,
+    ).toBe('correct');
+    expect(
+      suggestExamQuestionOutcome({ type: 'fill_blank', answer: '$\\dfrac{1}{2}$' }, '0.5').outcome,
+    ).toBe('correct');
+    expect(
+      suggestExamQuestionOutcome({ type: 'fill_blank', answer: '$\\frac{1}{3}$' }, '0.333').outcome,
+    ).toBe('correct');
+    // Reference 0 MUST reject 0.0000005 (not fooled by loose 1e-6 absolute tolerance)
+    expect(
+      suggestExamQuestionOutcome({ type: 'fill_blank', answer: '0' }, '0.0000005').outcome,
+    ).toBe('wrong');
+    // Unverified complex LaTeX expression -> pending_review (NOT auto-wrong!)
+    expect(
+      suggestExamQuestionOutcome({ type: 'fill_blank', answer: '$\\sin^2 x + \\cos^2 x$' }, '$1$')
+        .outcome,
+    ).toBe('pending_review');
+    // Multi-blank unordered roots (`1; 2` vs `2; 1`) and proportional partial credit (1/5 vs 4/5)
+    expect(suggestExamQuestionOutcome({ type: 'fill_blank', answer: '1; 2' }, '2; 1').outcome).toBe(
+      'correct',
+    );
+    const mbPaper = generateMockExamPaper({
+      courseId: 'crs_mb',
+      questions: [
+        {
+          id: 'q_mb',
+          courseId: 'crs_mb',
+          chapterId: 'ch_01',
+          type: 'fill_blank',
+          difficulty: 'medium',
+          stem: '依次填 5 个空',
+          answer: '1; 2; 3; 4; 5',
+          explanation: '五空题',
+          citations: [],
+          inferred: false,
+          confidence: 'high',
+          dedupeHash: 'h_q_mb',
+        },
+      ],
+      pointsByType: { fill_blank: 10 },
+      count: 1,
+      seed: 'mb-seed',
+    });
+    const oneOfFive = gradeExamSubmission(mbPaper, [
+      { questionId: 'q_mb', userAnswer: '1; 9; 9; 9; 9' },
+    ]);
+    const fourOfFive = gradeExamSubmission(mbPaper, [
+      { questionId: 'q_mb', userAnswer: '1; 2; 3; 4; 9' },
+    ]);
+    expect(oneOfFive.earnedPoints).toBe(2); // 1/5 of 10
+    expect(fourOfFive.earnedPoints).toBe(8); // 4/5 of 10
+
+    // P1: Math-preserving dedupeHash & exam dedupe MUST NOT collide `\frac{1}{23}` vs `\frac{12}{3}` or `f(x)` vs `fx`
+    const h1 = computeQuestionDedupeHash('计算 $\\frac{1}{23}$ 的值');
+    const h2 = computeQuestionDedupeHash('计算 $\\frac{12}{3}$ 的值');
+    expect(h1).not.toBe(h2);
+    expect(computeQuestionDedupeHash('求 f(x)')).not.toBe(computeQuestionDedupeHash('求 fx'));
+    const mathDistinctPaper = generateMockExamPaper({
+      courseId: 'crs_math',
+      questions: [
+        {
+          id: 'qm1',
+          courseId: 'crs_math',
+          chapterId: 'ch_01',
+          type: 'fill_blank',
+          difficulty: 'easy',
+          stem: '计算 $\\frac{1}{23}$ 的值',
+          answer: '1/23',
+          explanation: 'e',
+          citations: [],
+          inferred: false,
+          confidence: 'high',
+          dedupeHash: 'colliding_legacy_hash',
+        },
+        {
+          id: 'qm2',
+          courseId: 'crs_math',
+          chapterId: 'ch_01',
+          type: 'fill_blank',
+          difficulty: 'easy',
+          stem: '计算 $\\frac{12}{3}$ 的值',
+          answer: '4',
+          explanation: 'e',
+          citations: [],
+          inferred: false,
+          confidence: 'high',
+          dedupeHash: 'colliding_legacy_hash',
+        },
+      ],
+      count: 2,
+      seed: 'no-collide',
+    });
+    expect(mathDistinctPaper.questionCount).toBe(2);
+
+    // P1: Strict typeMix quotas (0 quota NEVER backfilled; oversized mix proportionally scaled without starving tail types)
+    const poolQs = makeTestQuestions().filter((q) => q.id !== 'q1_dup');
+    const zeroQuotaPaper = generateMockExamPaper({
+      courseId: 'crs_test',
+      chapters,
+      questions: poolQs,
+      typeMix: { choice: 5, fill_blank: 0 },
+      seed: 'zero-quota',
+    });
+    expect(zeroQuotaPaper.questions.every((q) => q.type === 'choice')).toBe(true);
+    expect(zeroQuotaPaper.shortfallByType?.choice).toBe(2); // 3 choices available < 5 requested
+
+    // P2: Seed determinism independent of input array order, whitespace chapterIds ignored, paperId reflects duration/points
+    const fwd = generateMockExamPaper({
+      courseId: 'crs_test',
+      chapters,
+      questions: poolQs,
+      count: 4,
+      chapterIds: ['   '],
+      seed: 'order-indep',
+      durationMinutes: 30,
+    });
+    const rev = generateMockExamPaper({
+      courseId: 'crs_test',
+      chapters,
+      questions: [...poolQs].reverse(),
+      count: 4,
+      seed: 'order-indep',
+      durationMinutes: 30,
+    });
+    const diffDur = generateMockExamPaper({
+      courseId: 'crs_test',
+      chapters,
+      questions: poolQs,
+      count: 4,
+      seed: 'order-indep',
+      durationMinutes: 90,
+    });
+    expect(fwd.questionCount).toBe(4);
+    expect(fwd.questions.map((q) => q.questionId)).toEqual(rev.questions.map((q) => q.questionId));
+    expect(fwd.id).toBe(rev.id);
+    expect(fwd.id).not.toBe(diffDur.id);
+
+    // P2: ExamLogRecordSchema enforces safe examId === record.id
+    expect(
+      ExamLogRecordSchema.safeParse({
+        op: 'add',
+        examId: 'exam_other',
+        record: unconfirmed.record,
+        at: unconfirmed.record.submittedAt,
+      }).success,
+    ).toBe(false);
+  });
+
+  it('7. Dual-model audit P0/P1/P2 regressions: compaction-proof study-activity.jsonl, DST IANA timezone, invalid calendar date rejection, Beta-shrunk weak chapters, search & formula handbook precision', async () => {
+    // P1: IANA DST-accurate date key (America/New_York winter 2026-01-15T04:30:00Z is Jan 14 EST, NOT Jan 15 EDT!)
+    expect(
+      formatLocalDateKey(Date.parse('2026-01-15T04:30:00.000Z'), -240, 'America/New_York'),
+    ).toBe('2026-01-14');
+    expect(
+      formatLocalDateKey(Date.parse('2026-07-15T04:30:00.000Z'), -240, 'America/New_York'),
+    ).toBe('2026-07-15');
+
+    // P1/P2: Bare date preserved without UTC shift, Feb 30 rejected, future events ignored, 0-answered exam excluded from check-in & avg score
+    const chapters = makeTestChapters();
+    const questions = makeTestQuestions().filter((q) => q.id !== 'q1_dup');
+    const nowMs = Date.parse('2026-05-10T15:00:00.000Z');
+    const anRes = computeStudyAnalytics({
+      chapters,
+      questions,
+      masteryRecords: [
+        // Missing `at`, bare date in updatedAt -> kept as 2026-05-10 even under UTC-5 (-300)!
+        { op: 'set', questionId: 'q1', chapterId: 'ch_01', entry: { updatedAt: '2026-05-10' } },
+        // Invalid calendar date Feb 30 -> rejected!
+        { op: 'set', questionId: 'q2', chapterId: 'ch_01', at: '2026-02-30T16:30:00.000Z' },
+        // Future timestamp -> filtered out!
+        { op: 'set', questionId: 'q3', chapterId: 'ch_02', at: '2027-01-01T10:00:00.000Z' },
+      ],
+      examRecords: [
+        // 0-answered blank exam -> must NOT pull down avg score or count as studied check-in
+        {
+          id: 'exam_blank',
+          courseId: 'crs_test',
+          title: '空白卷',
+          startedAt: '2026-05-09T10:00:00.000Z',
+          submittedAt: '2026-05-09T10:05:00.000Z',
+          elapsedSec: 300,
+          totalQuestions: 5,
+          answeredCount: 0,
+          correctCount: 0,
+          partialCount: 0,
+          wrongCount: 0,
+          unansweredCount: 5,
+          totalPoints: 25,
+          earnedPoints: 0,
+          scorePercent: 0,
+          accuracy: 0,
+          chapterScores: [],
+          weakChapterIds: [],
+          results: [],
+          masterySynced: false,
+        },
+      ],
+      days: 14,
+      nowMs,
+      tzOffsetMinutes: -300,
+    });
+    expect(anRes.streak.totalAttempts).toBe(1);
+    expect(anRes.streak.studiedToday).toBe(true);
+    expect(anRes.streak.activeDays).toBe(1); // May 9 blank exam does NOT count as active day
+    expect(anRes.streak.averageExamScorePercent).toBeNull();
+    expect(anRes.streak.lastStudiedAt).not.toContain('2027-01-01');
+
+    // P1: Unrelated practice 500ms before a synced 10-question exam MUST NOT zero out the exam!
+    const nonOverlapAn = computeStudyAnalytics({
+      chapters,
+      questions,
+      masteryRecords: [
+        {
+          op: 'set',
+          questionId: 'q_unrelated',
+          chapterId: 'ch_01',
+          at: '2026-05-10T10:00:00.000Z',
+        },
+      ],
+      examRecords: [
+        {
+          id: 'exam_10q',
+          courseId: 'crs_test',
+          title: '10题模考',
+          startedAt: '2026-05-10T09:30:00.000Z',
+          submittedAt: '2026-05-10T10:00:00.500Z',
+          elapsedSec: 1800,
+          totalQuestions: 10,
+          answeredCount: 10,
+          correctCount: 8,
+          partialCount: 0,
+          wrongCount: 2,
+          unansweredCount: 0,
+          totalPoints: 50,
+          earnedPoints: 40,
+          scorePercent: 80,
+          accuracy: 0.8,
+          chapterScores: [],
+          weakChapterIds: [],
+          results: [],
+          masterySynced: true,
+        },
+      ],
+      days: 7,
+      nowMs,
+      tzOffsetMinutes: 0,
+    });
+    expect(nonOverlapAn.streak.totalAttempts).toBe(11);
+
+    // P1: Weak chapter Beta shrinkage (10/20 wrong MUST outrank 1/1 wrong; purely unpracticed chapter excluded from weakChapters; suggestedExamCount <= totalQuestions)
+    const chA: Chapter = { ...chapters[0]!, id: 'ch_small', index: 1, title: '小样本章(1题错1)' };
+    const chB: Chapter = { ...chapters[1]!, id: 'ch_large', index: 2, title: '大样本章(20题错10)' };
+    const chC: Chapter = {
+      ...chapters[2]!,
+      id: 'ch_unpracticed',
+      index: 3,
+      title: '未练章(1题未练)',
+    };
+    const qsWeak: Question[] = [
+      { ...questions[0]!, id: 'qs_a1', chapterId: 'ch_small', dedupeHash: 'hs_a1' },
+      ...Array.from({ length: 20 }, (_, i) => ({
+        ...questions[0]!,
+        id: `qs_b${i}`,
+        chapterId: 'ch_large',
+        dedupeHash: `hs_b${i}`,
+      })),
+      { ...questions[0]!, id: 'qs_c1', chapterId: 'ch_unpracticed', dedupeHash: 'hs_c1' },
+    ];
+    const mWeak: Record<string, QuestionMasteryEntry> = {
+      qs_a1: {
+        questionId: 'qs_a1',
+        chapterId: 'ch_small',
+        dedupeHash: 'hs_a1',
+        status: 'wrong',
+        attempts: 1,
+        updatedAt: '2026-05-10T10:00:00.000Z',
+      },
+    };
+    for (let i = 0; i < 20; i++) {
+      mWeak[`qs_b${i}`] = {
+        questionId: `qs_b${i}`,
+        chapterId: 'ch_large',
+        dedupeHash: `hs_b${i}`,
+        status: i < 10 ? 'wrong' : 'mastered',
+        attempts: 1,
+        updatedAt: '2026-05-10T10:00:00.000Z',
+      };
+    }
+    const weakDiag = computeStudyAnalytics({
+      chapters: [chA, chB, chC],
+      questions: qsWeak,
+      masteryRecords: mWeak,
+      nowMs,
+      tzOffsetMinutes: 0,
+    });
+    expect(weakDiag.weakChapters.map((c) => c.chapterId)).toEqual(['ch_large', 'ch_small']);
+    expect(weakDiag.weakChapters.some((c) => c.chapterId === 'ch_unpracticed')).toBe(false);
+    expect(weakDiag.unpracticedChapters.map((c) => c.chapterId)).toEqual(['ch_unpracticed']);
+    expect(weakDiag.chapters.find((c) => c.chapterId === 'ch_small')?.suggestedExamCount).toBe(1);
+
+    // P0: study-activity.jsonl survives mastery.jsonl 400+ compaction without losing historical streak days!
+    const dir = await makeTmpDir();
+    const svc = new CourseNotesService({ dataDir: path.join(dir, 'data') });
+    const pdfBuf = buildSyntheticPdf({
+      bookmarks: [{ title: '第一章 压测', page: 1, level: 0 }],
+      pages: [{ lines: [{ text: '第一章 压测内容：导数与极限。', size: 12 }] }],
+    });
+    const course = await svc.createCourse({
+      title: '压缩历史保留课',
+      files: [{ name: 'comp.pdf', kind: 'pdf', buffer: pdfBuf }],
+    });
+    await svc.ingestCourse(course.id);
+    await svc.startBuildJob(course.id, { mode: 'full', useMock: true, awaitCompletion: true });
+    const cQs = await svc.getCourseQuestions(course.id);
+    const qTarget = cQs[0]!;
+    // Record 3 consecutive days of practice
+    await svc.setQuestionMastery(course.id, {
+      questionId: qTarget.id,
+      status: 'wrong',
+      nowIso: '2026-05-08T10:00:00.000Z',
+    });
+    await svc.setQuestionMastery(course.id, {
+      questionId: qTarget.id,
+      status: 'review',
+      nowIso: '2026-05-09T10:00:00.000Z',
+    });
+    await svc.setQuestionMastery(course.id, {
+      questionId: qTarget.id,
+      status: 'mastered',
+      nowIso: '2026-05-10T10:00:00.000Z',
+    });
+    // Force mastery.jsonl compaction (replaces mastery.jsonl with 1 single snapshot line!)
+    const curMastery = await svc.getCourseMastery(course.id);
+    await svc.store.compactCourseMastery(course.id, curMastery.items);
+    const afterCompact = await svc.getCourseStudyAnalytics(course.id, {
+      nowMs: Date.parse('2026-05-10T12:00:00.000Z'),
+      tzOffsetMinutes: 0,
+    });
+    expect(afterCompact.streak.activeDays).toBe(3);
+    expect(afterCompact.streak.currentStreak).toBe(3);
+    expect(afterCompact.streak.longestStreak).toBe(3);
+    expect(afterCompact.streak.totalAttempts).toBe(3);
+
+    // P1/P2: Formula handbook case-sensitivity (F(x) != f(x), \Gamma != \gamma), conditions preserved, confidence upgraded, chapter membership & citationChapters accurate
+    const notesCase = makeTestNotes();
+    const ch1Notes = notesCase.get('ch_01')!;
+    const ch2Notes = notesCase.get('ch_02')!;
+    ch1Notes.formulas.push(
+      {
+        id: 'f_cap',
+        name: '定义式',
+        latex: 'F(x) = a x^2',
+        variables: '分布函数',
+        conditions: 'x >= 0',
+        citations: [{ kind: 'pdf', label: 'p.1', sourceId: 'src_1', page: 1, confidence: 'high' }],
+        inferred: true,
+        confidence: 'low',
+      },
+      {
+        id: 'f_low',
+        name: '定义式',
+        latex: 'f(x) = a x^2',
+        variables: '密度函数',
+        conditions: 'x >= 0',
+        citations: [{ kind: 'pdf', label: 'p.1', sourceId: 'src_1', page: 1, confidence: 'high' }],
+        inferred: false,
+        confidence: 'high',
+      },
+      {
+        id: 'f_only_dup',
+        name: '共享公式',
+        latex: '\\Gamma(z) = \\int_0^\\infty t^{z-1}e^{-t}dt',
+        variables: 'Gamma',
+        citations: [{ kind: 'pdf', label: 'p.2', sourceId: 'src_1', page: 2, confidence: 'low' }],
+        inferred: true,
+        confidence: 'low',
+      },
+    );
+    ch2Notes.formulas.push(
+      {
+        id: 'f_cap_diff_cond',
+        name: '定义式',
+        latex: 'F(x) = a x^2',
+        variables: '分布函数',
+        conditions: 'x < 0', // different applicability condition -> MUST stay separate!
+        citations: [{ kind: 'pdf', label: 'p.4', sourceId: 'src_1', page: 4, confidence: 'high' }],
+        inferred: false,
+        confidence: 'high',
+      },
+      {
+        id: 'f_only_dup_official',
+        name: '共享公式',
+        latex: '\\Gamma(z) = \\int_0^\\infty t^{z-1}e^{-t}dt',
+        variables: 'Gamma 函数完整定义',
+        citations: [{ kind: 'pdf', label: 'p.5', sourceId: 'src_1', page: 5, confidence: 'high' }],
+        inferred: false,
+        confidence: 'high',
+      },
+    );
+    const hbCase = collectCourseFormulaHandbook(chapters, notesCase);
+    const defEntries = hbCase.formulas.filter((f) => f.name === '定义式');
+    expect(defEntries).toHaveLength(3); // F(x) [x>=0], f(x) [x>=0], F(x) [x<0] all preserved!
+    const sharedFormula = hbCase.formulas.find((f) => f.name === '共享公式')!;
+    expect(sharedFormula.inferred).toBe(false); // upgraded from inferred:true!
+    expect(sharedFormula.confidence).toBe('high'); // upgraded from low!
+    // Cross-chapter membership retained in BOTH ch_01 and ch_02, with accurate citationChapters
+    expect(
+      hbCase.chapters
+        .find((g) => g.chapterId === 'ch_02')
+        ?.formulas.some((f) => f.name === '共享公式'),
+    ).toBe(true);
+    const p5Cite = sharedFormula.citations.find((c) => c.page === 5)!;
+    expect(sharedFormula.citationChapters?.[getFormulaCitationKey(p5Cite)]).toBe('ch_02');
+
+    // P1/P2: Search precision: `$x$` does NOT match `\xi`/`\max`/`\exp`, answer/explanation indexed, multi-term AND rejects missing term, sourceNumber snippet contains sourceNumber!
+    const searchIdx = buildCourseGlobalIndex({
+      courseId: 'crs_search',
+      chapters,
+      notesByChapterId: new Map([
+        [
+          'ch_01',
+          {
+            ...ch1Notes,
+            formulas: [
+              {
+                id: 'f_xi',
+                name: '仅含宏公式',
+                latex: '\\max(\\xi, \\exp(a))',
+                variables: 'a 为常数',
+                citations: [],
+                inferred: false,
+                confidence: 'high',
+              },
+              {
+                id: 'f_var_x',
+                name: '含自变量公式',
+                latex: 'y = x^2 + 1',
+                variables: 'x 为自变量',
+                citations: [],
+                inferred: false,
+                confidence: 'high',
+              },
+            ],
+          },
+        ],
+      ]),
+      questions,
+    });
+    const xHits = searchCourseGlobal(searchIdx, '$x$', { kinds: ['formula'] });
+    expect(xHits.hits.map((h) => h.targetId)).toEqual(['f_var_x']);
+    // Multi-term AND rejects partial nonsense
+    expect(searchCourseGlobal(searchIdx, '泰勒 不存在词zzz').totalHits).toBe(0);
+    // Question answer/explanation indexed ("充分非必要条件" only in q4.explanation!)
+    const expHit = searchCourseGlobal(searchIdx, '充分非必要条件', { kinds: ['question'] });
+    expect(expHit.hits[0]?.targetId).toBe('q4');
+    // sourceNumber match snippet includes the sourceNumber itself!
+    const numHit = searchCourseGlobal(searchIdx, '3-1', { kinds: ['question'] });
+    expect(numHit.hits[0]?.matchedField).toBe('sourceNumber');
+    expect(numHit.hits[0]?.snippet).toContain('3-1');
+  });
+
+  it('8. Dual-model audit P1/P2 regressions: variant bidirectional dedupe, retry on duplicate, type enforcement, blank rejection, inferred provenance, chained-variant block & bundle corrupt exams.jsonl resilience', async () => {
+    const baseCalc: Question = {
+      id: 'q_cost',
+      courseId: 'crs_var',
+      chapterId: 'ch_01',
+      sourceNumber: '习题4-1',
+      type: 'calculation',
+      difficulty: 'medium',
+      stem: '某工厂生产某产品的总成本函数为 $C(x) = 3x^2 - 12x + 20$，其中 $x$ 为产量，求边际成本函数以及平均成本最小时的产量。',
+      answer: "$C'(x) = 6x - 12$",
+      explanation: '对总成本函数求导得边际成本。',
+      citations: [{ kind: 'pdf', label: 'p.1', sourceId: 'src_1', page: 1, confidence: 'high' }],
+      inferred: false,
+      confidence: 'high',
+      dedupeHash: computeQuestionDedupeHash(
+        '某工厂生产某产品的总成本函数为 $C(x) = 3x^2 - 12x + 20$，其中 $x$ 为产量，求边际成本函数以及平均成本最小时的产量。',
+      ),
+    };
+
+    // P1: Numeric-changed variant in same Chinese word-problem prose MUST BE ACCEPTED (not falsely killed by 3-gram Jaccard!)
+    const numChanged = materializeQuestionVariants({
+      courseId: 'crs_var',
+      chapterId: 'ch_01',
+      sourceQuestion: baseCalc,
+      existingQuestions: [baseCalc],
+      maxAccept: 2,
+      parsed: {
+        questions: [
+          {
+            type: 'calculation',
+            difficulty: 'medium',
+            stem: '某工厂生产某产品的总成本函数为 $C(x) = 5x^2 - 14x + 20$，其中 $x$ 为产量，求边际成本函数以及平均成本最小时的产量。',
+            answer: "$C'(x) = 10x - 14$",
+            explanation: '更换成本系数后重新求导。',
+            refs: [],
+          },
+        ],
+      },
+    });
+    expect(numChanged.added).toHaveLength(1);
+    // P1: refs: [] MUST NOT inherit sourceQuestion's PDF page or inferred:false!
+    expect(numChanged.added[0]!.inferred).toBe(true);
+    expect(numChanged.added[0]!.citations[0]?.kind).toBe('inferred');
+    expect(numChanged.added[0]!.confidence).toBe('medium');
+
+    // P1: Zero-parameter-change synonym paraphrases MUST BE REJECTED (both math and conceptual!)
+    const srcExtremum: Question = {
+      ...baseCalc,
+      id: 'q_ext',
+      stem: '求函数 $f(x)=x^3-3x$ 的单调区间与极值。',
+      answer: '极大值 2，极小值 -2',
+      dedupeHash: computeQuestionDedupeHash('求函数 $f(x)=x^3-3x$ 的单调区间与极值。'),
+    };
+    const paraphraseMath = materializeQuestionVariants({
+      courseId: 'crs_var',
+      chapterId: 'ch_01',
+      sourceQuestion: srcExtremum,
+      existingQuestions: [srcExtremum],
+      maxAccept: 2,
+      parsed: {
+        questions: [
+          {
+            type: 'calculation',
+            difficulty: 'medium',
+            stem: '试确定函数 $f(x)=x^3-3x$ 的增减区间以及它的极大值和极小值。',
+            answer: '极大值 2，极小值 -2',
+            explanation: '完全一样的题换措辞',
+            refs: [],
+          },
+        ],
+      },
+    });
+    expect(paraphraseMath.added).toHaveLength(0);
+    expect(paraphraseMath.droppedDuplicates).toBe(1);
+
+    const srcRolle: Question = {
+      ...baseCalc,
+      id: 'q_rolle',
+      type: 'short_answer',
+      stem: '简述罗尔定理的三个基本条件。',
+      answer: '闭区间连续、开区间可导、端点值相等',
+      dedupeHash: computeQuestionDedupeHash('简述罗尔定理的三个基本条件。'),
+    };
+    const paraphraseConcept = materializeQuestionVariants({
+      courseId: 'crs_var',
+      chapterId: 'ch_01',
+      sourceQuestion: srcRolle,
+      existingQuestions: [srcRolle],
+      maxAccept: 2,
+      parsed: {
+        questions: [
+          {
+            type: 'short_answer',
+            difficulty: 'medium',
+            stem: '请说明罗尔定理成立所需要满足的三项基本前提。',
+            answer: '闭区间连续、开区间可导、端点值相等',
+            explanation: '同义改写',
+            refs: [],
+          },
+          // Mismatched type (choice != short_answer) must be dropped!
+          {
+            type: 'choice',
+            difficulty: 'easy',
+            stem: '罗尔定理反例选择？',
+            options: ['A. |x|', 'B. x^2'],
+            answer: 'A',
+            explanation: '题型不符',
+            refs: [],
+          },
+        ],
+      },
+    });
+    expect(paraphraseConcept.added).toHaveLength(0);
+
+    // P1: Retry when attempt 1 returns verbatim duplicate, passing oversampling requestCount in userPrompt & attempt in unitKey!
+    let llmCalls = 0;
+    const seenUnitKeys: string[] = [];
+    const seenPrompts: string[] = [];
+    const stubLlm: LLMProvider = {
+      name: 'stub-retry',
+      modelName: 'stub',
+      async completeJson(req) {
+        llmCalls++;
+        if (req.meta?.unitKey) seenUnitKeys.push(req.meta.unitKey);
+        seenPrompts.push(req.userPrompt);
+        if (llmCalls === 1) {
+          // Return exact duplicate on attempt 1
+          return {
+            content: JSON.stringify({
+              questions: [
+                {
+                  type: 'calculation',
+                  difficulty: 'medium',
+                  stem: srcExtremum.stem,
+                  answer: srcExtremum.answer,
+                  explanation: srcExtremum.explanation,
+                  refs: [],
+                },
+              ],
+            }),
+            model: 'stub',
+            finishReason: 'stop',
+            inputTokens: 50,
+            outputTokens: 50,
+            estimatedCost: 0,
+            currency: 'CNY',
+          };
+        }
+        return {
+          content: JSON.stringify({
+            questions: [
+              {
+                type: 'calculation',
+                difficulty: 'medium',
+                stem: '求函数 $g(x)=2x^3-6x+5$ 的单调区间与极值。',
+                answer: '极大值 9，极小值 1',
+                explanation: '更换系数为 2 和 6 并加常数 5 后求导。',
+                refs: [],
+              },
+            ],
+          }),
+          model: 'stub',
+          finishReason: 'stop',
+          inputTokens: 50,
+          outputTokens: 50,
+          estimatedCost: 0,
+          currency: 'CNY',
+        };
+      },
+    };
+    const retryRes = await generateQuestionVariantsWithLLM({
+      courseId: 'crs_var',
+      chapter: makeTestChapters()[0]!,
+      sourceQuestion: srcExtremum,
+      modality: 'text_only',
+      pureTextMode: true,
+      sources: [],
+      segmentMap: new Map(),
+      existingQuestions: [srcExtremum],
+      llm: stubLlm,
+      jsonMode: 'json_object',
+      maxOutputTokens: 2048,
+      count: 1,
+    });
+    expect(llmCalls).toBe(2);
+    expect(seenUnitKeys[0]).not.toBe(seenUnitKeys[1]);
+    expect(seenPrompts[0]).toContain('请生成 2 道'); // oversampling written into userPrompt!
+    expect(retryRes.added).toHaveLength(1);
+
+    // P2: Chained variant-of-variant MUST be rejected with ValidationError & server-side exam idempotency + backdating/future clock checks
+    const dir = await makeTmpDir();
+    const svc = new CourseNotesService({ dataDir: path.join(dir, 'data') });
+    const pdfBuf = buildSyntheticPdf({
+      bookmarks: [{ title: '第一章 综合', page: 1, level: 0 }],
+      pages: [{ lines: [{ text: '第一章 综合：导数与微积分基本定理。', size: 12 }] }],
+    });
+    const course = await svc.createCourse({
+      title: '安全与幂等回归课',
+      files: [{ name: 'sec.pdf', kind: 'pdf', buffer: pdfBuf }],
+    });
+    await svc.ingestCourse(course.id);
+    await svc.startBuildJob(course.id, { mode: 'full', useMock: true, awaitCompletion: true });
+    const qs = await svc.getCourseQuestions(course.id);
+    const v1 = await svc.generateQuestionVariants(course.id, qs[0]!.id, {
+      count: 1,
+      useMock: true,
+    });
+    expect(v1.added).toHaveLength(1);
+    // Attempting to generate a variant OF a variant MUST throw ValidationError!
+    await expect(
+      svc.generateQuestionVariants(course.id, v1.added[0]!.id, { count: 1, useMock: true }),
+    ).rejects.toThrow(ValidationError);
+
+    // Server-side exam idempotency + future timestamp rejection + record rejection + bundle corrupt exams.jsonl resilience
+    const issued = await svc.generateMockExam(course.id, { count: 2, seed: 'idem-seed' });
+    // Reject future submittedAt (> 5 min ahead)
+    await expect(
+      svc.submitExamSession(course.id, {
+        paperId: issued.id,
+        responses: issued.questions.map((q) => ({
+          questionId: q.questionId,
+          userAnswer: 'x',
+          manualOutcome: 'wrong',
+        })),
+        submittedAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        syncMastery: true,
+      }),
+    ).rejects.toThrow(ValidationError);
+
+    // Reject client record without allowTrustedRecord
+    await expect(
+      svc.submitExamSession(course.id, {
+        record: {
+          id: 'exam_forged',
+          courseId: course.id,
+          title: '伪造卷',
+          startedAt: new Date().toISOString(),
+          submittedAt: new Date().toISOString(),
+          elapsedSec: 10,
+          totalQuestions: 1,
+          answeredCount: 1,
+          correctCount: 1,
+          partialCount: 0,
+          wrongCount: 0,
+          unansweredCount: 0,
+          totalPoints: 10,
+          earnedPoints: 10,
+          scorePercent: 100,
+          accuracy: 1,
+          chapterScores: [],
+          weakChapterIds: [],
+          results: [],
+          masterySynced: true,
+        },
+        syncMastery: true,
+      }),
+    ).rejects.toThrow(ValidationError);
+
+    // Submit with submissionId twice -> 2nd call replays idempotently without duplicating exam or mastery attempts!
+    const subId = 'sub_idempotent_test_1';
+    const firstSub = await svc.submitExamSession(course.id, {
+      paperId: issued.id,
+      submissionId: subId,
+      responses: issued.questions.map((q) => ({
+        questionId: q.questionId,
+        userAnswer: 'draft',
+        manualOutcome: 'wrong',
+      })),
+      syncMastery: true,
+    });
+    expect(firstSub.idempotentReplay).toBeUndefined();
+    const secondSub = await svc.submitExamSession(course.id, {
+      paperId: issued.id,
+      submissionId: subId,
+      responses: issued.questions.map((q) => ({
+        questionId: q.questionId,
+        userAnswer: 'draft',
+        manualOutcome: 'wrong',
+      })),
+      syncMastery: true,
+    });
+    expect(secondSub.idempotentReplay).toBe(true);
+    expect(secondSub.record.id).toBe(firstSub.record.id);
+    expect(await svc.listExamSessions(course.id)).toHaveLength(1);
+
+    // Verify duplicate explicit record.id under allowTrustedRecord returns 409 Conflict
+    await expect(
+      svc.submitExamSession(course.id, {
+        record: firstSub.record,
+        allowTrustedRecord: true,
+        syncMastery: false,
+      }),
+    ).rejects.toThrow(CourseNotesError);
+
+    // P2: Bundle import with 1 corrupted line in exams.jsonl skips bad line with warning instead of failing entire bundle!
+    const expBundle = await svc.exportCourseBundle(course.id, { includeMastery: true });
+    const patchedZipPath = path.join(dir, 'corrupt-exam-line.tracenote.zip');
+    try {
+      const zip = await openZipArchive(expBundle.tempZipPath);
+      const rebuiltEntries: Array<{ name: string; data: Buffer }> = [];
+      try {
+        for (const ent of zip.entries) {
+          if (ent.isDirectory) continue;
+          let data = await zip.readEntryBuffer(ent.name);
+          if (ent.name === 'exams.jsonl') {
+            data = Buffer.from(`${data.toString('utf8')}{broken_json_line\n`, 'utf8');
+          }
+          rebuiltEntries.push({ name: ent.name, data });
+        }
+      } finally {
+        await zip.close();
+      }
+      await writeZipArchiveToFile(patchedZipPath, rebuiltEntries);
+      const importedRes = await svc.importCourseBundle(patchedZipPath, {
+        titleOverride: '容错坏行导入测试',
+      });
+      expect(importedRes.stats.importedExamCount).toBe(1);
+      expect(importedRes.warnings?.some((w) => w.includes('exams.jsonl'))).toBe(true);
+    } finally {
+      await expBundle.cleanup();
+    }
+  });
+});

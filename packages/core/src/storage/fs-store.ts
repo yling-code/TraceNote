@@ -12,6 +12,9 @@ import {
   ChapterQuestionsArtifactSchema,
   ChapterSchema,
   CourseSchema,
+  ExamLogRecordSchema,
+  ExamPaperSchema,
+  ExamSessionRecordSchema,
   ExerciseBatchArtifactSchema,
   JobLogEntrySchema,
   JobSchema,
@@ -19,6 +22,7 @@ import {
   MasteryLogRecordSchema,
   QuestionOverridesArtifactSchema,
   SegmentSchema,
+  StudyActivityEventSchema,
   VlmPageArtifactSchema,
   type AnkiCard,
   type Chapter,
@@ -26,6 +30,9 @@ import {
   type ChapterNotesJSON,
   type ChapterQuestionsArtifact,
   type Course,
+  type ExamLogRecord,
+  type ExamPaper,
+  type ExamSessionRecord,
   type ExerciseBatchArtifact,
   type ExportFormat,
   type Job,
@@ -36,8 +43,10 @@ import {
   type QuestionMasteryEntry,
   type QuestionOverrideEntry,
   type Segment,
+  type StudyActivityEvent,
   type VlmPageArtifact,
 } from '../types/schemas.js';
+import type { LenientMasteryLogRecord } from '../utils/study-analytics.js';
 import { resolveQuestionAnswerStatus } from '../utils/diagram-utils.js';
 
 export const sha256Hex = (input: string | Buffer, len = 64): string =>
@@ -187,9 +196,39 @@ export async function readJsonIfExists<T>(
   }
 }
 
+async function ensureTrailingNewlineBeforeAppend(filePath: string): Promise<string> {
+  try {
+    const st = await fs.stat(filePath);
+    if (!st.isFile() || st.size === 0) return '';
+    const fh = await fs.open(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(1);
+      const { bytesRead } = await fh.read(buf, 0, 1, st.size - 1);
+      if (bytesRead === 1 && buf[0] !== 0x0a) {
+        return '\n';
+      }
+    } finally {
+      await fh.close();
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return '';
+    throw err;
+  }
+  return '';
+}
+
 export async function appendJsonl(filePath: string, entry: unknown): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.appendFile(filePath, `${JSON.stringify(entry)}\n`, 'utf8');
+  const prefix = await ensureTrailingNewlineBeforeAppend(filePath);
+  await fs.appendFile(filePath, `${prefix}${JSON.stringify(entry)}\n`, 'utf8');
+}
+
+export async function appendJsonlBatch(filePath: string, entries: unknown[]): Promise<void> {
+  if (entries.length === 0) return;
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const prefix = await ensureTrailingNewlineBeforeAppend(filePath);
+  const payload = entries.map((e) => JSON.stringify(e)).join('\n');
+  await fs.appendFile(filePath, `${prefix}${payload}\n`, 'utf8');
 }
 
 export async function readJsonl<T>(
@@ -201,14 +240,20 @@ export async function readJsonl<T>(
     throw e;
   });
   const items: T[] = [];
+  let skipped = 0;
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
     try {
       const parsed: unknown = JSON.parse(line);
       items.push(schema ? schema.parse(parsed) : (parsed as T));
     } catch {
-      /* ignore torn line */
+      skipped++;
     }
+  }
+  if (skipped > 0) {
+    console.warn(
+      `[TraceNote] readJsonl skipped ${skipped} corrupted line(s) in ${path.basename(filePath)}`,
+    );
   }
   return items;
 }
@@ -923,11 +968,234 @@ export class FSStore {
     this.saveExportFile(cid, 'anki-csv', csv);
 
   masteryPath = (cid: string) => path.join(this.courseDir(cid), 'mastery.jsonl');
+  examsPath = (cid: string) => path.join(this.courseDir(cid), 'exams.jsonl');
+  studyActivityPath = (cid: string) => path.join(this.courseDir(cid), 'study-activity.jsonl');
+  examPapersPath = (cid: string) => path.join(this.courseDir(cid), 'exam-papers.json');
 
   appendMasteryRecord = (cid: string, record: MasteryLogRecord) =>
     this.enqueueWrite(`mastery:${cid}`, () =>
       appendJsonl(this.masteryPath(cid), MasteryLogRecordSchema.parse(record)),
     );
+
+  loadMasteryLogRecords = (cid: string): Promise<MasteryLogRecord[]> =>
+    readJsonl(this.masteryPath(cid), MasteryLogRecordSchema);
+
+  /**
+   * Lenient raw reader for legacy `mastery.jsonl` rows where `at` or `entry.updatedAt`
+   * may be missing or non-offset, allowing study-analytics fallback chains to recover dates.
+   */
+  loadRawMasteryLogRecordsLenient = async (cid: string): Promise<LenientMasteryLogRecord[]> => {
+    const raw = await fs
+      .readFile(this.masteryPath(cid), 'utf8')
+      .catch((e: NodeJS.ErrnoException) => {
+        if (e.code === 'ENOENT') return '';
+        throw e;
+      });
+    const out: LenientMasteryLogRecord[] = [];
+    let skipped = 0;
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const obj = JSON.parse(line) as unknown;
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          out.push(obj as LenientMasteryLogRecord);
+        } else {
+          skipped++;
+        }
+      } catch {
+        skipped++;
+      }
+    }
+    if (skipped > 0) {
+      console.warn(
+        `[TraceNote] loadRawMasteryLogRecordsLenient skipped ${skipped} corrupted line(s) in mastery.jsonl`,
+      );
+    }
+    return out;
+  };
+
+  loadStudyActivityEvents = (cid: string): Promise<StudyActivityEvent[]> =>
+    readJsonl(this.studyActivityPath(cid), StudyActivityEventSchema);
+
+  appendStudyActivityEvent = (cid: string, event: StudyActivityEvent): Promise<void> =>
+    this.appendStudyActivityEvents(cid, [event]);
+
+  async appendStudyActivityEvents(cid: string, events: StudyActivityEvent[]): Promise<void> {
+    if (events.length === 0) return;
+    const validated = events.map((ev) => StudyActivityEventSchema.parse(ev));
+    const targetPath = this.studyActivityPath(cid);
+    const lockPath = `${targetPath}.lock`;
+    await this.enqueueWrite(`activity:${cid}`, () =>
+      withFileLock(lockPath, async () => {
+        await appendJsonlBatch(targetPath, validated);
+      }),
+    );
+  }
+
+  /**
+   * Ensure historical `mastery.jsonl` practice events are preserved in `study-activity.jsonl`
+   * before first activity write or before `mastery.jsonl` compaction overwrites old lines.
+   */
+  async ensureStudyActivityBackfilledFromMastery(cid: string): Promise<void> {
+    const actPath = this.studyActivityPath(cid);
+    const exists = await fs
+      .stat(actPath)
+      .then((s) => s.isFile() && s.size > 0)
+      .catch(() => false);
+    if (exists) return;
+
+    const rawMastery = await this.loadRawMasteryLogRecordsLenient(cid);
+    const migrated: StudyActivityEvent[] = [];
+    let idx = 0;
+    for (const rec of rawMastery) {
+      if (rec.op !== 'set' && rec.op !== undefined) continue;
+      const at = rec.at ?? rec.entry?.lastReviewedAt ?? rec.entry?.updatedAt;
+      if (!at) continue;
+      const parsed = StudyActivityEventSchema.safeParse({
+        id: `act_mig_${idx++}_${sha256Hex(`${rec.questionId ?? rec.entry?.questionId ?? ''}:${at}:${idx}`, 10)}`,
+        kind: 'practice',
+        at,
+        questionId: rec.questionId ?? rec.entry?.questionId,
+        chapterId: rec.chapterId ?? rec.entry?.chapterId,
+        count: 1,
+        ...(rec.sourceExamId ? { sourceExamId: rec.sourceExamId } : {}),
+        ...(rec.entry?.status === 'mastered' ||
+        rec.entry?.status === 'review' ||
+        rec.entry?.status === 'wrong'
+          ? { status: rec.entry.status }
+          : {}),
+      });
+      if (parsed.success) migrated.push(parsed.data);
+    }
+    if (migrated.length > 0) {
+      await this.appendStudyActivityEvents(cid, migrated);
+    }
+  }
+
+  async saveIssuedExamPaper(cid: string, paper: ExamPaper): Promise<void> {
+    const valid = ExamPaperSchema.parse(paper);
+    const targetPath = this.examPapersPath(cid);
+    const lockPath = `${targetPath}.lock`;
+    await this.enqueueWrite(`exam-papers:${cid}`, () =>
+      withFileLock(lockPath, async () => {
+        const existing = await this.loadIssuedExamPaperMapUnlocked(targetPath);
+        existing[valid.id] = valid;
+        // Keep bounded ring buffer of 100 most recent issued papers
+        const entries = Object.values(existing)
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+          .slice(0, 100);
+        const trimmed: Record<string, ExamPaper> = {};
+        for (const p of entries) trimmed[p.id] = p;
+        await writeJsonAtomic(targetPath, trimmed);
+      }),
+    );
+  }
+
+  private async loadIssuedExamPaperMapUnlocked(
+    targetPath: string,
+  ): Promise<Record<string, ExamPaper>> {
+    try {
+      const raw = await fs.readFile(targetPath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const out: Record<string, ExamPaper> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        const checked = ExamPaperSchema.safeParse(v);
+        if (checked.success) out[k] = checked.data;
+      }
+      return out;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+      return {};
+    }
+  }
+
+  async loadIssuedExamPaper(cid: string, paperId: string): Promise<ExamPaper | null> {
+    if (!paperId?.trim()) return null;
+    const map = await this.loadIssuedExamPaperMapUnlocked(this.examPapersPath(cid));
+    return map[paperId.trim()] ?? null;
+  }
+
+  loadExamLogRecords = (cid: string): Promise<ExamLogRecord[]> =>
+    readJsonl(this.examsPath(cid), ExamLogRecordSchema);
+
+  async loadCourseExamRecords(cid: string): Promise<ExamSessionRecord[]> {
+    const logs = await this.loadExamLogRecords(cid);
+    const active = new Map<string, ExamSessionRecord>();
+    for (const rec of logs) {
+      if (rec.op === 'add' && rec.record) {
+        active.set(rec.record.id, rec.record);
+      } else if (rec.op === 'delete' && rec.examId) {
+        active.delete(rec.examId);
+      }
+    }
+    return [...active.values()].sort(
+      (a, b) => Date.parse(b.submittedAt) - Date.parse(a.submittedAt) || b.id.localeCompare(a.id),
+    );
+  }
+
+  async appendExamRecord(cid: string, record: ExamSessionRecord): Promise<ExamSessionRecord> {
+    const valid = ExamSessionRecordSchema.parse(record);
+    const targetPath = this.examsPath(cid);
+    const lockPath = `${targetPath}.lock`;
+    await this.enqueueWrite(`exams:${cid}`, () =>
+      withFileLock(lockPath, async () => {
+        await appendJsonl(
+          targetPath,
+          ExamLogRecordSchema.parse({
+            op: 'add',
+            examId: valid.id,
+            record: valid,
+            at: valid.submittedAt,
+          }),
+        );
+      }),
+    );
+    return valid;
+  }
+
+  async deleteExamRecord(cid: string, examId: string): Promise<boolean> {
+    assertSafeId(examId, 'examId');
+    const targetPath = this.examsPath(cid);
+    const lockPath = `${targetPath}.lock`;
+    return this.enqueueWrite(`exams:${cid}`, () =>
+      withFileLock(lockPath, async () => {
+        const logs = await this.loadExamLogRecords(cid);
+        const active = new Map<string, ExamSessionRecord>();
+        for (const rec of logs) {
+          if (rec.op === 'add' && rec.record) active.set(rec.record.id, rec.record);
+          else if (rec.op === 'delete' && rec.examId) active.delete(rec.examId);
+        }
+        if (!active.has(examId)) return false;
+        active.delete(examId);
+        const now = new Date().toISOString();
+        const deletedCount = logs.filter((l) => l.op === 'delete').length + 1;
+        if (active.size === 0 || deletedCount >= 50) {
+          const lines = [...active.values()].map((r) =>
+            JSON.stringify(
+              ExamLogRecordSchema.parse({
+                op: 'add',
+                examId: r.id,
+                record: r,
+                at: r.submittedAt,
+              }),
+            ),
+          );
+          await writeFileAtomic(targetPath, lines.length ? `${lines.join('\n')}\n` : '');
+        } else {
+          await appendJsonl(
+            targetPath,
+            ExamLogRecordSchema.parse({
+              op: 'delete',
+              examId,
+              at: now,
+            }),
+          );
+        }
+        return true;
+      }),
+    );
+  }
 
   async loadCourseMasteryMap(
     cid: string,
@@ -973,15 +1241,31 @@ export class FSStore {
         recordCount: number;
       }>;
       appendRecord: (record: MasteryLogRecord) => Promise<void>;
+      appendRecordsAtomic: (records: MasteryLogRecord[]) => Promise<void>;
       writeCompacted: (items: Record<string, QuestionMasteryEntry>) => Promise<void>;
     }) => Promise<T>,
   ): Promise<T> {
     return this.enqueueWrite(`mastery:${cid}`, async () => {
+      const mPath = this.masteryPath(cid);
       const readRawMap = (chapterParentMap?: Map<string, string | Set<string> | undefined>) =>
         this.loadCourseMasteryMap(cid, chapterParentMap);
       const appendRecord = (record: MasteryLogRecord) =>
-        appendJsonl(this.masteryPath(cid), MasteryLogRecordSchema.parse(record));
+        appendJsonl(mPath, MasteryLogRecordSchema.parse(record));
+      const appendRecordsAtomic = async (records: MasteryLogRecord[]) => {
+        if (records.length === 0) return;
+        const serialized = records
+          .map((r) => JSON.stringify(MasteryLogRecordSchema.parse(r)))
+          .join('\n');
+        const prev = await fs.readFile(mPath, 'utf8').catch((e: NodeJS.ErrnoException) => {
+          if (e.code === 'ENOENT') return '';
+          throw e;
+        });
+        const sep = prev.length > 0 && !prev.endsWith('\n') ? '\n' : '';
+        await writeFileAtomic(mPath, `${prev}${sep}${serialized}\n`);
+      };
       const writeCompacted = async (items: Record<string, QuestionMasteryEntry>) => {
+        // Never lose historical heatmap/streak days when compacting mastery state snapshots!
+        await this.ensureStudyActivityBackfilledFromMastery(cid);
         const lines = Object.values(items).map((entry) =>
           JSON.stringify(
             MasteryLogRecordSchema.parse({
@@ -993,9 +1277,9 @@ export class FSStore {
             }),
           ),
         );
-        await writeFileAtomic(this.masteryPath(cid), lines.length ? `${lines.join('\n')}\n` : '');
+        await writeFileAtomic(mPath, lines.length ? `${lines.join('\n')}\n` : '');
       };
-      return fn({ readRawMap, appendRecord, writeCompacted });
+      return fn({ readRawMap, appendRecord, appendRecordsAtomic, writeCompacted });
     });
   }
 

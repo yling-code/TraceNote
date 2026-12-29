@@ -737,12 +737,16 @@ export type QuestionOriginKind = 'book' | 'ai_generated';
 
 /**
  * Distinguishes original textbook/workbook exercises from AI-generated lecture review questions.
+ * Variant questions (`variantOfQuestionId`) always belong to `'ai_generated'`, even inside exercise chapters.
  * Book exercises come from `kind === 'exercise'` chapters or carry an explicit `sourceNumber`.
  */
 export function resolveQuestionOrigin(
-  q: Pick<Question, 'sourceNumber'>,
+  q: Pick<Question, 'sourceNumber' | 'variantOfQuestionId'>,
   chapterKind?: 'lecture' | 'exercise',
 ): QuestionOriginKind {
+  if (q.variantOfQuestionId?.trim()) {
+    return 'ai_generated';
+  }
   if (chapterKind === 'exercise' || Boolean(q.sourceNumber?.trim())) {
     return 'book';
   }

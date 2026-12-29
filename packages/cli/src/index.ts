@@ -37,7 +37,7 @@ const MAX_BRIDGE_IMPORT_BYTES = 10 * 1024 * 1024; // 10 MiB CLI file/stdin safet
 const USAGE = `溯记 / 课程笔记工厂 (course-notes) CLI v${APP_VERSION}
 用法：
   course-notes ingest      --title <名> [--course <id>] [--pdf <f>] [--transcript <f>] [--content-mode auto|lecture|exercise|answer_key] [--exercise-pages "12-24,30-35"] [--exercise-batch-pages 2] [--json] [--data-dir <dir>]
-  course-notes bridge      list     --course <id> [--kind vlm_page|lecture_chapter|exercise_batch|question_solve] [--chapter <chId>] [--include-completed] [--solve-mode auto|extract_only|solve_all] [--mode solve|diagram_only] [--exercise-batch-pages 2] [--json] [--data-dir <dir>]
+  course-notes bridge      list     --course <id> [--kind vlm_page|lecture_chapter|exercise_batch|question_solve|question_variant] [--chapter <chId>] [--include-completed] [--solve-mode auto|extract_only|solve_all] [--mode solve|diagram_only] [--exercise-batch-pages 2] [--json] [--data-dir <dir>]
   course-notes bridge      export   --course <id> --task <taskId> [--render-png] [--out-dir <dir>] [--solve-mode auto|extract_only|solve_all] [--mode solve|diagram_only] [--exercise-batch-pages 2] [--out <file>] [--force] [--json] [--data-dir <dir>]
   course-notes bridge      import   --course <id> --task <taskId> --file <path|-> [--provider "${DEFAULT_BRIDGE_PROVIDER_LABEL}"] [--solve-mode auto|extract_only|solve_all] [--mode solve|diagram_only] [--exercise-batch-pages 2] [--snapshot <hash>] [--force] [--json] [--data-dir <dir>]
   course-notes bridge      finalize --course <id> [--solve-mode auto|extract_only|solve_all] [--exercise-batch-pages 2] [--json] [--data-dir <dir>]
@@ -87,10 +87,11 @@ function parseBridgeKinds(rawList: string[]): BridgeTaskKind[] | undefined {
         k !== 'vlm_page' &&
         k !== 'lecture_chapter' &&
         k !== 'exercise_batch' &&
-        k !== 'question_solve'
+        k !== 'question_solve' &&
+        k !== 'question_variant'
       ) {
         throw new Error(
-          `无效 --kind："${k}"（允许值：vlm_page | lecture_chapter | exercise_batch | question_solve）`,
+          `无效 --kind："${k}"（允许值：vlm_page | lecture_chapter | exercise_batch | question_solve | question_variant）`,
         );
       }
       if (!out.includes(k)) out.push(k);

@@ -36,6 +36,7 @@ import {
   LLMChapterOutputSchema,
   LLMExerciseBatchOutputSchema,
   LLMExerciseExtractOnlyOutputSchema,
+  LLMMoreQuestionsOutputSchema,
   LLMSingleQuestionSolveOutputSchema,
   VlmPageArtifactSchema,
   type BridgeQuestionSolveMode,
@@ -118,6 +119,14 @@ import {
   buildQuestionPromptBody,
   extractValidatedDiagram,
 } from './question-solver.js';
+import {
+  QUESTION_VARIANT_SYSTEM_PROMPT,
+  buildQuestionVariantUserPrompt,
+  formatVariantSourceLabel,
+  materializeQuestionVariants,
+  normalizeVariantCount,
+  type QuestionVariantCount,
+} from './question-variant.js';
 import { detectSuspiciousVlmSolving, hydrateSegmentText } from './segment-hydrator.js';
 
 export const DEFAULT_BRIDGE_PROVIDER_LABEL = 'agent-subscription' as const;
@@ -193,6 +202,12 @@ export type ParsedBridgeTaskId =
       kind: 'question_solve';
       questionId: string;
       explicitMode?: BridgeQuestionSolveMode;
+      canonicalId: string;
+    }
+  | {
+      kind: 'question_variant';
+      questionId: string;
+      variantCount?: QuestionVariantCount;
       canonicalId: string;
     };
 
@@ -278,6 +293,7 @@ export interface ExportBridgeTaskOptions {
   renderPng?: boolean;
   solveMode?: ExerciseSolveMode;
   questionMode?: BridgeQuestionSolveMode;
+  variantCount?: QuestionVariantCount;
   exerciseBatchSize?: number;
   /** Optional PNG render hook for testing without requiring Poppler pdftoppm. */
   renderPdfPage?: (pdfPath: string, page: number) => Promise<Buffer>;
@@ -317,6 +333,7 @@ export interface BridgeExportedTask {
     exerciseBatchSize?: number;
     questionId?: string;
     questionMode?: BridgeQuestionSolveMode;
+    variantCount?: QuestionVariantCount;
     hasPdftoppm?: boolean;
   };
 }
@@ -326,6 +343,7 @@ export interface ImportBridgeResultInput {
   providerLabel?: string;
   solveMode?: ExerciseSolveMode;
   questionMode?: BridgeQuestionSolveMode;
+  variantCount?: QuestionVariantCount;
   exerciseBatchSize?: number;
   /** Optional snapshot fingerprint returned by `exportBridgeTask`; mismatches fail fast with stale-export error. */
   expectedSnapshotHash?: string;
@@ -362,6 +380,7 @@ export interface BridgeImportResult {
     solveMode?: 'extract_only' | 'solve_all';
     questionId?: string;
     questionMode?: BridgeQuestionSolveMode;
+    droppedDuplicates?: number;
     hasDiagram?: boolean;
   };
 }
@@ -583,7 +602,7 @@ export function parseBridgeTaskId(rawTaskId: string): ParsedBridgeTaskId {
   const trimmed = String(rawTaskId ?? '').trim();
   if (!trimmed) {
     throw new ValidationError(
-      'taskId 不能为空（支持格式：vlm_page:<sourceId>:<page> | lecture_chapter:<chapterId>[:p<k>/<N>] | exercise_batch:<chapterId>:b<batchIndex>[:p<k>/<N>] | question_solve:<questionId>[:solve|:diagram_only]）',
+      'taskId 不能为空（支持格式：vlm_page:<sourceId>:<page> | lecture_chapter:<chapterId>[:p<k>/<N>] | exercise_batch:<chapterId>:b<batchIndex>[:p<k>/<N>] | question_solve:<questionId>[:solve|:diagram_only] | question_variant:<questionId>[:c1|:c2|:c3]）',
     );
   }
   const parts = trimmed.split(':');
@@ -710,8 +729,36 @@ export function parseBridgeTaskId(rawTaskId: string): ParsedBridgeTaskId {
     };
   }
 
+  if (kind === 'question_variant') {
+    if (parts.length !== 2 && parts.length !== 3) {
+      throw new ValidationError(
+        `无效 question_variant 任务标识：${trimmed}（应为 question_variant:<questionId> 或 question_variant:<questionId>:c<1|2|3>）`,
+      );
+    }
+    const questionId = parts[1]!;
+    assertSafeSegmentId(questionId, 'questionId');
+    if (parts.length === 3) {
+      const m = /^c([1-3])$/i.exec(parts[2]!);
+      if (!m) {
+        throw new ValidationError(`无效变式题数量后缀：${parts[2]!}（允许值：c1 | c2 | c3）`);
+      }
+      const variantCount = Number.parseInt(m[1]!, 10) as QuestionVariantCount;
+      return {
+        kind: 'question_variant',
+        questionId,
+        variantCount,
+        canonicalId: `question_variant:${questionId}:c${variantCount}`,
+      };
+    }
+    return {
+      kind: 'question_variant',
+      questionId,
+      canonicalId: `question_variant:${questionId}`,
+    };
+  }
+
   throw new ValidationError(
-    `未知任务标识：${trimmed}（支持前缀：vlm_page: | lecture_chapter: | exercise_batch: | question_solve:）`,
+    `未知任务标识：${trimmed}（支持前缀：vlm_page: | lecture_chapter: | exercise_batch: | question_solve: | question_variant:）`,
   );
 }
 
@@ -1390,6 +1437,67 @@ function validateBridgeSingleSolvePayload(
     }
   }
   return { ok: true, data, warnings: [] };
+}
+
+function validateBridgeQuestionVariantPayload(
+  rawJson: unknown,
+  taskId: string,
+):
+  | {
+      ok: true;
+      data: z.infer<typeof LLMMoreQuestionsOutputSchema>;
+      warnings: string[];
+    }
+  | { ok: false; error: ValidationError; score: number } {
+  if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
+    return {
+      ok: false,
+      score: 0,
+      error: buildFieldIssuesError(taskId, ['- (root)：必须输出 JSON 对象 {"questions":[...]}']),
+    };
+  }
+  const obj = rawJson as Record<string, unknown>;
+  const score = Array.isArray(obj.questions) ? 4 : 0;
+  if (!Array.isArray(obj.questions) || obj.questions.length === 0) {
+    return {
+      ok: false,
+      score,
+      error: buildFieldIssuesError(taskId, ['- questions：必须包含至少 1 道变式题']),
+    };
+  }
+  const issues: string[] = [];
+  obj.questions.forEach((item, idx) => {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      validateStrictDiagramField(
+        (item as Record<string, unknown>).diagram,
+        `questions[${idx}].diagram`,
+        issues,
+      );
+    }
+  });
+  const zodRes = LLMMoreQuestionsOutputSchema.safeParse(obj);
+  if (!zodRes.success) {
+    const zErr = formatZodValidationError(zodRes.error, taskId);
+    if (issues.length > 0) {
+      return {
+        ok: false,
+        score: score + 1,
+        error: new ValidationError(`${zErr.message}\n${issues.join('\n')}`),
+      };
+    }
+    return { ok: false, score: score + 1, error: zErr };
+  }
+  if (issues.length > 0) {
+    return { ok: false, score: score + 2, error: buildFieldIssuesError(taskId, issues) };
+  }
+  if (zodRes.data.questions.length === 0) {
+    return {
+      ok: false,
+      score: score + 1,
+      error: buildFieldIssuesError(taskId, ['- questions：必须包含至少 1 道变式题']),
+    };
+  }
+  return { ok: true, data: zodRes.data, warnings: [] };
 }
 
 // ============================================================================
@@ -2216,6 +2324,7 @@ function makeEmptyKindCounts(): BridgeTaskSummary['byKind'] {
     lecture_chapter: { total: 0, pending: 0, completed: 0 },
     exercise_batch: { total: 0, pending: 0, completed: 0 },
     question_solve: { total: 0, pending: 0, completed: 0 },
+    question_variant: { total: 0, pending: 0, completed: 0 },
   };
 }
 
@@ -2342,6 +2451,25 @@ function computeQuestionSnapshotHash(params: {
   );
 }
 
+function computeQuestionVariantSnapshotHash(params: {
+  question: Question;
+  variantCount: QuestionVariantCount;
+}): string {
+  return sha256Hex(
+    JSON.stringify({
+      kind: 'question_variant',
+      questionId: params.question.id,
+      dedupeHash: params.question.dedupeHash,
+      stem: params.question.stem,
+      answer: params.question.answer,
+      explanation: params.question.explanation,
+      userNote: params.question.userNote ?? '',
+      variantCount: params.variantCount,
+    }),
+    16,
+  );
+}
+
 function findMatchedOverrideKey(
   ovMap: Record<string, QuestionOverrideEntry>,
   question: Pick<Question, 'id' | 'dedupeHash'>,
@@ -2396,7 +2524,7 @@ export async function listBridgeTasks(
       const parsedKind = BridgeTaskKindSchema.safeParse(k);
       if (!parsedKind.success) {
         throw new ValidationError(
-          `无效任务类型 kind：${String(k)}（允许值：vlm_page | lecture_chapter | exercise_batch | question_solve）`,
+          `无效任务类型 kind：${String(k)}（允许值：vlm_page | lecture_chapter | exercise_batch | question_solve | question_variant）`,
         );
       }
       kindFilter.add(parsedKind.data);
@@ -2726,7 +2854,41 @@ export async function listBridgeTasks(
     }
   }
 
-  const orderedAll = [...vlmTasks, ...chapterTasks, ...questionTasks];
+  // On-demand lightweight 5th task kind: question_variant (only emitted when explicitly requested in kinds)
+  const variantTasks: BridgeTaskItem[] = [];
+  if (kindFilter && kindFilter.has('question_variant')) {
+    const questions = await loadMergedCourseQuestions(deps.store, courseId, filteredChapters);
+    const chById = new Map(filteredChapters.map((c) => [c.id, c]));
+    const variantParentIds = new Set(
+      questions.map((q) => q.variantOfQuestionId).filter((id): id is string => Boolean(id)),
+    );
+    for (const q of questions) {
+      if (q.variantOfQuestionId) continue;
+      const ch = chById.get(q.chapterId);
+      const label = formatVariantSourceLabel(q);
+      const estimatedChars =
+        q.stem.length +
+        (q.options?.join('\n').length ?? 0) +
+        (q.answer?.length ?? 0) +
+        (q.explanation?.length ?? 0) +
+        (q.userNote?.length ?? 0);
+      variantTasks.push({
+        taskId: `question_variant:${q.id}`,
+        kind: 'question_variant',
+        status: variantParentIds.has(q.id) ? 'completed' : 'pending',
+        title: `同考点变式强化：${label}`,
+        estimatedChars,
+        requiresVision: false,
+        dependsOn: [],
+        chapterId: q.chapterId,
+        chapterTitle: ch?.title,
+        questionId: q.id,
+        questionSourceNumber: q.sourceNumber,
+      });
+    }
+  }
+
+  const orderedAll = [...vlmTasks, ...chapterTasks, ...questionTasks, ...variantTasks];
   const scopedAll = kindFilter ? orderedAll.filter((t) => kindFilter.has(t.kind)) : orderedAll;
   const summary = summarizeTasks(scopedAll);
   const tasks = options.includeCompleted
@@ -3350,6 +3512,103 @@ export async function exportBridgeTask(
         solveMode: effectiveSolveMode,
         exerciseBatchSize: chBatchSize,
         hasPdftoppm: renderRes.hasPdftoppm,
+      },
+    };
+  }
+
+  // question_variant (5th lightweight zero-API bridge task)
+  if (parsed.kind === 'question_variant') {
+    const variantCount = normalizeVariantCount(parsed.variantCount ?? options.variantCount);
+    const questions = await loadMergedCourseQuestions(deps.store, courseId, chapters);
+    const question = questions.find((q) => q.id === parsed.questionId);
+    if (!question) throw new NotFoundError(`题目不存在：${parsed.questionId}`);
+    if (question.variantOfQuestionId) {
+      throw new ValidationError(
+        `题目 ${question.id} 本身已是变式题（源自 ${question.variantOfLabel ?? question.variantOfQuestionId}），请回到原题发起变式强化，避免链式重复出题。`,
+      );
+    }
+    const chapter = chapters.find((c) => c.id === question.chapterId);
+    const chapterQuestions = questions.filter((q) => q.chapterId === question.chapterId);
+
+    const refCtx = chapter
+      ? buildChapterRefContext({
+          chapter,
+          modality: course.modality,
+          pureTextMode,
+          vlmVerifiedPages: verifiedPages,
+          sources: course.sources,
+          segmentMap: segMap,
+        })
+      : undefined;
+    const allowedRefs = refCtx
+      ? [...refCtx.pdfRefs, ...refCtx.transcriptRefs, ...refCtx.textRefs]
+      : [];
+
+    const userPrompt = buildQuestionVariantUserPrompt({
+      sourceQuestion: question,
+      chapter,
+      count: variantCount,
+      existingQuestions: chapterQuestions,
+      allowedRefs,
+    });
+    const sampleRef = allowedRefs[0] ? [allowedRefs[0]] : [];
+    const expectedFormatHint = JSON.stringify(
+      {
+        questions: [
+          {
+            type: question.type,
+            difficulty: question.difficulty,
+            stem: '更换数值/条件后的同考点变式题干（公式用 $...$ / $$...$$）',
+            ...(question.type === 'choice'
+              ? { options: ['A. 选项一', 'B. 选项二', 'C. 选项三', 'D. 选项四'] }
+              : {}),
+            answer: '完整准确参考答案',
+            explanation: '完整分步解析与易错提醒',
+            refs: sampleRef,
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    const combinedPrompt = buildCombinedPrompt({
+      systemPrompt: QUESTION_VARIANT_SYSTEM_PROMPT,
+      userPrompt,
+      allowedRefs,
+      expectedFormatHint,
+      imagePaths: [],
+    });
+    const snapshotHash = computeQuestionVariantSnapshotHash({ question, variantCount });
+    const hasExistingVariant = chapterQuestions.some((q) => q.variantOfQuestionId === question.id);
+    const estChars = userPrompt.length;
+
+    return {
+      courseId,
+      taskId: parsed.canonicalId,
+      kind: 'question_variant',
+      title: `同考点变式强化（${variantCount} 题）：${formatVariantSourceLabel(question)}`,
+      status: hasExistingVariant ? 'completed' : 'pending',
+      snapshotHash,
+      systemPrompt: QUESTION_VARIANT_SYSTEM_PROMPT,
+      userPrompt,
+      combinedPrompt,
+      expectedFormatHint,
+      allowedRefs,
+      estimatedChars: estChars,
+      requiresVision: false,
+      imagePaths: [],
+      warnings: [],
+      budget: {
+        estimatedChars: estChars,
+        estimatedTokens: Math.ceil(estChars / 1.6),
+        maxRecommendedChars: 16_000,
+        status: 'ok',
+      },
+      meta: {
+        chapterId: question.chapterId,
+        chapterTitle: chapter?.title,
+        questionId: question.id,
+        variantCount,
       },
     };
   }
@@ -4405,6 +4664,95 @@ export async function importBridgeResult(
             : batchArt.questions.length,
           answerEntryCount: batchArt.answerEntries.length,
           solveMode: effectiveSolveMode,
+        },
+      };
+    }
+
+    // question_variant (5th lightweight zero-API bridge task)
+    if (parsed.kind === 'question_variant') {
+      const variantCount = normalizeVariantCount(parsed.variantCount ?? input.variantCount);
+      const questions = await loadMergedCourseQuestions(deps.store, courseId, chapters);
+      const question = questions.find((q) => q.id === parsed.questionId);
+      if (!question) throw new NotFoundError(`题目不存在：${parsed.questionId}`);
+      if (question.variantOfQuestionId) {
+        throw new ValidationError(
+          `题目 ${question.id} 本身已是变式题（源自 ${question.variantOfLabel ?? question.variantOfQuestionId}），请回到原题发起变式强化，避免链式重复出题。`,
+        );
+      }
+      const chapter = chapters.find((c) => c.id === question.chapterId);
+      if (!chapter) throw new NotFoundError(`章节不存在：${question.chapterId}`);
+
+      const currentSnapshot = computeQuestionVariantSnapshotHash({ question, variantCount });
+      assertExpectedSnapshotMatch(input.expectedSnapshotHash, currentSnapshot, parsed.canonicalId);
+
+      const parsedVariants = parseBridgeJsonForValidator(
+        input.rawText,
+        parsed.canonicalId,
+        (rawObj) => validateBridgeQuestionVariantPayload(rawObj, parsed.canonicalId),
+      );
+      warnings.push(...parsedVariants.warnings);
+
+      const refCtx = buildChapterRefContext({
+        chapter,
+        modality: course.modality,
+        pureTextMode,
+        vlmVerifiedPages: verifiedPages,
+        sources: course.sources,
+        segmentMap: segMap,
+      });
+
+      const chapterExisting = questions.filter((q) => q.chapterId === chapter.id);
+      const { added, droppedDuplicates } = materializeQuestionVariants({
+        courseId,
+        chapterId: chapter.id,
+        sourceQuestion: question,
+        parsed: parsedVariants.data,
+        existingQuestions: chapterExisting,
+        maxAccept: variantCount,
+        refContext: refCtx,
+      });
+      if (added.length === 0) {
+        throw new ValidationError(
+          `任务 ${parsed.canonicalId} 导入的候选变式题全部与现有题库重复（共过滤 ${droppedDuplicates} 题），请让 AI 更换数值与问法后重新生成。`,
+        );
+      }
+
+      const savedCourse = await withFileRollback(
+        [
+          deps.store.chapterExtraQuestionsPath(courseId, chapter.id),
+          deps.store.courseFilePath(courseId),
+          deps.store.ankiCardsPath(courseId),
+          deps.store.ankiCsvPath(courseId),
+          deps.store.coursesIndexPath(),
+        ],
+        async () => {
+          const prevExtra = await deps.store.loadChapterExtraQuestions(courseId, chapter.id);
+          await deps.store.saveChapterExtraQuestions(courseId, {
+            schemaVersion: SCHEMA_VERSION,
+            courseId,
+            chapterId: chapter.id,
+            updatedAt: now,
+            questions: [...(prevExtra?.questions ?? []), ...added],
+          });
+          await deps.onBeforeFinalizeStats?.(parsed.canonicalId);
+          return syncCourseStatsAndAnki(deps, courseId);
+        },
+      );
+
+      return {
+        courseId,
+        taskId: parsed.canonicalId,
+        kind: 'question_variant',
+        providerModel: providerLabel,
+        importedAt: now,
+        warnings,
+        courseStatus: savedCourse.status,
+        stats: savedCourse.stats,
+        details: {
+          chapterId: chapter.id,
+          questionId: question.id,
+          questionCount: added.length,
+          droppedDuplicates,
         },
       };
     }

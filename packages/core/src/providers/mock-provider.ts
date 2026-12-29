@@ -420,6 +420,84 @@ export class MockProvider implements LLMProvider, VLMProvider {
       };
     }
 
+    if (meta?.taskKind === 'question_variant') {
+      const count = meta.targetQuestionCount ?? 2;
+      const offset = meta.existingStemCount ?? 0;
+      const qType =
+        meta.sourceQuestionType === 'choice' ||
+        meta.sourceQuestionType === 'fill_blank' ||
+        meta.sourceQuestionType === 'short_answer' ||
+        meta.sourceQuestionType === 'calculation'
+          ? meta.sourceQuestionType
+          : 'calculation';
+      const diff =
+        meta.sourceQuestionDifficulty === 'easy' ||
+        meta.sourceQuestionDifficulty === 'medium' ||
+        meta.sourceQuestionDifficulty === 'hard'
+          ? meta.sourceQuestionDifficulty
+          : 'medium';
+      const variants: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < count; i++) {
+        const seq = offset + i + 1;
+        const a = seq + 2;
+        const b = seq * 2 + 1;
+        const refs = i % 2 === 0 ? rA : rB;
+        if (qType === 'choice') {
+          variants.push({
+            type: 'choice',
+            difficulty: diff,
+            stem: `[同考点变式 #${seq}] 在「${t}」核心定理应用中，若区间改取 $[0, ${a}]$ 且参数 $k=${b}$，下列哪项判定仍严格成立？`,
+            options: [
+              `A. 无需检验区间 $[0, ${a}]$ 端点连续性即可直接套用`,
+              `B. 需先验证闭区间 $[0, ${a}]$ 连续与开区间可导后再代入 $k=${b}$ 推演`,
+              `C. 仅当 $k=0$ 时才存在中间点`,
+              `D. 端点导数值必须互为相反数`,
+            ],
+            answer: 'B',
+            explanation: `本题保留原题核心考点，将区间与参数替换为 $[0, ${a}]$ 与 $k=${b}$，严格核对定理前提即可选 B。`,
+            refs,
+          });
+        } else if (qType === 'fill_blank') {
+          variants.push({
+            type: 'fill_blank',
+            difficulty: diff,
+            stem: `[同考点变式 #${seq}] 已知「${t}」模型参数 $a=${a}, b=${b}$，其变换后的关键系数等于______。`,
+            answer: `${a + b}`,
+            explanation: `沿用原题化归方法，将新数值 $a=${a}, b=${b}$ 代入关系式即得 ${a + b}。`,
+            refs,
+          });
+        } else if (qType === 'short_answer') {
+          variants.push({
+            type: 'short_answer',
+            difficulty: diff,
+            stem: `[同考点变式 #${seq}] 针对「${t}」中的情形 $k=${a}$，请说明当边界条件变为 $[1, ${b}]$ 时核心定理的使用前提与易错处。`,
+            answer: `在 $[1, ${b}]$ 上仍须逐条核验连续性、可导性及参数 $k=${a}$ 不令分母为零。`,
+            explanation: `紧扣原题核心考点，替换区间 $[1, ${b}]$ 与参数 $k=${a}$ 复述充要判定步骤。`,
+            refs,
+          });
+        } else {
+          variants.push({
+            type: 'calculation',
+            difficulty: diff,
+            stem: `[同考点变式 #${seq}] 设 $f_${seq}(x) = ${a}x^2 + ${b}x$，结合「${t}」核心方法求其在区间 $[0, ${a}]$ 上的关键结果。`,
+            answer: `$f_${seq}'(x) = ${2 * a}x + ${b}$`,
+            explanation: `沿用原题同套解法，对 $f_${seq}(x)$ 逐项求导得 ${2 * a}x + ${b} 并代入边界核验。`,
+            refs,
+          });
+        }
+      }
+      const content = JSON.stringify({ questions: variants });
+      return {
+        content,
+        model: this.modelName,
+        finishReason: 'stop',
+        inputTokens: Math.ceil(req.userPrompt.length / 1.6),
+        outputTokens: Math.ceil(content.length / 1.6),
+        estimatedCost: 0,
+        currency: 'CNY',
+      };
+    }
+
     if (meta?.taskKind === 'more_questions') {
       const count = meta.targetQuestionCount ?? 5;
       const offset = meta.existingStemCount ?? 0;

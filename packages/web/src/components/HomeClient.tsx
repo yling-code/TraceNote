@@ -1,17 +1,29 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  DEFAULT_HEATMAP_DAYS,
+  aggregateGlobalStudyAnalytics,
   computeDueReviewSummary,
+  extractCourseActivityEvents,
   formatCourseUnitSummary,
   type Capabilities,
   type Course,
+  type CourseActivitySummaryInput,
+  type GlobalStudyAnalytics,
   type Question,
 } from '@course-notes/core/shared';
-import { getLocalMasteryStorageKey, loadLocalMasteryMap } from '@/lib/local-mastery';
+import { getLocalExamsStorageKey, loadLocalExamRecords } from '@/lib/local-exams';
+import {
+  getLocalActivityStorageKey,
+  getLocalMasteryStorageKey,
+  loadLocalMasteryMap,
+  loadLocalStudyActivity,
+} from '@/lib/local-mastery';
 import { IconArchive, IconClock } from './BrandIcons';
 import { BundleImportModal } from './BundleImportForm';
+import { HomeStudyHeatmapCard } from './StudyAnalyticsCard';
 
 const STATUS_TAG: Record<Course['status'], { label: string; cls: string } | null> = {
   draft: { label: '草稿', cls: 'tag' },
@@ -26,16 +38,26 @@ const STATUS_TAG: Record<Course['status'], { label: string; cls: string } | null
 export function HomeClient({
   initialCourses,
   initialDueCounts = {},
+  initialAnalytics,
   capabilities,
   readOnlyDemo = false,
 }: {
   initialCourses: Course[];
   initialDueCounts?: Record<string, number>;
+  initialAnalytics?: GlobalStudyAnalytics;
   capabilities: Capabilities;
   readOnlyDemo?: boolean;
 }) {
   const [courses, setCourses] = useState(initialCourses);
   const [dueCounts, setDueCounts] = useState<Record<string, number>>(initialDueCounts);
+  const [analytics, setAnalytics] = useState<GlobalStudyAnalytics>(
+    () =>
+      initialAnalytics ??
+      aggregateGlobalStudyAnalytics({
+        courses: [],
+        days: DEFAULT_HEATMAP_DAYS,
+      }),
+  );
   const [bundleModalOpen, setBundleModalOpen] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -44,55 +66,114 @@ export function HomeClient({
 
   useEffect(() => {
     let active = true;
-    const syncReadOnlyDueCounts = async () => {
+    const browserTimeZone =
+      typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone || '' : '';
+    const buildAnalyticsUrl = () => {
+      const tz = -new Date().getTimezoneOffset();
+      const sp = new URLSearchParams({
+        days: String(DEFAULT_HEATMAP_DAYS),
+        tzOffsetMinutes: String(tz),
+      });
+      if (browserTimeZone) sp.set('timeZone', browserTimeZone);
+      return `/api/analytics?${sp.toString()}`;
+    };
+
+    const syncReadOnlyState = async () => {
       const nextDue: Record<string, number> = {};
+      const activityInputs: CourseActivitySummaryInput[] = [];
       await Promise.all(
         initialCourses.map(async (c) => {
           const localMap = loadLocalMasteryMap(c.id);
-          if (Object.keys(localMap).length === 0) {
-            nextDue[c.id] = 0;
-            return;
+          const localExams = loadLocalExamRecords(c.id);
+          const localActivity = loadLocalStudyActivity(c.id);
+          let due = 0;
+          if (Object.keys(localMap).length > 0) {
+            try {
+              const res = await fetch(`/api/courses/${encodeURIComponent(c.id)}?view=questions`);
+              if (res.ok) {
+                const d = (await res.json()) as { questions?: Question[] };
+                due = computeDueReviewSummary(d.questions ?? [], localMap).totalDue;
+              }
+            } catch {
+              /* ignore */
+            }
           }
-          try {
-            const res = await fetch(`/api/courses/${encodeURIComponent(c.id)}?view=questions`);
-            if (!res.ok) return;
-            const d = (await res.json()) as { questions?: Question[] };
-            nextDue[c.id] = computeDueReviewSummary(d.questions ?? [], localMap).totalDue;
-          } catch {
-            /* ignore */
-          }
+          nextDue[c.id] = due;
+          activityInputs.push({
+            courseId: c.id,
+            courseTitle: c.title,
+            events: extractCourseActivityEvents(
+              localMap,
+              localExams,
+              localActivity.length > 0 ? localActivity : undefined,
+            ),
+            examScores: localExams
+              .filter((e) => e.totalQuestions > 0 && e.answeredCount > 0)
+              .map((e) => e.scorePercent),
+            dueReviewCount: due,
+          });
         }),
       );
-      if (active) setDueCounts(nextDue);
+      if (!active) return;
+      setDueCounts(nextDue);
+      setAnalytics(
+        aggregateGlobalStudyAnalytics({
+          courses: activityInputs,
+          days: DEFAULT_HEATMAP_DAYS,
+          ...(browserTimeZone ? { timeZone: browserTimeZone } : {}),
+        }),
+      );
     };
 
-    const refreshFromServer = async () => {
+    const refreshAnalyticsOnly = async () => {
       try {
-        const res = await fetch('/api/courses', { cache: 'no-store' });
+        const res = await fetch(buildAnalyticsUrl(), { cache: 'no-store' });
         if (!res.ok) return;
-        const d = (await res.json()) as {
-          courses?: Course[];
-          dueCounts?: Record<string, number>;
-        };
-        if (!active) return;
-        if (d.courses) setCourses(d.courses);
-        if (d.dueCounts) setDueCounts(d.dueCounts);
+        const d = (await res.json()) as GlobalStudyAnalytics;
+        if (active && d?.heatmap) setAnalytics(d);
       } catch {
         /* ignore */
       }
     };
 
-    // Only fetch on mount in readonly demo (where due counts come from browser localStorage).
-    // In normal local mode, SSR already computed fresh `initialCourses` and `initialDueCounts`,
-    // eliminating the duplicate full mastery replay on every page load; refresh on tab refocus instead.
+    const refreshFromServer = async () => {
+      try {
+        const [coursesRes, anRes] = await Promise.all([
+          fetch('/api/courses', { cache: 'no-store' }),
+          fetch(buildAnalyticsUrl(), { cache: 'no-store' }),
+        ]);
+        if (!active) return;
+        if (coursesRes.ok) {
+          const d = (await coursesRes.json()) as {
+            courses?: Course[];
+            dueCounts?: Record<string, number>;
+          };
+          if (d.courses) setCourses(d.courses);
+          if (d.dueCounts) setDueCounts(d.dueCounts);
+        }
+        if (anRes.ok) {
+          const an = (await anRes.json()) as GlobalStudyAnalytics;
+          if (an?.heatmap) setAnalytics(an);
+        }
+      } catch {
+        /* ignore */
+      }
+    };
+
     if (readOnlyDemo) {
-      void syncReadOnlyDueCounts();
+      void syncReadOnlyState();
+    } else if (
+      !initialAnalytics ||
+      (browserTimeZone && initialAnalytics.timeZone !== browserTimeZone) ||
+      initialAnalytics.tzOffsetMinutes !== -new Date().getTimezoneOffset()
+    ) {
+      void refreshAnalyticsOnly();
     }
 
     const onVisibilityOrFocus = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (readOnlyDemo) {
-        void syncReadOnlyDueCounts();
+        void syncReadOnlyState();
       } else {
         void refreshFromServer();
       }
@@ -100,9 +181,13 @@ export function HomeClient({
 
     const onStorage = (e: StorageEvent) => {
       if (!readOnlyDemo) return;
-      const watchedKeys = new Set(initialCourses.map((c) => getLocalMasteryStorageKey(c.id)));
+      const watchedKeys = new Set([
+        ...initialCourses.map((c) => getLocalMasteryStorageKey(c.id)),
+        ...initialCourses.map((c) => getLocalExamsStorageKey(c.id)),
+        ...initialCourses.map((c) => getLocalActivityStorageKey(c.id)),
+      ]);
       if (!e.key || watchedKeys.has(e.key)) {
-        void syncReadOnlyDueCounts();
+        void syncReadOnlyState();
       }
     };
 
@@ -115,11 +200,26 @@ export function HomeClient({
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
       window.removeEventListener('storage', onStorage);
     };
-  }, [readOnlyDemo, initialCourses]);
+  }, [readOnlyDemo, initialCourses, initialAnalytics]);
 
   const demo = courses.find((c) => c.isDemo);
   const mine = courses.filter((c) => !c.isDemo);
-  const ordered = [...mine, ...(demo ? [demo] : [])];
+  const ordered = useMemo(() => [...mine, ...(demo ? [demo] : [])], [mine, demo]);
+
+  const { totalDueCount, topDueCourseId } = useMemo(() => {
+    let sum = 0;
+    let bestId: string | null = null;
+    let bestVal = 0;
+    for (const c of ordered) {
+      const n = dueCounts[c.id] ?? 0;
+      sum += n;
+      if (n > bestVal) {
+        bestVal = n;
+        bestId = c.id;
+      }
+    }
+    return { totalDueCount: sum, topDueCourseId: bestId };
+  }, [ordered, dueCounts]);
 
   const remove = async (id: string, title: string) => {
     if (!confirm(`确定删除课程「${title}」及其本地产物吗？`)) return;
@@ -216,6 +316,12 @@ export function HomeClient({
           </div>
         )
       )}
+
+      <HomeStudyHeatmapCard
+        analytics={analytics}
+        totalDueCount={totalDueCount}
+        topDueCourseId={topDueCourseId}
+      />
 
       <section className="course-grid" aria-label="课程列表">
         {ordered.map((c) => {
@@ -351,6 +457,13 @@ export function HomeClient({
                     data-testid={c.isDemo ? 'open-demo-quiz' : undefined}
                   >
                     刷题
+                  </Link>
+                  <Link
+                    href={`/courses/${c.id}?tab=exam`}
+                    className="btn btn-sm btn-ghost"
+                    data-testid={c.isDemo ? 'open-demo-exam' : undefined}
+                  >
+                    模考
                   </Link>
                   <Link
                     href={`/courses/${c.id}?tab=anki`}

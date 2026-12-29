@@ -5,9 +5,13 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
   MS_PER_DAY,
+  aggregateGlobalStudyAnalytics,
   computeDueReviewSummary,
+  computeStudyAnalytics,
   filterAndSortFlashcardsForReview,
   formatAnkiDeckName,
+  generateMockExamPaper,
+  gradeExamSubmission,
   type AnkiCard,
   type Question,
   type Source,
@@ -19,6 +23,7 @@ import {
   resolveDefaultExerciseSolveMode,
   summarizeExerciseDetection,
 } from '@/components/EstimateCard';
+import { sanitizeTruncatedMathSnippet } from '@/components/GlobalSearchModal';
 import {
   MathFormula,
   MathText,
@@ -26,6 +31,12 @@ import {
   sanitizeTexBlanks,
   upgradeBareMath,
 } from '@/components/MathText';
+import { HomeStudyHeatmapCard } from '@/components/StudyAnalyticsCard';
+import {
+  appendLocalExamSession,
+  deleteLocalExamRecord,
+  loadLocalExamRecords,
+} from '@/lib/local-exams';
 import { computeCanvasCropSelection } from '@/components/PdfPageInlinePreview';
 import {
   answerMentionsFigure,
@@ -43,6 +54,7 @@ import {
   clearLocalMasteryScope,
   getLocalMasteryStorageKey,
   loadLocalMasteryMap,
+  loadLocalStudyActivity,
   updateLocalQuestionMastery,
   updateLocalQuestionMasteryWithStatus,
 } from '@/lib/local-mastery';
@@ -1011,5 +1023,140 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
       }),
     );
     expect(builtinDemoHtml).toBe('');
+  });
+
+  it('v0.6.0: sanitizes truncated math search snippets, renders 12-week heatmap SSR markup, and persists readonly localStorage exam sessions with SM-2 mastery sync', () => {
+    const truncated = '定理说明：当函数连续时，$f(b)-f(a) = f^{\\prime}(\\xi)(b-a…';
+    const safeSnippet = sanitizeTruncatedMathSnippet(truncated);
+    const snippetHtml = renderToStaticMarkup(React.createElement(MathText, { text: safeSnippet }));
+    expect(snippetHtml).not.toContain('katex-error');
+
+    const globalAnalytics = aggregateGlobalStudyAnalytics({
+      courses: [
+        {
+          courseId: 'crs_demo_calculus',
+          courseTitle: '高等数学',
+          events: [
+            {
+              timestampMs: Date.now(),
+              practiceDelta: 4,
+              examCountDelta: 1,
+              examQuestionDelta: 5,
+              effectiveDelta: 4,
+            },
+          ],
+          examScores: [85],
+          dueReviewCount: 2,
+        },
+      ],
+      days: 84,
+    });
+    const heatmapHtml = renderToStaticMarkup(
+      React.createElement(HomeStudyHeatmapCard, {
+        analytics: globalAnalytics,
+        totalDueCount: 2,
+        topDueCourseId: 'crs_demo_calculus',
+      }),
+    );
+    expect(heatmapHtml).toContain('近 12 周学习打卡');
+    expect(heatmapHtml).toContain('1 天');
+    expect(heatmapHtml).toContain('立即复习');
+
+    // Verify localStorage exam persistence & SM-2 mastery sync for COURSE_NOTES_READONLY_DEMO=1
+    const mem = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          mem.set(k, v);
+        },
+      },
+    };
+    try {
+      const sampleQs: Question[] = [
+        {
+          id: 'q_ro_1',
+          courseId: 'crs_demo_calculus',
+          chapterId: 'ch_01',
+          type: 'choice',
+          difficulty: 'easy',
+          stem: '求 $x^2$ 导数',
+          options: ['A. $x$', 'B. $2x$'],
+          answer: 'B',
+          explanation: '幂函数求导',
+          citations: [],
+          inferred: false,
+          confidence: 'high',
+          dedupeHash: 'h_ro_1',
+        },
+      ];
+      const paper = generateMockExamPaper({
+        courseId: 'crs_demo_calculus',
+        questions: sampleQs,
+        count: 1,
+        seed: 'ro-seed',
+      });
+      const graded = gradeExamSubmission(paper, [
+        { questionId: 'q_ro_1', userAnswer: 'A. $x$', manualOutcome: 'wrong' },
+      ]);
+      const saved = appendLocalExamSession({
+        courseId: 'crs_demo_calculus',
+        record: graded.record,
+        syncMastery: true,
+        questions: sampleQs,
+      });
+      expect(saved.persisted).toBe(true);
+      expect(saved.syncedMasteryCount).toBe(1);
+      expect(saved.masteryMap['q_ro_1']?.status).toBe('wrong');
+      expect(loadLocalExamRecords('crs_demo_calculus')).toHaveLength(1);
+
+      // Idempotent local exam replay MUST NOT duplicate exam or inflate attempts!
+      const replay = appendLocalExamSession({
+        courseId: 'crs_demo_calculus',
+        record: graded.record,
+        syncMastery: true,
+        questions: sampleQs,
+      });
+      expect(replay.idempotentReplay).toBe(true);
+      expect(loadLocalExamRecords('crs_demo_calculus')).toHaveLength(1);
+      expect(deleteLocalExamRecord('crs_demo_calculus', graded.record.id)).toHaveLength(0);
+
+      // Multi-day append-only local activity log: reviewing the SAME question on Wednesday MUST preserve Monday's active check-in day!
+      const cidAct = 'crs_demo_multi_day';
+      const qMulti = sampleQs[0]!;
+      updateLocalQuestionMasteryWithStatus(
+        cidAct,
+        qMulti,
+        'wrong',
+        'A',
+        undefined,
+        '2026-05-04T08:00:00.000Z',
+      );
+      updateLocalQuestionMasteryWithStatus(
+        cidAct,
+        qMulti,
+        'mastered',
+        'B',
+        undefined,
+        '2026-05-06T08:00:00.000Z',
+      );
+      const localActs = loadLocalStudyActivity(cidAct);
+      expect(localActs).toHaveLength(2);
+      const localAn = computeStudyAnalytics({
+        chapters: [{ id: 'ch_01', index: 1, title: '第一章', kind: 'lecture' }],
+        questions: sampleQs,
+        masteryRecords: loadLocalMasteryMap(cidAct),
+        activityEvents: localActs,
+        nowMs: Date.parse('2026-05-06T12:00:00.000Z'),
+        tzOffsetMinutes: 0,
+      });
+      expect(localAn.streak.activeDays).toBe(2);
+      expect(localAn.heatmap.find((d) => d.date === '2026-05-04')?.count).toBe(1);
+      expect(localAn.heatmap.find((d) => d.date === '2026-05-06')?.count).toBe(1);
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
+    }
   });
 });

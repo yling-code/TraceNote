@@ -7,7 +7,7 @@ const DEMO_COURSE_TITLE = '高等数学核心专题：微分中值定理与泰�
 
 let server: IsolatedServerHandle;
 
-test.describe('TraceNote v0.5.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=1)', () => {
+test.describe('TraceNote v0.6.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=1)', () => {
   test.beforeAll(async () => {
     server = await startIsolatedWebServer({
       preferredPort: 3101,
@@ -53,10 +53,27 @@ test.describe('TraceNote v0.5.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=
     await expect(page.getByRole('link', { name: '在线只读演示 · GitHub' })).toBeVisible();
     await expect(page.getByRole('link', { name: DEMO_COURSE_TITLE })).toBeVisible();
     await expect(page.getByTestId('home-import-bundle-btn')).toHaveCount(0);
+    await expect(page.getByTestId('home-study-heatmap-card')).toBeVisible();
+    await expect(page.getByTestId('heatmap-day-cell')).toHaveCount(84);
 
-    // 2. Reader: KaTeX + PDF jump
+    // 2. Reader: KaTeX + PDF jump + 1280x800 topbar zero clipping + Ctrl+K & Formula Handbook
+    await page.setViewportSize({ width: 1280, height: 800 });
     await page.getByTestId('open-demo-reader').click();
     await expect(page).toHaveURL(new RegExp(`/courses/${DEMO_COURSE_ID}$`));
+
+    const roTopbarOk = await page.evaluate(() => {
+      const bar = document.querySelector('[data-testid="workspace-topbar"]');
+      const els = Array.from(bar?.querySelectorAll('button, a') ?? []);
+      return (
+        document.documentElement.scrollWidth <= 1280 &&
+        els.every((el) => {
+          const r = el.getBoundingClientRect();
+          return r.left >= 0 && r.right <= 1280;
+        })
+      );
+    });
+    expect(roTopbarOk).toBe(true);
+
     await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.1 / 6');
     await expect
       .poll(async () =>
@@ -65,6 +82,24 @@ test.describe('TraceNote v0.5.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=
           .evaluate((c: HTMLCanvasElement) => c.width > 0 && c.height > 0),
       )
       .toBe(true);
+
+    // Ctrl+K global search & Formula Handbook in readOnlyDemo
+    await page.keyboard.press('Control+k');
+    const searchModal = page.getByTestId('global-search-modal');
+    await expect(searchModal).toBeVisible();
+    await searchModal.getByTestId('global-search-input').fill('泰勒');
+    await expect(searchModal.getByTestId('global-search-hit').first()).toBeVisible();
+    await expect(page.locator('.katex-error')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(searchModal).toBeHidden();
+
+    await page.getByTestId('workspace-formula-handbook-btn').click();
+    const handbookModal = page.getByTestId('formula-handbook-modal');
+    await expect(handbookModal).toBeVisible();
+    await expect(handbookModal.locator('.katex').first()).toBeVisible();
+    await expect(page.locator('.katex-error')).toHaveCount(0);
+    await handbookModal.getByTestId('formula-handbook-close-btn').click();
+    await expect(handbookModal).toBeHidden();
 
     await page.getByRole('tab', { name: /公式速查/ }).click();
     await expect(page.locator('.notes-sheet .katex').first()).toBeVisible();
@@ -81,6 +116,7 @@ test.describe('TraceNote v0.5.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=
     await firstCard.locator('button.quiz-opt').first().click();
     await expect(firstCard.getByTestId('quiz-manual-bridge-btn')).toHaveCount(0);
     await expect(firstCard.getByTestId('quiz-more-actions-toggle')).toHaveCount(0);
+    await expect(firstCard.getByTestId('quiz-generate-variants-btn')).toHaveCount(0);
     await firstCard.getByTestId('quiz-mastery-btn-wrong').click();
     await expect(firstCard.getByTestId('quiz-mastery-btn-wrong')).toHaveClass(/is-wrong/);
     await expect(page.getByTestId('quiz-filter-due-today').locator('.seg-count')).toHaveText('1');
@@ -97,9 +133,41 @@ test.describe('TraceNote v0.5.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=
     });
     await expect(page.getByTestId('quiz-question-card')).toHaveCount(1);
 
-    // Home page reflects localStorage due count
+    // Home page reflects localStorage due count & heatmap activity
     await page.goto(server.url, { waitUntil: 'networkidle' });
     await expect(page.getByTestId('home-due-review-link')).toContainText('当前待复习 1 题');
+
+    // 3b. Read-only Mock Exam powered purely by browser localStorage
+    await page.goto(`${server.url}/courses/${DEMO_COURSE_ID}?tab=exam`, {
+      waitUntil: 'networkidle',
+    });
+    await expect(page.getByTestId('exam-config-view')).toBeVisible();
+    await page.getByTestId('exam-count-5').click();
+    await page.getByTestId('exam-start-btn').click();
+    await expect(page.getByTestId('exam-taking-view')).toBeVisible();
+    const roFirstExamCard = page.getByTestId('exam-taking-question-card').first();
+    const roChoice = roFirstExamCard.getByTestId('exam-choice-option').first();
+    if ((await roChoice.count()) > 0) {
+      await roChoice.click();
+    } else {
+      await roFirstExamCard.getByTestId('exam-answer-textarea').fill('本地演示作答');
+    }
+    await roFirstExamCard.getByTestId('exam-flag-btn').click();
+    await page.getByTestId('exam-submit-paper-btn').click();
+    await expect(page.getByTestId('exam-review-view')).toBeVisible();
+    await page
+      .getByTestId('exam-review-question-card')
+      .first()
+      .getByTestId('exam-grade-wrong')
+      .click();
+    await page.getByTestId('exam-save-record-btn').click();
+    await expect(page.getByTestId('exam-save-success')).toBeVisible();
+    await expect(page.getByTestId('exam-history-item')).toHaveCount(1);
+    await expect(page.getByTestId('exam-history-delete-btn')).toHaveCount(0);
+
+    await page.goto(server.url, { waitUntil: 'networkidle' });
+    const roTodayCell = page.locator('[data-testid="heatmap-day-cell"].is-today');
+    expect(Number(await roTodayCell.getAttribute('data-count'))).toBeGreaterThanOrEqual(1);
 
     // 4. 3D Flashcards: flip + localStorage mistake filter
     await page.goto(`${server.url}/courses/${DEMO_COURSE_ID}?tab=anki`, {

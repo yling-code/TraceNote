@@ -31,6 +31,7 @@ export const BridgeTaskKindSchema = z.enum([
   'lecture_chapter',
   'exercise_batch',
   'question_solve',
+  'question_variant',
 ]);
 export const BridgeQuestionSolveModeSchema = z.enum(['solve', 'diagram_only']);
 export const DiagramKindSchema = z.enum(['mermaid', 'svg']);
@@ -426,6 +427,8 @@ const BaseQuestionSchema = z
     courseId: z.string(),
     chapterId: z.string(),
     sourceNumber: z.string().optional(),
+    variantOfQuestionId: z.string().optional(),
+    variantOfLabel: z.string().optional(),
     answerInferred: z.boolean().optional(),
     answerStatus: QuestionAnswerStatusSchema.optional(),
     diagram: OptionalDiagramSchema,
@@ -564,6 +567,12 @@ export const CourseBundleManifestSchema = z.object({
   exportedAt: z.string().min(1),
 });
 
+const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,120}$/;
+
+function isSafeEntityId(val: string): boolean {
+  return SAFE_ID_RE.test(val);
+}
+
 export const MasteryLogRecordSchema = z.object({
   op: z.enum(['set', 'delete', 'reset_scope']).default('set'),
   questionId: z.string().optional(),
@@ -571,9 +580,200 @@ export const MasteryLogRecordSchema = z.object({
   parentTitle: z.string().optional(),
   /** Snapshot of chapter IDs matched when `reset_scope` was recorded, immune to later regrouping. */
   chapterIds: z.array(z.string()).optional(),
+  /** Explicit exam ID when this mastery write originated from an exam submission sync. */
+  sourceExamId: z.string().optional(),
   entry: QuestionMasteryEntrySchema.optional(),
   at: z.string(),
 });
+
+export const StudyActivityEventSchema = z.object({
+  id: z.string().min(1).max(160),
+  kind: z.enum(['practice', 'exam']),
+  at: IsoDateTimeWithOffsetSchema,
+  questionId: z.string().optional(),
+  chapterId: z.string().optional(),
+  examId: z.string().optional(),
+  count: z.number().int().nonnegative().default(1),
+  questionIds: z.array(z.string()).max(200).optional(),
+  sourceExamId: z.string().optional(),
+  status: MasteryStatusSchema.optional(),
+});
+
+export const ExamOriginFilterSchema = z.enum(['all', 'book', 'ai_generated']);
+export const ExamPoolFilterSchema = z.enum(['all', 'needs_review', 'due_today', 'unmarked']);
+export const ExamOutcomeSchema = z.enum([
+  'correct',
+  'partial',
+  'wrong',
+  'unanswered',
+  'pending_review',
+]);
+
+export const ExamTypeMixSchema = z
+  .object({
+    choice: z.number().int().nonnegative().max(60).optional(),
+    fill_blank: z.number().int().nonnegative().max(60).optional(),
+    short_answer: z.number().int().nonnegative().max(60).optional(),
+    calculation: z.number().int().nonnegative().max(60).optional(),
+  })
+  .superRefine((mix, ctx) => {
+    const values = [mix.choice, mix.fill_blank, mix.short_answer, mix.calculation].filter(
+      (v): v is number => v !== undefined,
+    );
+    if (values.length === 0) return;
+    const total = values.reduce((sum, n) => sum + n, 0);
+    if (total < 1) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '题型配比 typeMix 总题数必须至少为 1',
+      });
+    } else if (total > 60) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '题型配比 typeMix 总题数不能超过 60',
+      });
+    }
+  });
+
+export const ExamPointsByTypeSchema = z.object({
+  choice: z.number().finite().positive().max(1000).optional(),
+  fill_blank: z.number().finite().positive().max(1000).optional(),
+  short_answer: z.number().finite().positive().max(1000).optional(),
+  calculation: z.number().finite().positive().max(1000).optional(),
+});
+
+export const ExamPaperConfigSchema = z.object({
+  chapterIds: z.array(z.string()).max(200).optional(),
+  origin: ExamOriginFilterSchema.default('all'),
+  pool: ExamPoolFilterSchema.default('all'),
+  count: z.number().int().min(1).max(60),
+  typeMix: ExamTypeMixSchema.optional(),
+  asOfIso: z.string().optional(),
+  pointsByType: ExamPointsByTypeSchema.optional(),
+});
+
+export const ExamPaperQuestionSnapshotSchema = z.object({
+  order: z.number().int().positive(),
+  questionId: z.string(),
+  chapterId: z.string(),
+  chapterTitle: z.string().optional(),
+  dedupeHash: z.string(),
+  sourceNumber: z.string().optional(),
+  variantOfQuestionId: z.string().optional(),
+  variantOfLabel: z.string().optional(),
+  type: QuestionTypeSchema,
+  difficulty: DifficultyLevelSchema,
+  points: z.number().finite().positive().max(1000),
+  stem: z.string(),
+  options: z.array(z.string()).optional(),
+  answer: z.string(),
+  explanation: z.string(),
+  stemImageIds: z.array(z.string()).optional(),
+  citations: z.array(CitationSchema).default([]),
+});
+
+export const ExamPaperSchema = z.object({
+  id: z.string().refine(isSafeEntityId, { message: '无效试卷 ID' }),
+  courseId: z.string(),
+  title: z.string().min(1),
+  createdAt: z.string(),
+  durationMinutes: z.number().int().min(1).max(360).default(45),
+  seed: z.string().optional(),
+  config: ExamPaperConfigSchema,
+  availablePoolCount: z.number().int().nonnegative().optional(),
+  shortfallByType: z.record(QuestionTypeSchema, z.number().int().nonnegative()).optional(),
+  totalPoints: z.number().nonnegative(),
+  questionCount: z.number().int().nonnegative().max(200),
+  questions: z.array(ExamPaperQuestionSnapshotSchema).max(200),
+});
+
+export const ExamQuestionResultSchema = z.object({
+  questionId: z.string(),
+  chapterId: z.string(),
+  dedupeHash: z.string().optional(),
+  type: QuestionTypeSchema.optional(),
+  points: z.number().nonnegative(),
+  earnedPoints: z.number().nonnegative(),
+  userAnswer: z.string().optional(),
+  outcome: ExamOutcomeSchema,
+  autoSuggestedOutcome: ExamOutcomeSchema.optional(),
+  autoConfidence: ConfidenceLevelSchema.optional(),
+  autoReason: z.string().optional(),
+  needsManualReview: z.boolean().optional(),
+  matchedRatio: z.number().min(0).max(1).optional(),
+  manuallyOverridden: z.boolean().optional(),
+});
+
+export const ExamChapterScoreSchema = z.object({
+  chapterId: z.string(),
+  chapterTitle: z.string(),
+  totalQuestions: z.number().int().nonnegative(),
+  answeredQuestions: z.number().int().nonnegative(),
+  correctCount: z.number().int().nonnegative(),
+  partialCount: z.number().int().nonnegative(),
+  wrongCount: z.number().int().nonnegative(),
+  unansweredCount: z.number().int().nonnegative(),
+  totalPoints: z.number().nonnegative(),
+  answeredPoints: z.number().nonnegative().optional(),
+  earnedPoints: z.number().nonnegative(),
+  accuracy: z.number().min(0).max(1),
+  scoreRate: z.number().min(0).max(1),
+});
+
+export const ExamSessionRecordSchema = z.object({
+  id: z.string().refine(isSafeEntityId, { message: '无效模考记录 ID' }),
+  submissionId: z.string().refine(isSafeEntityId, { message: '无效提交幂等 ID' }).optional(),
+  courseId: z.string(),
+  paperId: z.string().optional(),
+  title: z.string().min(1),
+  startedAt: IsoDateTimeWithOffsetSchema,
+  submittedAt: IsoDateTimeWithOffsetSchema,
+  durationMinutes: z.number().int().min(1).max(360).optional(),
+  elapsedSec: z.number().int().nonnegative(),
+  totalQuestions: z.number().int().nonnegative(),
+  answeredCount: z.number().int().nonnegative(),
+  correctCount: z.number().int().nonnegative(),
+  partialCount: z.number().int().nonnegative(),
+  wrongCount: z.number().int().nonnegative(),
+  unansweredCount: z.number().int().nonnegative(),
+  pendingReviewCount: z.number().int().nonnegative().optional(),
+  totalPoints: z.number().nonnegative(),
+  earnedPoints: z.number().nonnegative(),
+  scorePercent: z.number().min(0).max(100),
+  accuracy: z.number().min(0).max(1),
+  chapterScores: z.array(ExamChapterScoreSchema).max(200).default([]),
+  weakChapterIds: z.array(z.string()).max(200).default([]),
+  results: z.array(ExamQuestionResultSchema).max(200),
+  masterySynced: z.boolean().default(false),
+  syncedQuestionIds: z.array(z.string()).max(200).optional(),
+  seed: z.string().optional(),
+  config: ExamPaperConfigSchema.optional(),
+});
+
+export const ExamLogRecordSchema = z
+  .object({
+    op: z.enum(['add', 'delete']).default('add'),
+    examId: z.string().refine(isSafeEntityId, { message: '无效 examId' }),
+    record: ExamSessionRecordSchema.optional(),
+    at: z.string(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.op === 'add') {
+      if (!val.record) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['record'],
+          message: 'op="add" 时必须提供 record',
+        });
+      } else if (val.record.id !== val.examId) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['examId'],
+          message: `examId（${val.examId}）必须与 record.id（${val.record.id}）一致`,
+        });
+      }
+    }
+  });
 
 export const ManualPageOverrideSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
@@ -801,6 +1001,10 @@ function coerceQuestionType(val: unknown): unknown {
   return s;
 }
 
+const NonBlankStringSchema = z.string().refine((s) => s.trim().length > 0, {
+  message: '内容不能为空白',
+});
+
 const LLMQuestionItemSchema = z
   .object({
     sourceNumber: z.preprocess(coerceOptionalString, z.string().optional()),
@@ -808,13 +1012,13 @@ const LLMQuestionItemSchema = z
     diagram: OptionalDiagramSchema,
     type: z.preprocess(coerceQuestionType, QuestionTypeSchema),
     difficulty: z.preprocess(coerceDifficulty, DifficultyLevelSchema).default('medium'),
-    stem: z.string().min(1),
+    stem: NonBlankStringSchema,
     options: z.preprocess(
       (v) => (v === undefined || v === null ? undefined : coerceLinesToArray(v)),
-      z.array(z.string().min(1)).optional(),
+      z.array(NonBlankStringSchema).optional(),
     ),
-    answer: z.preprocess(coerceScalarToString, z.string().min(1)),
-    explanation: z.preprocess(coerceStringValue, z.string().min(1)),
+    answer: z.preprocess(coerceScalarToString, NonBlankStringSchema),
+    explanation: z.preprocess(coerceStringValue, NonBlankStringSchema),
     refs: Refs,
   })
   .superRefine((q, ctx) => {
@@ -834,10 +1038,10 @@ const LLMExtractOnlyQuestionItemSchema = z
     diagram: OptionalDiagramSchema,
     type: z.preprocess(coerceQuestionType, QuestionTypeSchema),
     difficulty: z.preprocess(coerceDifficulty, DifficultyLevelSchema).default('medium'),
-    stem: z.string().min(1),
+    stem: NonBlankStringSchema,
     options: z.preprocess(
       (v) => (v === undefined || v === null ? undefined : coerceLinesToArray(v)),
-      z.array(z.string().min(1)).optional(),
+      z.array(NonBlankStringSchema).optional(),
     ),
     answer: z
       .preprocess((v) => (v === undefined || v === null ? '' : coerceScalarToString(v)), z.string())
@@ -1092,6 +1296,19 @@ export type QuestionTutorRole = z.infer<typeof QuestionTutorRoleSchema>;
 export type QuestionTutorHistoryItem = z.infer<typeof QuestionTutorHistoryItemSchema>;
 export type CourseBundleManifest = z.infer<typeof CourseBundleManifestSchema>;
 export type MasteryLogRecord = z.infer<typeof MasteryLogRecordSchema>;
+export type StudyActivityEvent = z.infer<typeof StudyActivityEventSchema>;
+export type ExamOriginFilter = z.infer<typeof ExamOriginFilterSchema>;
+export type ExamPoolFilter = z.infer<typeof ExamPoolFilterSchema>;
+export type ExamOutcome = z.infer<typeof ExamOutcomeSchema>;
+export type ExamTypeMix = z.infer<typeof ExamTypeMixSchema>;
+export type ExamPointsByType = z.infer<typeof ExamPointsByTypeSchema>;
+export type ExamPaperConfig = z.infer<typeof ExamPaperConfigSchema>;
+export type ExamPaperQuestionSnapshot = z.infer<typeof ExamPaperQuestionSnapshotSchema>;
+export type ExamPaper = z.infer<typeof ExamPaperSchema>;
+export type ExamQuestionResult = z.infer<typeof ExamQuestionResultSchema>;
+export type ExamChapterScore = z.infer<typeof ExamChapterScoreSchema>;
+export type ExamSessionRecord = z.infer<typeof ExamSessionRecordSchema>;
+export type ExamLogRecord = z.infer<typeof ExamLogRecordSchema>;
 export type ManualPageOverride = z.infer<typeof ManualPageOverrideSchema>;
 export type VlmPageArtifact = z.infer<typeof VlmPageArtifactSchema>;
 export type AnkiCard = z.infer<typeof AnkiCardSchema>;

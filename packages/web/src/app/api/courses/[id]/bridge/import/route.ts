@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import type { QuestionVariantCount } from '@course-notes/core';
 import {
   CHAPTER_LIMITS,
   type BridgeQuestionSolveMode,
@@ -28,6 +29,7 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
       providerLabel?: unknown;
       solveMode?: unknown;
       questionMode?: unknown;
+      variantCount?: unknown;
       exerciseBatchSize?: unknown;
       expectedSnapshotHash?: unknown;
       force?: unknown;
@@ -92,11 +94,28 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
       exerciseBatchSize = body.exerciseBatchSize;
     }
 
+    let variantCount: QuestionVariantCount | undefined;
+    if (body.variantCount !== undefined && body.variantCount !== null) {
+      if (
+        typeof body.variantCount !== 'number' ||
+        !Number.isInteger(body.variantCount) ||
+        body.variantCount < 1 ||
+        body.variantCount > 3
+      ) {
+        return NextResponse.json(
+          { error: '无效 variantCount（必须为 1–3 之间的整数）', code: 'VALIDATION_ERROR' },
+          { status: 400 },
+        );
+      }
+      variantCount = body.variantCount as QuestionVariantCount;
+    }
+
     const result = await getService().importBridgeResult(id, taskId, {
       rawText: body.rawText,
       providerLabel,
       solveMode,
       questionMode,
+      variantCount,
       exerciseBatchSize,
       expectedSnapshotHash,
       force,

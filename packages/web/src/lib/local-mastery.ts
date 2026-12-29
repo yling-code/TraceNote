@@ -1,4 +1,5 @@
 import {
+  StudyActivityEventSchema,
   buildMasteryHashIndex,
   clampEaseFactor,
   computeNextReviewState,
@@ -8,9 +9,11 @@ import {
   type MasteryStatus,
   type Question,
   type QuestionMasteryEntry,
+  type StudyActivityEvent,
 } from '@course-notes/core/shared';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_LOCAL_ACTIVITY_EVENTS = 4000;
 
 function createSafeRecord(): Record<string, QuestionMasteryEntry> {
   return Object.create(null) as Record<string, QuestionMasteryEntry>;
@@ -22,6 +25,47 @@ function isSafeKey(key: string): boolean {
 
 export function getLocalMasteryStorageKey(courseId: string): string {
   return `tracenote:mastery:v1:${courseId}`;
+}
+
+export function getLocalActivityStorageKey(courseId: string): string {
+  return `tracenote:activity:v1:${courseId}`;
+}
+
+export function loadLocalStudyActivity(courseId: string): StudyActivityEvent[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(getLocalActivityStorageKey(courseId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: StudyActivityEvent[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      const checked = StudyActivityEventSchema.safeParse(item);
+      if (checked.success && !seen.has(checked.data.id)) {
+        seen.add(checked.data.id);
+        out.push(checked.data);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function appendLocalStudyActivity(courseId: string, event: StudyActivityEvent): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const checked = StudyActivityEventSchema.safeParse(event);
+    if (!checked.success) return false;
+    const prev = loadLocalStudyActivity(courseId);
+    if (prev.some((e) => e.id === checked.data.id)) return true;
+    const next = [...prev, checked.data].slice(-MAX_LOCAL_ACTIVITY_EVENTS);
+    window.localStorage.setItem(getLocalActivityStorageKey(courseId), JSON.stringify(next));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function loadLocalMasteryMap(courseId: string): Record<string, QuestionMasteryEntry> {
@@ -101,7 +145,7 @@ export function updateLocalQuestionMasteryWithStatus(
   lastAnswer?: string,
   baseMap?: Record<string, QuestionMasteryEntry>,
   nowIso: string = new Date().toISOString(),
-  options?: { incrementAttempt?: boolean },
+  options?: { incrementAttempt?: boolean; skipActivityLog?: boolean },
 ): { items: Record<string, QuestionMasteryEntry>; persisted: boolean } {
   const prevMap = baseMap
     ? Object.assign(createSafeRecord(), baseMap)
@@ -109,6 +153,10 @@ export function updateLocalQuestionMasteryWithStatus(
   const hashIndex = buildMasteryHashIndex(prevMap);
   const prev = resolveQuestionMastery(question, prevMap, hashIndex);
   const nextMap = Object.assign(createSafeRecord(), prevMap);
+  let shouldLogActivity = false;
+  const parsedNowMs = parseStrictIsoTimestampMs(nowIso);
+  const safeNowIso =
+    parsedNowMs !== null ? new Date(parsedNowMs).toISOString() : new Date().toISOString();
 
   if (status === null) {
     if (isSafeKey(question.id)) delete nextMap[question.id];
@@ -116,15 +164,24 @@ export function updateLocalQuestionMasteryWithStatus(
       delete nextMap[prev.questionId];
     }
   } else if (isSafeKey(question.id)) {
-    const nowMs = parseStrictIsoTimestampMs(nowIso) ?? Date.now();
-    const sm2 = computeNextReviewState(prev, status, nowIso, options);
+    const nowMs = parsedNowMs ?? Date.now();
+    const sm2 = computeNextReviewState(prev, status, safeNowIso, options);
     const sameStatusNotDue =
       Boolean(prev) &&
       prev!.status === status &&
       prev!.nextReviewAt !== undefined &&
       !isQuestionDueForReview(prev, nowMs);
+    const prevAnchorIso = prev?.lastReviewedAt ?? prev?.updatedAt;
+    const sm2Preserved =
+      Boolean(prev) &&
+      prev!.status === status &&
+      prevAnchorIso === sm2.lastReviewedAt &&
+      prev!.nextReviewAt === sm2.nextReviewAt &&
+      prev!.easeFactor === sm2.easeFactor &&
+      prev!.repetitions === sm2.repetitions &&
+      prev!.intervalDays === sm2.intervalDays;
     const nextAttempts =
-      options?.incrementAttempt === false || sameStatusNotDue
+      options?.incrementAttempt === false || sameStatusNotDue || sm2Preserved
         ? (prev?.attempts ?? 1)
         : (prev?.attempts ?? 0) + 1;
     if (prev && prev.questionId !== question.id && isSafeKey(prev.questionId)) {
@@ -140,8 +197,27 @@ export function updateLocalQuestionMasteryWithStatus(
       updatedAt: sm2.lastReviewedAt,
       ...sm2,
     };
+    if (
+      !options?.skipActivityLog &&
+      options?.incrementAttempt !== false &&
+      !sameStatusNotDue &&
+      !sm2Preserved
+    ) {
+      shouldLogActivity = true;
+    }
   }
   const persisted = saveLocalMasteryMap(courseId, nextMap);
+  if (persisted && shouldLogActivity && status !== null) {
+    appendLocalStudyActivity(courseId, {
+      id: `act_loc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+      kind: 'practice',
+      at: safeNowIso,
+      questionId: question.id,
+      chapterId: question.chapterId,
+      count: 1,
+      status,
+    });
+  }
   return { items: nextMap, persisted };
 }
 

@@ -9,6 +9,7 @@ import {
   type Capabilities,
   type Citation,
   type Course,
+  type CourseSearchHit,
   type ExerciseSolveMode,
   type Job,
   type PageRange,
@@ -22,6 +23,7 @@ import {
   IconArchive,
   IconDownload,
   IconEdit,
+  IconFormula,
   IconSearch,
   IconSidebar,
   ThemeToggleButton,
@@ -29,13 +31,16 @@ import {
 } from './BrandIcons';
 import { ChapterBridgeModal, ZeroApiSubscriptionPanel } from './BridgeModals';
 import { EstimateCard, resolveDefaultExerciseSolveMode } from './EstimateCard';
+import { ExamPanel } from './ExamPanel';
+import { FormulaHandbookModal } from './FormulaHandbookModal';
+import { GlobalSearchModal, type GlobalSearchJumpMode } from './GlobalSearchModal';
 import { JobMonitor } from './JobMonitor';
 import { NotesLayerView } from './NotesLayerView';
 import { PdfPane } from './PdfPane';
-import { QuizPanel } from './QuizPanel';
+import { QuizPanel, type QuizExternalFocusRequest } from './QuizPanel';
 import { TranscriptPane } from './TranscriptPane';
 
-type MainTab = 'reader' | 'quiz' | 'anki' | 'build';
+type MainTab = 'reader' | 'quiz' | 'exam' | 'anki' | 'build';
 
 export function CourseWorkspace({
   initialOverview,
@@ -58,7 +63,10 @@ export function CourseWorkspace({
 }) {
   const [overview, setOverview] = useState(initialOverview);
   const [tab, setTab] = useState<MainTab>(
-    initialTab === 'quiz' || initialTab === 'anki' || (initialTab === 'build' && !readOnlyDemo)
+    initialTab === 'quiz' ||
+      initialTab === 'exam' ||
+      initialTab === 'anki' ||
+      (initialTab === 'build' && !readOnlyDemo)
       ? initialTab
       : !initialTab && initialQuizFilter === 'due_today'
         ? 'quiz'
@@ -67,6 +75,11 @@ export function CourseWorkspace({
   const [tocCollapsed, setTocCollapsed] = useState(false);
   const [tocQuery, setTocQuery] = useState('');
   const [formulaIndex, setFormulaIndex] = useState<Record<string, string[]>>(initialFormulaIndex);
+
+  // Global search (Ctrl+K) & Formula handbook modals
+  const [searchModalOpen, setSearchModalOpen] = useState(false);
+  const [formulaModalOpen, setFormulaModalOpen] = useState(false);
+  const [printingHandbook, setPrintingHandbook] = useState(false);
 
   // Course inline rename state
   const [renaming, setRenaming] = useState(false);
@@ -94,6 +107,12 @@ export function CourseWorkspace({
   const activeChapterIdRef = useRef(chapterId);
   activeChapterIdRef.current = chapterId;
   const [quizFocusChapterId, setQuizFocusChapterId] = useState<string | null>(null);
+  const [quizFocusRequest, setQuizFocusRequest] = useState<QuizExternalFocusRequest | null>(null);
+  const [readerLayerRequest, setReaderLayerRequest] = useState<{
+    layer: 'summary' | 'formulas' | 'full';
+    nonce: number;
+  } | null>(null);
+  const pendingSearchJumpCiteRef = useRef<Citation | null>(null);
   const [detailVersion, setDetailVersion] = useState(0);
   const prevChapterRef = useRef(chapterId);
   const [detail, setDetail] = useState<WebChapterDetail | null>(initialDetail);
@@ -256,7 +275,26 @@ export function CourseWorkspace({
       .then((d: WebChapterDetail | null) => {
         if (dead || !d) return;
         setDetail(d);
-        if (chapterChanged) {
+        const pendingCite = pendingSearchJumpCiteRef.current;
+        if (pendingCite) {
+          pendingSearchJumpCiteRef.current = null;
+          if (pendingCite.kind === 'pdf' && pendingCite.page) {
+            setSourceTab('pdf');
+            setPdfSourceId(
+              pendingCite.sourceId ?? d.chapter.pdfSourceId ?? pdfSources[0]?.id ?? '',
+            );
+            setPdfPage(pendingCite.page);
+            setJumpNotice(`已定位至讲义第 ${pendingCite.page} 页（${pendingCite.label}）`);
+          } else if (
+            (pendingCite.kind === 'transcript' || pendingCite.kind === 'text') &&
+            pendingCite.segmentId
+          ) {
+            setSourceTab('transcript');
+            if (pendingCite.sourceId) setTrSourceId(pendingCite.sourceId);
+            setHitSegId(pendingCite.segmentId);
+            setJumpNotice(`已定位至逐字稿 ${pendingCite.label}`);
+          }
+        } else if (chapterChanged) {
           if (d.chapter.pdfSourceId) setPdfSourceId(d.chapter.pdfSourceId);
           if (d.chapter.pageStart) setPdfPage(d.chapter.pageStart);
           if (d.chapter.transcriptSourceId) setTrSourceId(d.chapter.transcriptSourceId);
@@ -485,6 +523,84 @@ export function CourseWorkspace({
   ]);
 
   useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setFormulaModalOpen(false);
+        setSearchModalOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, []);
+
+  const handleGlobalSearchHitSelect = (
+    hit: CourseSearchHit,
+    mode: GlobalSearchJumpMode,
+    explicitCite?: Citation,
+  ) => {
+    setSearchModalOpen(false);
+    const primaryCite =
+      explicitCite ??
+      hit.citations.find((c) => c.kind === 'pdf' && typeof c.page === 'number') ??
+      hit.citations.find((c) => c.kind !== 'inferred');
+
+    if (mode === 'pdf' && primaryCite && primaryCite.kind === 'pdf' && primaryCite.page) {
+      if (hit.chapterId && hit.chapterId !== chapterId) {
+        pendingSearchJumpCiteRef.current = primaryCite;
+        setChapterId(hit.chapterId);
+      }
+      jump(primaryCite);
+      return;
+    }
+
+    if (hit.tab === 'quiz') {
+      setQuizFocusChapterId(hit.chapterId);
+      setQuizFocusRequest({
+        chapterId: hit.chapterId,
+        questionId: hit.targetId,
+        nonce: Date.now(),
+      });
+      setTab('quiz');
+      return;
+    }
+
+    // Reader jump (formula / concept / derivation / pitfall)
+    const targetLayer = hit.kind === 'formula' ? 'formulas' : 'full';
+    setReaderLayerRequest({ layer: targetLayer, nonce: Date.now() });
+    setTab('reader');
+    if (hit.chapterId && hit.chapterId !== chapterId) {
+      if (primaryCite) {
+        pendingSearchJumpCiteRef.current = primaryCite;
+      }
+      setChapterId(hit.chapterId);
+      if (primaryCite) {
+        jump(primaryCite);
+      } else {
+        setJumpNotice(null);
+        setHitSegId(null);
+      }
+    } else if (primaryCite) {
+      jump(primaryCite);
+    }
+  };
+
+  const handleHandbookFormulaJump = (targetChId: string, cite?: Citation) => {
+    setFormulaModalOpen(false);
+    setReaderLayerRequest({ layer: 'formulas', nonce: Date.now() });
+    setTab('reader');
+    if (targetChId && targetChId !== chapterId) {
+      if (cite) {
+        pendingSearchJumpCiteRef.current = cite;
+      }
+      setChapterId(targetChId);
+    }
+    if (cite && cite.kind !== 'inferred') {
+      jump(cite);
+    }
+  };
+
+  useEffect(() => {
     if (!exportModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -536,9 +652,9 @@ export function CourseWorkspace({
   };
 
   return (
-    <div>
+    <div className={`workspace-root${printingHandbook ? ' is-printing-handbook' : ''}`}>
       {/* Single 48px unified application topbar — eliminates stacked headers */}
-      <header className="topbar topbar-workspace no-print">
+      <header className="topbar topbar-workspace no-print" data-testid="workspace-topbar">
         <div className="topbar-left">
           <Link href="/" className="brand" title="返回溯记工作台">
             <TraceNoteMark size={20} />
@@ -628,8 +744,9 @@ export function CourseWorkspace({
               aria-selected={tab === 'reader'}
               className={`seg-btn${tab === 'reader' ? ' active' : ''}`}
               onClick={() => setTab('reader')}
+              data-testid="workspace-tab-reader"
             >
-              精读
+              阅读
             </button>
             <button
               type="button"
@@ -638,8 +755,10 @@ export function CourseWorkspace({
               className={`seg-btn${tab === 'quiz' ? ' active' : ''}`}
               onClick={() => {
                 setQuizFocusChapterId(null);
+                setQuizFocusRequest(null);
                 setTab('quiz');
               }}
+              data-testid="workspace-tab-quiz"
             >
               <span>刷题</span>
               <span className="seg-count">{overview.questionCount}</span>
@@ -647,9 +766,20 @@ export function CourseWorkspace({
             <button
               type="button"
               role="tab"
+              aria-selected={tab === 'exam'}
+              className={`seg-btn${tab === 'exam' ? ' active' : ''}`}
+              onClick={() => setTab('exam')}
+              data-testid="workspace-tab-exam"
+            >
+              <span>模考</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={tab === 'anki'}
               className={`seg-btn${tab === 'anki' ? ' active' : ''}`}
               onClick={() => setTab('anki')}
+              data-testid="workspace-tab-anki"
             >
               <span>闪卡</span>
               <span className="seg-count">{overview.ankiCardCount}</span>
@@ -661,6 +791,7 @@ export function CourseWorkspace({
                 aria-selected={tab === 'build'}
                 className={`seg-btn${tab === 'build' ? ' active' : ''}`}
                 onClick={() => setTab('build')}
+                data-testid="workspace-tab-build"
               >
                 {jobRunning && <span className="status-dot pulse" />}
                 <span>构建</span>
@@ -670,16 +801,46 @@ export function CourseWorkspace({
         </div>
 
         <div className="topbar-right">
+          <button
+            type="button"
+            className="btn-icon-text"
+            title="全课全局秒搜 (Ctrl+K)"
+            aria-label="全课全局秒搜"
+            onClick={() => {
+              setFormulaModalOpen(false);
+              setSearchModalOpen(true);
+            }}
+            data-testid="workspace-global-search-btn"
+          >
+            <IconSearch />
+            <span>搜索</span>
+            <span className="kbd-chip hide-xs">Ctrl+K</span>
+          </button>
+          <button
+            type="button"
+            className="btn-icon-text"
+            title="打开全书公式速查总表"
+            aria-label="全书公式速查总表"
+            onClick={() => {
+              setSearchModalOpen(false);
+              setFormulaModalOpen(true);
+            }}
+            data-testid="workspace-formula-handbook-btn"
+          >
+            <IconFormula />
+            <span>公式总表</span>
+          </button>
           {canExportBundle && (
             <button
               type="button"
               className="btn-icon-text"
               title="导出整课分享包 (.tracenote.zip)"
+              aria-label="导出分享包"
               onClick={() => setExportModalOpen(true)}
               data-testid="workspace-export-bundle-btn"
             >
               <IconArchive />
-              <span>导出分享包</span>
+              <span>分享包</span>
             </button>
           )}
           {readOnlyDemo ? (
@@ -695,7 +856,7 @@ export function CourseWorkspace({
             </a>
           ) : (
             <>
-              <Link href="/import" className="nav-link" style={{ fontSize: 13 }}>
+              <Link href="/import" className="nav-link">
                 导入
               </Link>
               <Link href="/settings" className="status-dot-link" title="模型与环境设置">
@@ -913,6 +1074,7 @@ export function CourseWorkspace({
                 useMock={useMock}
                 regenerating={jobRunning}
                 externalEditTarget={externalEditTarget}
+                externalLayerRequest={readerLayerRequest}
                 onJump={jump}
                 onOpenQuizForChapter={(chId) => {
                   setQuizFocusChapterId(chId);
@@ -955,9 +1117,31 @@ export function CourseWorkspace({
           capabilitiesMode={capabilities.mode}
           initialChapterId={quizFocusChapterId}
           initialMasteryFilter={initialQuizFilter}
+          externalFocusRequest={quizFocusRequest}
           onJump={jump}
           onTotalCountChange={syncQuestionCount}
           onCourseStatsUpdated={() => refresh()}
+        />
+      )}
+
+      {tab === 'exam' && (
+        <ExamPanel
+          courseId={course.id}
+          courseTitle={course.title}
+          chapters={chapters}
+          sources={course.sources}
+          readOnlyDemo={readOnlyDemo}
+          onJump={jump}
+          onDrillChapterInQuiz={(targetChId, filter) => {
+            setQuizFocusChapterId(targetChId);
+            setQuizFocusRequest({
+              chapterId: targetChId,
+              masteryFilter: filter,
+              nonce: Date.now(),
+            });
+            setTab('quiz');
+          }}
+          onExamOrMasteryChanged={() => refresh()}
         />
       )}
 
@@ -1182,6 +1366,23 @@ export function CourseWorkspace({
           </div>
         </div>
       )}
+
+      <GlobalSearchModal
+        courseId={course.id}
+        courseTitle={course.title}
+        open={searchModalOpen}
+        onClose={() => setSearchModalOpen(false)}
+        onSelectHit={handleGlobalSearchHitSelect}
+      />
+
+      <FormulaHandbookModal
+        courseId={course.id}
+        courseTitle={course.title}
+        open={formulaModalOpen}
+        onClose={() => setFormulaModalOpen(false)}
+        onJumpToChapterAndCitation={handleHandbookFormulaJump}
+        onPrintingChange={setPrintingHandbook}
+      />
     </div>
   );
 }

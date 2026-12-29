@@ -23,7 +23,6 @@ import {
   resolveQuestionMastery,
   resolveQuestionOrigin,
   summarizeMastery,
-  type BridgeQuestionSolveMode,
   type Capabilities,
   type Chapter,
   type Citation,
@@ -42,8 +41,16 @@ import {
   loadLocalMasteryMap,
   updateLocalQuestionMasteryWithStatus,
 } from '@/lib/local-mastery';
-import { IconChat, IconDownload, IconEdit, IconPage, IconPrint, IconSearch } from './BrandIcons';
-import { QuestionBridgeModal } from './BridgeModals';
+import {
+  IconChat,
+  IconDownload,
+  IconEdit,
+  IconPage,
+  IconPrint,
+  IconSearch,
+  IconSpark,
+} from './BrandIcons';
+import { QuestionBridgeModal, type QuestionBridgeModalMode } from './BridgeModals';
 import { CitationBadgeList } from './CitationBadge';
 import { DiagramBlock } from './DiagramBlock';
 import { MathText } from './MathText';
@@ -344,6 +351,13 @@ interface TutorChatTurn {
   savedToNote?: boolean;
 }
 
+export interface QuizExternalFocusRequest {
+  chapterId?: string | null;
+  masteryFilter?: QuizMasteryFilter | null;
+  questionId?: string | null;
+  nonce: number;
+}
+
 export function QuizPanel({
   courseId,
   courseTitle,
@@ -356,6 +370,7 @@ export function QuizPanel({
   capabilitiesMode = 'unconfigured',
   initialChapterId = null,
   initialMasteryFilter = null,
+  externalFocusRequest = null,
   onJump,
   onTotalCountChange,
   onCourseStatsUpdated,
@@ -371,6 +386,7 @@ export function QuizPanel({
   capabilitiesMode?: Capabilities['mode'];
   initialChapterId?: string | null;
   initialMasteryFilter?: string | null;
+  externalFocusRequest?: QuizExternalFocusRequest | null;
   onJump: (c: Citation) => void;
   onTotalCountChange?: (total: number) => void;
   onCourseStatsUpdated?: () => Promise<void> | void;
@@ -440,8 +456,16 @@ export function QuizPanel({
   const [bridgeModalTarget, setBridgeModalTarget] = useState<{
     question: Question;
     label: string;
-    initialMode: BridgeQuestionSolveMode;
+    initialMode: QuestionBridgeModalMode;
   } | null>(null);
+
+  // Same-concept variant generation & highlight states
+  const [generatingVariantsMap, setGeneratingVariantsMap] = useState<Record<string, boolean>>({});
+  const [variantResultsMap, setVariantResultsMap] = useState<
+    Record<string, { addedIds: string[]; message: string; isError?: boolean }>
+  >({});
+  const [highlightedQuestionId, setHighlightedQuestionId] = useState<string | null>(null);
+  const pendingScrollQuestionIdRef = useRef<string | null>(null);
 
   // Print mode expands visible answers cleanly during window.print()
   const [isPrinting, setIsPrinting] = useState(false);
@@ -457,6 +481,27 @@ export function QuizPanel({
       setScope(`ch:${initialChapterId}`);
     }
   }, [initialChapterId]);
+
+  useEffect(() => {
+    if (!externalFocusRequest) return;
+    if (externalFocusRequest.chapterId !== undefined) {
+      setScope(externalFocusRequest.chapterId ? `ch:${externalFocusRequest.chapterId}` : 'all');
+    }
+    if (
+      externalFocusRequest.masteryFilter !== undefined &&
+      externalFocusRequest.masteryFilter !== null
+    ) {
+      setMasteryFilter(externalFocusRequest.masteryFilter);
+    }
+    if (externalFocusRequest.questionId) {
+      setMasteryFilter('all');
+      setOriginFilter('all');
+      setSourceFilter('all');
+      setSearchQuery('');
+      setHighlightedQuestionId(externalFocusRequest.questionId);
+      pendingScrollQuestionIdRef.current = externalFocusRequest.questionId;
+    }
+  }, [externalFocusRequest]);
 
   useEffect(() => {
     if (initialMasteryFilter) {
@@ -559,8 +604,9 @@ export function QuizPanel({
         setMasteryMap(d.mastery);
       }
       if (scope === 'all') onTotalCountChange?.(list.length);
+      return list;
     } catch {
-      /* ignore */
+      return null;
     }
   }, [
     courseId,
@@ -915,12 +961,110 @@ export function QuizPanel({
   const openQuestionBridgeModal = (
     q: Question,
     idx: number,
-    initialMode: BridgeQuestionSolveMode,
+    initialMode: QuestionBridgeModalMode,
   ) => {
     if (!canMutateQuestions) return;
     const baseNum = `#${String(idx + 1).padStart(2, '0')}`;
     const label = q.sourceNumber ? `${baseNum} · ${q.sourceNumber}` : baseNum;
     setBridgeModalTarget({ question: q, label, initialMode });
+  };
+
+  const locateQuestionCard = useCallback((targetQuestionId: string) => {
+    setMasteryFilter('all');
+    setOriginFilter('all');
+    setSourceFilter('all');
+    setSearchQuery('');
+    setHighlightedQuestionId(targetQuestionId);
+    pendingScrollQuestionIdRef.current = targetQuestionId;
+    window.requestAnimationFrame(() => {
+      const el = document.getElementById(`quiz-card-${targetQuestionId}`);
+      if (el) {
+        pendingScrollQuestionIdRef.current = null;
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    const targetId = pendingScrollQuestionIdRef.current;
+    if (!targetId || loading) return;
+    const el = document.getElementById(`quiz-card-${targetId}`);
+    if (el) {
+      pendingScrollQuestionIdRef.current = null;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [questions, loading, masteryFilter, originFilter, sourceFilter, searchQuery]);
+
+  const handleGenerateVariants = async (q: Question, idx: number) => {
+    if (!canMutateQuestions || generatingVariantsMap[q.id]) return;
+    if (!isApiConfigured && !useMock) {
+      openQuestionBridgeModal(q, idx, 'variant');
+      return;
+    }
+    setGeneratingVariantsMap((prev) => ({ ...prev, [q.id]: true }));
+    setVariantResultsMap((prev) => {
+      const copy = { ...prev };
+      delete copy[q.id];
+      return copy;
+    });
+    try {
+      const res = await fetch(
+        `/api/courses/${encodeURIComponent(courseId)}/questions/${encodeURIComponent(q.id)}/variants`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ count: 2, useMock }),
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        added?: Question[];
+        droppedDuplicates?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        if (!isApiConfigured || /未配置|API Key|模型/i.test(data.error ?? '')) {
+          openQuestionBridgeModal(q, idx, 'variant');
+          return;
+        }
+        setVariantResultsMap((prev) => ({
+          ...prev,
+          [q.id]: {
+            addedIds: [],
+            message: data.error || '生成同考点变式题失败',
+            isError: true,
+          },
+        }));
+        return;
+      }
+      const added = data.added ?? [];
+      await reloadQuestionsSilently();
+      await onCourseStatsUpdated?.();
+      setVariantResultsMap((prev) => ({
+        ...prev,
+        [q.id]: {
+          addedIds: added.map((item) => item.id),
+          message:
+            added.length > 0
+              ? `已基于本题考点新生成 ${added.length} 道变式强化题（带「原题变式」标签）。`
+              : '本次生成的候选变式与已有题库重复，已自动去重。',
+        },
+      }));
+    } catch (err) {
+      setVariantResultsMap((prev) => ({
+        ...prev,
+        [q.id]: {
+          addedIds: [],
+          message: err instanceof Error ? err.message : String(err),
+          isError: true,
+        },
+      }));
+    } finally {
+      setGeneratingVariantsMap((prev) => {
+        const copy = { ...prev };
+        delete copy[q.id];
+        return copy;
+      });
+    }
   };
 
   const toggleMoreActionsMenu = (qId: string) => {
@@ -1824,7 +1968,10 @@ export function QuizPanel({
           return (
             <article
               key={q.id}
-              className={`quiz-item stack${q.confidence === 'low' ? ' low-conf-mark' : ''}`}
+              id={`quiz-card-${q.id}`}
+              className={`quiz-item stack${q.confidence === 'low' ? ' low-conf-mark' : ''}${
+                highlightedQuestionId === q.id ? ' is-highlighted' : ''
+              }`}
               style={{ gap: 12 }}
               data-testid="quiz-question-card"
             >
@@ -1834,6 +1981,19 @@ export function QuizPanel({
                     #{String(idx + 1).padStart(2, '0')}
                   </span>
                   {q.sourceNumber && <span className="tag mono">{q.sourceNumber}</span>}
+                  {(q.variantOfQuestionId || q.variantOfLabel) && (
+                    <span
+                      className="tag tag-brand"
+                      title={
+                        q.variantOfLabel
+                          ? `基于 ${q.variantOfLabel} 生成的同考点变式强化题`
+                          : '同考点变式强化题'
+                      }
+                      data-testid="quiz-variant-badge"
+                    >
+                      原题变式{q.variantOfLabel ? ` · ${q.variantOfLabel}` : ''}
+                    </span>
+                  )}
                   <span className="tag tag-brand">{TYPE_LABEL[q.type]}</span>
                   <span className="tag">{DIFF_LABEL[q.difficulty]}</span>
                   {resolveQuestionOrigin(q, chObj?.kind) === 'ai_generated' &&
@@ -2216,16 +2376,44 @@ export function QuizPanel({
                                     <IconEdit />
                                     <span>编辑答案</span>
                                   </button>
-                                  {!isApiConfigured ? (
+                                  {!q.variantOfQuestionId && (
                                     <button
                                       type="button"
                                       className="btn btn-sm btn-ghost"
                                       style={{ height: 26, padding: '0 8px', fontSize: 12 }}
-                                      onClick={() => openQuestionBridgeModal(q, idx, 'solve')}
-                                      data-testid="quiz-manual-bridge-btn"
+                                      disabled={Boolean(generatingVariantsMap[q.id])}
+                                      onClick={() => void handleGenerateVariants(q, idx)}
+                                      data-testid="quiz-generate-variants-btn"
                                     >
-                                      无 API？手动复制/粘贴
+                                      <IconSpark />
+                                      <span>
+                                        {generatingVariantsMap[q.id] ? '生成变式中…' : '生成变式题'}
+                                      </span>
                                     </button>
+                                  )}
+                                  {!isApiConfigured ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm btn-ghost"
+                                        style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                        onClick={() => openQuestionBridgeModal(q, idx, 'solve')}
+                                        data-testid="quiz-manual-bridge-btn"
+                                      >
+                                        无 API？手动复制/粘贴
+                                      </button>
+                                      {!q.variantOfQuestionId && (
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm btn-ghost"
+                                          style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                          onClick={() => openQuestionBridgeModal(q, idx, 'variant')}
+                                          data-testid="quiz-manual-variant-bridge-btn"
+                                        >
+                                          桥接变式
+                                        </button>
+                                      )}
+                                    </>
                                   ) : (
                                     <>
                                       <button
@@ -2347,22 +2535,55 @@ export function QuizPanel({
                                       <IconEdit />
                                       <span>编辑答案</span>
                                     </button>
-                                    {!isApiConfigured ? (
+                                    {!q.variantOfQuestionId && (
                                       <button
                                         type="button"
                                         className="btn btn-sm btn-ghost"
                                         style={{ height: 26, padding: '0 8px', fontSize: 12 }}
-                                        onClick={() =>
-                                          openQuestionBridgeModal(
-                                            q,
-                                            idx,
-                                            ansStatus === 'official' ? 'diagram_only' : 'solve',
-                                          )
-                                        }
-                                        data-testid="quiz-manual-bridge-btn"
+                                        disabled={Boolean(generatingVariantsMap[q.id])}
+                                        onClick={() => void handleGenerateVariants(q, idx)}
+                                        title="基于本题核心考点与个人错题笔记，生成 2 道同考点变式强化题"
+                                        data-testid="quiz-generate-variants-btn"
                                       >
-                                        无 API？手动复制/粘贴
+                                        <IconSpark />
+                                        <span>
+                                          {generatingVariantsMap[q.id]
+                                            ? '生成变式中…'
+                                            : '生成变式题'}
+                                        </span>
                                       </button>
+                                    )}
+                                    {!isApiConfigured ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm btn-ghost"
+                                          style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                          onClick={() =>
+                                            openQuestionBridgeModal(
+                                              q,
+                                              idx,
+                                              ansStatus === 'official' ? 'diagram_only' : 'solve',
+                                            )
+                                          }
+                                          data-testid="quiz-manual-bridge-btn"
+                                        >
+                                          无 API？手动复制/粘贴
+                                        </button>
+                                        {!q.variantOfQuestionId && (
+                                          <button
+                                            type="button"
+                                            className="btn btn-sm btn-ghost"
+                                            style={{ height: 26, padding: '0 8px', fontSize: 12 }}
+                                            onClick={() =>
+                                              openQuestionBridgeModal(q, idx, 'variant')
+                                            }
+                                            data-testid="quiz-manual-variant-bridge-btn"
+                                          >
+                                            桥接变式
+                                          </button>
+                                        )}
+                                      </>
                                     ) : (
                                       <>
                                         <button
@@ -2412,6 +2633,31 @@ export function QuizPanel({
 
                       {/* Universal DiagramBlock (Mermaid / Sanitized SVG) */}
                       {q.diagram && <DiagramBlock diagram={q.diagram} />}
+
+                      {variantResultsMap[q.id] && (
+                        <div
+                          className={`notice-strip ${
+                            variantResultsMap[q.id]!.isError ? 'notice-danger' : 'notice-brand'
+                          } no-print`}
+                          style={{ padding: '6px 10px', fontSize: 12.5 }}
+                          data-testid="quiz-variant-result-notice"
+                        >
+                          <span>{variantResultsMap[q.id]!.message}</span>
+                          {variantResultsMap[q.id]!.addedIds.length > 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              style={{ height: 25, padding: '0 9px', fontSize: 12, flexShrink: 0 }}
+                              onClick={() =>
+                                locateQuestionCard(variantResultsMap[q.id]!.addedIds[0]!)
+                              }
+                              data-testid="quiz-locate-variant-btn"
+                            >
+                              定位查看新变式题 →
+                            </button>
+                          )}
+                        </div>
+                      )}
 
                       {/* User Personal Note & Attached Images */}
                       {q.userNote?.trim() && (
@@ -2944,11 +3190,26 @@ export function QuizPanel({
           questionLabel={bridgeModalTarget.label}
           initialMode={bridgeModalTarget.initialMode}
           onClose={() => setBridgeModalTarget(null)}
-          onImported={async (questionId) => {
-            await reloadQuestionsSilently();
+          onImported={async (questionId, importedMode) => {
+            const beforeIds = new Set(questions.map((item) => item.id));
+            const updatedList = await reloadQuestionsSilently();
             setRevealed((prev) => ({ ...prev, [questionId]: true }));
             if (editingId === questionId) {
               setEditingId(null);
+            }
+            if (importedMode === 'variant' && updatedList) {
+              const newlyAdded = updatedList.filter(
+                (item) => !beforeIds.has(item.id) && item.variantOfQuestionId === questionId,
+              );
+              if (newlyAdded.length > 0) {
+                setVariantResultsMap((prev) => ({
+                  ...prev,
+                  [questionId]: {
+                    addedIds: newlyAdded.map((item) => item.id),
+                    message: `已通过手动桥接导入 ${newlyAdded.length} 道同考点变式强化题。`,
+                  },
+                }));
+              }
             }
             await onCourseStatsUpdated?.();
           }}

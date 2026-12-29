@@ -87,7 +87,9 @@ describe('Crash Recovery & Real Child-Process Kill -> Resume Verification', () =
           .readdir(path.join(dataDir, 'courses', courseId, 'artifacts', 'questions'))
           .catch(() => []),
       ]);
-      return nf.length >= 2 && qf.length >= 2;
+      const nDone = new Set(nf.filter((f) => f.endsWith('.json')));
+      const qDone = qf.filter((f) => f.endsWith('.json') && nDone.has(f));
+      return qDone.length >= 2;
     });
 
     child.kill('SIGKILL');

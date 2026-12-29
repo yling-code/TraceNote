@@ -10,13 +10,18 @@ export {
   type AskQuestionTutorResult,
   type ChapterDetail,
   type ChapterSummary,
+  type CourseFormulaHandbookResult,
   type CourseNotesServiceOptions,
   type CourseOverview,
   type CreateCourseInput,
   type CreateSourceFileInput,
   type ExportCsvOptions,
+  type FormulaHandbookMarkdownResult,
+  type GenerateMockExamOptions,
   type GenerateMoreQuestionsOptions,
   type GenerateMoreQuestionsServiceResult,
+  type GenerateQuestionVariantsOptions,
+  type GenerateQuestionVariantsServiceResult,
   type ImportCourseBundleServiceResult,
   type IngestResult,
   type MarkdownExportResult,
@@ -28,6 +33,9 @@ export {
   type SolveQuestionOptions,
   type SolveQuestionServiceResult,
   type SourceModeUpdateInput,
+  type StudyAnalyticsQueryOptions,
+  type SubmitExamSessionInput,
+  type SubmitExamSessionResult,
   type UpdateQuestionOverrideInput,
 } from './service.js';
 export {
@@ -222,6 +230,16 @@ export {
   type GenerateMoreQuestionsResult,
   type MoreQuestionsFocus,
 } from './pipeline/question-generator.js';
+export {
+  QUESTION_VARIANT_SYSTEM_PROMPT,
+  buildQuestionVariantUserPrompt,
+  formatVariantSourceLabel,
+  generateQuestionVariantsWithLLM,
+  materializeQuestionVariants,
+  normalizeVariantCount,
+  type GenerateQuestionVariantsResult,
+  type QuestionVariantCount,
+} from './pipeline/question-variant.js';
 export {
   detectSuspiciousVlmSolving,
   hydrateSegmentText,

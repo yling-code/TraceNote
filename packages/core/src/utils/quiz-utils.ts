@@ -19,16 +19,51 @@ import {
   resolveEntryNextReviewAtMs,
 } from './spaced-repetition.js';
 
-const CHOICE_PREFIX_RE = /^([A-Ha-h])\s*[.、)）:：]\s*(.*)$/;
+const CHOICE_PREFIX_RE = /^([A-Ha-h])\s*[.、．)）:：]\s*(.*)$/;
+const MULTI_CHOICE_PREFIX_SCAN_RE = /(?:^|[\s,，、;；/|&+和与及])\s*([A-Ha-h])\s*[.、．)）:：]/g;
 
 /** Shared delimiter normalizer used by both Anki export and web MathText rendering. */
 export function stripMathDelimiters(raw: string): string {
-  const s = raw.trim();
-  if (s.startsWith('$$') && s.endsWith('$$') && s.length >= 4) return s.slice(2, -2).trim();
-  if (s.startsWith('\\[') && s.endsWith('\\]') && s.length >= 4) return s.slice(2, -2).trim();
-  if (s.startsWith('\\(') && s.endsWith('\\)') && s.length >= 4) return s.slice(2, -2).trim();
-  if (s.startsWith('$') && s.endsWith('$') && s.length >= 2) return s.slice(1, -1).trim();
+  let s = raw.trim();
+  while (s.length >= 2) {
+    if (s.startsWith('$$') && s.endsWith('$$') && s.length >= 4) {
+      s = s.slice(2, -2).trim();
+    } else if (s.startsWith('\\[') && s.endsWith('\\]') && s.length >= 4) {
+      s = s.slice(2, -2).trim();
+    } else if (s.startsWith('\\(') && s.endsWith('\\)') && s.length >= 4) {
+      s = s.slice(2, -2).trim();
+    } else if (s.startsWith('$') && s.endsWith('$') && s.length >= 2) {
+      s = s.slice(1, -1).trim();
+    } else {
+      break;
+    }
+  }
   return s;
+}
+
+function normalizeChoiceTokenString(raw: string): string {
+  let s = stripMathDelimiters(raw.normalize('NFKC').trim())
+    .replace(/^(?:答案|参考答案|正确答案|选项|选择|选)\s*[:：]?\s*/i, '')
+    .trim();
+  // Strip outer matching brackets 【A】 / [A] / (A)
+  while (
+    (s.startsWith('【') && s.endsWith('】')) ||
+    (s.startsWith('[') && s.endsWith(']')) ||
+    (s.startsWith('(') && s.endsWith(')'))
+  ) {
+    s = stripMathDelimiters(s.slice(1, -1).trim());
+  }
+  return s.replace(/[。．.,，、;；]+$/, '').trim();
+}
+
+function hasMultiplePrefixedChoiceLetters(s: string): boolean {
+  const letters = new Set<string>();
+  MULTI_CHOICE_PREFIX_SCAN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = MULTI_CHOICE_PREFIX_SCAN_RE.exec(s)) !== null) {
+    letters.add(m[1]!.toUpperCase());
+  }
+  return letters.size >= 2;
 }
 
 /** Deterministic choice-question grading owned by core/shared (avoids prefixless first-char false positives). */
@@ -37,26 +72,43 @@ export function gradeChoiceAnswer(
   selectedOption?: string,
 ): boolean {
   if (!selectedOption?.trim()) return false;
-  const picked = selectedOption.trim();
-  const ans = question.answer.trim();
+  const pickedRaw = selectedOption.trim();
+  const ansRaw = question.answer.trim();
+  if (pickedRaw === ansRaw) return true;
+
+  const picked = normalizeChoiceTokenString(pickedRaw);
+  const ans = normalizeChoiceTokenString(ansRaw);
+  if (!picked || !ans) return false;
   if (picked === ans) return true;
 
+  // Never treat multi-choice prefixed reference answers ("A. 甲，B. 乙") as single-choice "A"
+  if (hasMultiplePrefixedChoiceLetters(ansRaw.normalize('NFKC'))) {
+    return false;
+  }
+
   const opts = question.options ?? [];
-  const allPrefixed = opts.length >= 2 && opts.every((o) => CHOICE_PREFIX_RE.test(o.trim()));
-  const pickedMatch = CHOICE_PREFIX_RE.exec(picked);
-  const ansMatch = CHOICE_PREFIX_RE.exec(ans);
+  const allPrefixed =
+    opts.length >= 2 && opts.every((o) => CHOICE_PREFIX_RE.test(o.normalize('NFKC').trim()));
+  const pickedMatch = CHOICE_PREFIX_RE.exec(pickedRaw.normalize('NFKC').trim());
+  const ansMatch = CHOICE_PREFIX_RE.exec(ansRaw.normalize('NFKC').trim());
 
   if (allPrefixed && pickedMatch) {
     const pickedLetter = pickedMatch[1]!.toUpperCase();
     if (/^[A-Ha-h]$/.test(ans)) return pickedLetter === ans.toUpperCase();
     if (ansMatch) return pickedLetter === ansMatch[1]!.toUpperCase();
-    return pickedMatch[2]!.trim() === ans;
+    return normalizeChoiceTokenString(pickedMatch[2]!) === ans;
+  }
+
+  if (/^[A-Ha-h]$/.test(picked) && /^[A-Ha-h]$/.test(ans)) {
+    return picked.toUpperCase() === ans.toUpperCase();
   }
 
   // No letter prefixes on options: allow matching answer letter (A/B/C/D) only by option index
   if (/^[A-Ha-h]$/.test(ans) && opts.length >= 2) {
     const idx = ans.toUpperCase().charCodeAt(0) - 65;
-    if (idx >= 0 && idx < opts.length) return opts[idx]!.trim() === picked;
+    if (idx >= 0 && idx < opts.length) {
+      return opts[idx]!.trim() === pickedRaw || normalizeChoiceTokenString(opts[idx]!) === picked;
+    }
   }
   return picked.toLowerCase() === ans.toLowerCase();
 }

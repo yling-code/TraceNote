@@ -290,6 +290,47 @@ export function IconCopy() {
   );
 }
 
+export function IconFormula() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M13.8 3.2H4.5L9.4 9l-4.9 5.8h9.3"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function IconFlag() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M4 2.6v12.8M4 3.4h9.6l-2.1 3.4 2.1 3.4H4"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function IconSpark() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <path
+        d="M9 2.4 10.7 7.3 15.6 9l-4.9 1.7L9 15.6 7.3 10.7 2.4 9l4.9-1.7L9 2.4Z"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 export function ThemeToggleButton() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
 

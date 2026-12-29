@@ -11,6 +11,7 @@
 - **Zero-Install Launch**: [**Download Windows Portable ZIP (GitHub Releases)**](https://github.com/yling-code/TraceNote/releases) — extract and double-click to launch silently in a standalone app window with a built-in zero-API-key Calculus demo course
 - **Zero API Key Required (New in v0.5.0)**: Build entire books with $0 in API fees using your existing local coding agent subscription (Antigravity / Claude Code / Codex CLI / Cursor / Windsurf / Kimi CLI) via the compliant CLI bridge, or copy/paste single chapters & questions with web AI (ChatGPT / Gemini / Claude / DeepSeek) — zero unofficial proxies or token scraping
 - **Built for Whole Textbooks & Problem Workbooks**: Stream 200 MB+ PDFs page-by-page, pick specific chapters to build, backfill official answers from a separate solution manual PDF by problem number, separate **Original Book Exercises** from **AI Practice Questions**, and **crop crisp high-res figures** directly beneath each problem stem
+- **Exam Sprint & Knowledge Synthesis (New in v0.6.0)**: Built-in **Timed Mock Exam Studio** (chapter-balanced / mistake-pool / type-mix paper generator, countdown & flag sheet, manual subjective grading with atomic SM-2 sync, separate blank-paper & answer-key print/Markdown export), **12-Week Study Check-In Heatmap & Weak Chapter Diagnostics**, **`Ctrl+K` Full-Course Instant Search & Deduplicated Formula Handbook**, and **Same-Concept Question Variant Generation** (both API & Zero-API Bridge modes)
 - **Complete Study & Sharing Loop, 100% Local Privacy**: Every formula and solution links back to exact pages (`pdf:p2` / `答案册·p12` / `transcript:03:46`), paired with a **Single-Question AI Tutor**, **SM-2 Spaced Repetition Scheduling**, **one-click `.tracenote.zip` shareable course bundles**, 3D flashcards, Anki / Excel / Markdown exports, and white-paper exam printing
 
 [Screenshots](#screenshots) · [Quick Start](#quick-start) · [Zero-API Free Mode](#no-api-key-build-full-books-free-with-your-ai-subscription) · [Key Features](#key-features) · [Models & Estimated Cost](#models--estimated-cost) · [FAQ](#faq) · [Changelog](./CHANGELOG.md) · [For Developers](#for-developers)
@@ -121,7 +122,7 @@ See the complete agent playbook, strict JSON schemas, and self-correction guide 
 Zero CLI required — works right inside the Windows Portable ZIP:
 
 - **Single Chapter / Exercise Batch**: Open **Build** tab → **Manual Web AI Bridge** modal → copy the structured prompt & allowed citation refs → paste into your web AI → paste the JSON reply back to validate and import straight into the Reader & Quiz views (with automatic `<think>` stripping, LaTeX backslash repair, and field-path diagnostics);
-- **Single-Question Solve / Diagram Only**: Click **Web AI** on any quiz card to either solve an unanswered problem (official and user-edited answers are strictly protected against accidental overwrite) or generate a tailored SVG/Mermaid diagram only without touching existing answer text.
+- **Single-Question Solve / Diagram Only / Same-Concept Variants**: Click **Web AI** or **Bridge Variant** on any quiz card to solve an unanswered problem (official and user-edited answers are strictly protected against accidental overwrite), generate a tailored SVG/Mermaid diagram without touching existing answer text, or create same-concept practice variants (`question_variant:<questionId>`) with new numbers and phrasing.
 
 ---
 
@@ -147,7 +148,13 @@ Zero CLI required — works right inside the Windows Portable ZIP:
    - Drag and drop any `.tracenote.zip` on the Home or Import page to restore notes, formulas, quiz banks, cropped figures, and flashcards in seconds without an API key—always allocated a brand-new `courseId` with strict Zip Slip, symlink, Zip Bomb, and SHA-256 verification.
 7. **Selective Chapter Build, Incremental Appending & Crash-Resilient Resume**
    - Drop an entire textbook in once and check only the chapters or PDFs you want to build now; append new chapters or answer books anytime with zero duplicate billing on finished chapters or cached VLM pages.
-8. **High-Signal 3D Flashcards, Anki / Excel / Markdown Exports & Exam Print**
+8. **Timed Mock Exam Studio + 12-Week Study Heatmap & Weak Chapter Diagnostics (New in v0.6.0)**
+   - The **Mock Exam** tab generates chapter-balanced, deduplicated timed papers filtered by chapter scope, origin (**Original Book / AI Practice**), mastery pool (**Needs Review / Due Today / Unmarked**), or strict question-type quotas; take exams with a countdown timer, flag buttons, and answer sheet, confirm subjective self-grading before syncing results atomically into the mistake book and SM-2 schedule, and export/print clean blank papers & answer keys separately;
+   - Home workbench displays a **12-week (84-day) DST-aware study check-in heatmap** and streak KPIs backed by a compaction-proof activity log, while each course highlights **Top Weak Chapters** with one-click drill & targeted mock-exam launches.
+9. **`Ctrl+K` Global Course Search + Formula Handbook + Same-Concept Question Variants (New in v0.6.0)**
+   - Press **`Ctrl+K` / `Cmd+K`** anywhere inside a course to instantly search formulas, core concepts, derivations, pitfalls, and questions (including answers, explanations, and personal notes) with 1-click jumps to the reader, quiz card, or exact PDF page; open the **Formula Handbook** modal to browse deduplicated course-wide formulas by chapter, export Markdown, or print A4 cheat sheets;
+   - Generate 1–3 **same-concept practice variants** from any original problem (using either configured LLM APIs or the Zero-API `question_variant` bridge) that preserve the core concept while substituting numbers, functions, or question angles.
+10. **High-Signal 3D Flashcards, Anki / Excel / Markdown Exports & Exam Print**
    - Keyboard-friendly 3D flashcard studio focused on formulas, pitfalls, and mistakes;
    - Export **Anki 2.1.55+ UTF-8 (no BOM) CSV**, **native styled Excel (`.xlsx`)** workbooks, **Markdown** notes & mistake books (Obsidian / Notion ready), or clean white-paper **Print / Save as PDF** exam sheets.
 

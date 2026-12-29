@@ -53,6 +53,10 @@ import {
   type AskSingleQuestionTutorResult,
   type TutorPageContextChunk,
 } from './pipeline/question-tutor.js';
+import {
+  generateQuestionVariantsWithLLM,
+  type QuestionVariantCount,
+} from './pipeline/question-variant.js';
 import { hydrateSegmentText } from './pipeline/segment-hydrator.js';
 import {
   MINIMAL_1X1_PNG_BASE64,
@@ -84,6 +88,7 @@ import {
   assertSafeQuestionImageId,
   newId,
   sha256Hex,
+  writeFileAtomic,
 } from './storage/fs-store.js';
 import {
   CURRENT_CHAPTERIZER_VERSION,
@@ -96,6 +101,12 @@ import {
 } from './types/constants.js';
 import {
   DiagramSchema,
+  ExamOriginFilterSchema,
+  ExamPaperSchema,
+  ExamPointsByTypeSchema,
+  ExamPoolFilterSchema,
+  ExamSessionRecordSchema,
+  ExamTypeMixSchema,
   MasteryStatusSchema,
   PageRangeSchema,
   SourceContentModeSchema,
@@ -109,10 +120,17 @@ import {
   type Course,
   type CourseModality,
   type Diagram,
+  type ExamOriginFilter,
+  type ExamPaper,
+  type ExamPointsByType,
+  type ExamPoolFilter,
+  type ExamSessionRecord,
+  type ExamTypeMix,
   type ExportFormat,
   type Job,
   type JobLogEntry,
   type ManualPageOverride,
+  type MasteryLogRecord,
   type MasteryStatus,
   type PageRange,
   type ProviderConfig,
@@ -125,6 +143,7 @@ import {
   type Source,
   type SourceContentMode,
   type SourceKind,
+  type StudyActivityEvent,
   type UsageStats,
 } from './types/schemas.js';
 import {
@@ -134,7 +153,26 @@ import {
   getChapterParentLabels,
   resolveChapterIdsForScope,
 } from './utils/chapter-groups.js';
+import {
+  buildCourseGlobalIndex,
+  collectCourseFormulaHandbook,
+  exportFormulaHandbookMarkdown,
+  searchCourseGlobal,
+  type CourseFormulaHandbook,
+  type CourseGlobalIndex,
+  type CourseSearchEntityKind,
+  type CourseSearchResult,
+} from './utils/course-search.js';
 import { sanitizeDiagramSvg } from './utils/diagram-utils.js';
+import {
+  DEFAULT_EXAM_POINTS_BY_TYPE,
+  EXAM_MAX_COUNT,
+  EXAM_MIN_COUNT,
+  generateMockExamPaper,
+  gradeExamSubmission,
+  mapExamOutcomeToMastery,
+  type ExamQuestionResponseInput,
+} from './utils/exam-engine.js';
 import {
   exportCourseNotesToMarkdown,
   exportMistakeBookToMarkdown,
@@ -154,6 +192,16 @@ import {
   parseStrictIsoTimestampMs,
   type DueReviewSummary,
 } from './utils/spaced-repetition.js';
+import {
+  aggregateGlobalStudyAnalytics,
+  computeStudyAnalytics,
+  extractCourseActivityEvents,
+  isValidIanaTimeZone,
+  type CourseActivitySummaryInput,
+  type CourseStudyAnalytics,
+  type DailyActivityEvent,
+  type GlobalStudyAnalytics,
+} from './utils/study-analytics.js';
 import { EXCEL_XLSX_MIME } from './utils/xlsx.js';
 
 export interface CourseNotesServiceOptions {
@@ -334,6 +382,75 @@ export interface MarkdownExportResult {
 export interface ImportCourseBundleServiceResult extends ImportCourseBundleResult {
   overview: CourseOverview;
 }
+export interface GenerateMockExamOptions {
+  title?: string;
+  chapterIds?: string[];
+  origin?: ExamOriginFilter;
+  pool?: ExamPoolFilter;
+  count?: number;
+  typeMix?: ExamTypeMix;
+  pointsByType?: ExamPointsByType;
+  durationMinutes?: number;
+  seed?: string | number;
+  nowMs?: number;
+}
+export interface SubmitExamSessionInput {
+  /** Authoritative server-issued paper ID (preferred for Web API). */
+  paperId?: string;
+  /** Optional client-passed paper snapshot (server ALWAYS re-hydrates answers & points from course store). */
+  paper?: ExamPaper;
+  /** Client-generated idempotency token preventing duplicate submissions & SM-2 replay on retry. */
+  submissionId?: string;
+  responses?:
+    ExamQuestionResponseInput[] | Record<string, ExamQuestionResponseInput | string | undefined>;
+  /** Trusted pre-graded record (CLI / import only — NEVER accepted from Web API). */
+  record?: ExamSessionRecord;
+  /** When true, requires `paperId` to match a server-issued paper in `exam-papers.json`. */
+  requireIssuedPaper?: boolean;
+  /** Explicit opt-in for trusted CLI/import `record` submission (defaults to false). */
+  allowTrustedRecord?: boolean;
+  startedAt?: string;
+  submittedAt?: string;
+  elapsedSec?: number;
+  syncMastery?: boolean;
+}
+export interface SubmitExamSessionResult {
+  record: ExamSessionRecord;
+  syncedMasteryCount: number;
+  idempotentReplay?: boolean;
+  masterySummary?: MasterySummary;
+  dueSummary?: DueReviewSummary;
+}
+export interface StudyAnalyticsQueryOptions {
+  days?: number;
+  nowMs?: number;
+  timeZone?: string;
+  tzOffsetMinutes?: number;
+}
+export interface CourseFormulaHandbookResult {
+  courseId: string;
+  courseTitle: string;
+  handbook: CourseFormulaHandbook;
+}
+export interface FormulaHandbookMarkdownResult {
+  filename: string;
+  markdown: string;
+  contentType: string;
+  formulaCount: number;
+}
+export interface GenerateQuestionVariantsOptions {
+  count?: QuestionVariantCount;
+  useMock?: boolean;
+  mockOptions?: MockProviderOptions;
+}
+export interface GenerateQuestionVariantsServiceResult {
+  sourceQuestionId: string;
+  chapterId: string;
+  added: Question[];
+  totalInChapter: number;
+  droppedDuplicates: number;
+  usage: UsageStats;
+}
 
 const MAX_QUESTION_IMAGE_BYTES = 10 * 1024 * 1024;
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -413,6 +530,33 @@ function sanitizeManualText(raw: string): string {
     .trim();
 }
 
+const FILE_IO_CONCURRENCY_LIMIT = 8;
+const MAX_GLOBAL_ANALYTICS_CACHE_COURSES = 50;
+const MAX_SEARCH_INDEX_CACHE_COURSES = 30;
+const GLOBAL_ANALYTICS_OVERALL_TTL_MS = 5_000;
+const MAX_EXAM_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+/** Zero-dependency bounded-concurrency async mapper (avoids Windows EMFILE & serial N+1 reads). */
+async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const cap = Math.max(1, Math.min(limit, items.length));
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const runWorker = async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx]!, idx);
+    }
+  };
+  await Promise.all(Array.from({ length: cap }, () => runWorker()));
+  return results;
+}
+
 export class CourseNotesService {
   readonly store: FSStore;
   readonly configStore: ConfigStore;
@@ -437,6 +581,95 @@ export class CourseNotesService {
       dueSummary: DueReviewSummary;
     }
   >();
+  private readonly globalAnalyticsCache = new Map<
+    string,
+    {
+      fingerprint: string;
+      events: DailyActivityEvent[];
+      examScores: number[];
+    }
+  >();
+  private readonly globalAnalyticsOverallCache = new Map<
+    string,
+    {
+      expiresAtMs: number;
+      result: GlobalStudyAnalytics;
+    }
+  >();
+  private readonly courseSearchIndexCache = new Map<
+    string,
+    {
+      fingerprint: string;
+      index: CourseGlobalIndex;
+    }
+  >();
+
+  private invalidateAnalyticsCaches(courseId?: string): void {
+    if (courseId) {
+      this.dueCountCache.delete(courseId);
+      this.globalAnalyticsCache.delete(courseId);
+    } else {
+      this.dueCountCache.clear();
+      this.globalAnalyticsCache.clear();
+    }
+    this.globalAnalyticsOverallCache.clear();
+  }
+
+  private invalidateSearchIndexCache(courseId?: string): void {
+    if (courseId) this.courseSearchIndexCache.delete(courseId);
+    else this.courseSearchIndexCache.clear();
+  }
+
+  private setGlobalAnalyticsCourseCache(
+    courseId: string,
+    entry: { fingerprint: string; events: DailyActivityEvent[]; examScores: number[] },
+  ): void {
+    this.globalAnalyticsCache.delete(courseId);
+    if (this.globalAnalyticsCache.size >= MAX_GLOBAL_ANALYTICS_CACHE_COURSES) {
+      const oldest = this.globalAnalyticsCache.keys().next().value;
+      if (oldest) this.globalAnalyticsCache.delete(oldest);
+    }
+    this.globalAnalyticsCache.set(courseId, entry);
+  }
+
+  private setSearchIndexCache(
+    courseId: string,
+    entry: { fingerprint: string; index: CourseGlobalIndex },
+  ): void {
+    this.courseSearchIndexCache.delete(courseId);
+    if (this.courseSearchIndexCache.size >= MAX_SEARCH_INDEX_CACHE_COURSES) {
+      const oldest = this.courseSearchIndexCache.keys().next().value;
+      if (oldest) this.courseSearchIndexCache.delete(oldest);
+    }
+    this.courseSearchIndexCache.set(courseId, entry);
+  }
+
+  private async computeSearchIndexFingerprint(courseId: string): Promise<string> {
+    const cDir = this.store.courseDir(courseId);
+    const statTag = async (p: string): Promise<string> => {
+      const st = await fs.stat(p).catch(() => null);
+      if (!st) return '0';
+      return `${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+    };
+    const dirTag = async (dirPath: string): Promise<string> => {
+      const entries = await fs.readdir(dirPath).catch(() => [] as string[]);
+      if (entries.length === 0) return 'empty';
+      entries.sort();
+      const parts = await mapLimit(entries, FILE_IO_CONCURRENCY_LIMIT, async (name) => {
+        const st = await fs.stat(path.join(dirPath, name)).catch(() => null);
+        return st ? `${name}@${st.mtimeMs}:${st.size}` : name;
+      });
+      return parts.join(',');
+    };
+    const [chTag, ovTag, notesTag, qTag, exQTag] = await Promise.all([
+      statTag(path.join(cDir, 'artifacts', 'chapters.json')),
+      statTag(path.join(cDir, 'artifacts', 'question-overrides.json')),
+      dirTag(path.join(cDir, 'artifacts', 'notes')),
+      dirTag(path.join(cDir, 'artifacts', 'questions')),
+      dirTag(path.join(cDir, 'artifacts', 'questions-extra')),
+    ]);
+    return `${chTag}|${ovTag}|${notesTag}|${qTag}|${exQTag}`;
+  }
 
   constructor(options: CourseNotesServiceOptions = {}) {
     this.store = new FSStore(resolveDefaultDataDir(options.dataDir));
@@ -500,7 +733,12 @@ export class CourseNotesService {
   getCourse = (courseId: string): Promise<Course | null> => this.store.loadCourse(courseId);
   deleteCourse = async (courseId: string): Promise<boolean> => {
     this.assertWritable();
-    return this.store.deleteCourse(courseId);
+    const deleted = await this.store.deleteCourse(courseId);
+    if (deleted) {
+      this.invalidateAnalyticsCaches(courseId);
+      this.invalidateSearchIndexCache(courseId);
+    }
+    return deleted;
   };
 
   async renameCourse(
@@ -1637,15 +1875,18 @@ export class CourseNotesService {
     const chs = allowedIds ? allChapters.filter((c) => allowedIds.has(c.id)) : allChapters;
     const chapterKinds = new Map<string, ChapterKind>(chs.map((c) => [c.id, c.kind ?? 'lecture']));
 
-    const all: Question[] = [];
-    for (const ch of chs) {
+    const chapterBatches = await mapLimit(chs, FILE_IO_CONCURRENCY_LIMIT, async (ch) => {
       const [base, extra] = await Promise.all([
         this.store.loadChapterQuestions(courseId, ch.id),
         this.store.loadChapterExtraQuestions(courseId, ch.id),
       ]);
-      if (base) all.push(...base.questions);
-      if (extra) all.push(...extra.questions);
-    }
+      const items: Question[] = [];
+      if (base) items.push(...base.questions);
+      if (extra) items.push(...extra.questions);
+      return items;
+    });
+    const all: Question[] = [];
+    for (const list of chapterBatches) all.push(...list);
     return applyQuestionOverrides(deduplicateQuestions(all, { chapterKinds }), questionOverrides);
   }
 
@@ -2656,8 +2897,15 @@ export class CourseNotesService {
           parsedNowMs !== null ? new Date(parsedNowMs).toISOString() : new Date().toISOString();
         const nowMs = parsedNowMs ?? Date.parse(now);
 
+        // Backfill any pre-existing legacy mastery history into study-activity.jsonl BEFORE appending new lines
+        // so the newly appended record is never counted twice!
+        if (input.status !== null && input.incrementAttempt !== false) {
+          await this.store.ensureStudyActivityBackfilledFromMastery(courseId);
+        }
+
         let entry: QuestionMasteryEntry | null = null;
         let appended = 0;
+        let activityEventToRecord: StudyActivityEvent | null = null;
         if (input.status === null) {
           await appendRecord({
             op: 'delete',
@@ -2687,8 +2935,17 @@ export class CourseNotesService {
             prev!.status === validStatus &&
             prev!.nextReviewAt !== undefined &&
             !isQuestionDueForReview(prev, nowMs);
+          const prevAnchorIso = prev?.lastReviewedAt ?? prev?.updatedAt;
+          const sm2Preserved =
+            Boolean(prev) &&
+            prev!.status === validStatus &&
+            prevAnchorIso === sm2.lastReviewedAt &&
+            prev!.nextReviewAt === sm2.nextReviewAt &&
+            prev!.easeFactor === sm2.easeFactor &&
+            prev!.repetitions === sm2.repetitions &&
+            prev!.intervalDays === sm2.intervalDays;
           const nextAttempts =
-            input.incrementAttempt === false || sameStatusNotDue
+            input.incrementAttempt === false || sameStatusNotDue || sm2Preserved
               ? (prev?.attempts ?? 1)
               : (prev?.attempts ?? 0) + 1;
           entry = {
@@ -2721,12 +2978,27 @@ export class CourseNotesService {
             appended++;
             delete rawItems[prev.questionId];
           }
+          if (input.incrementAttempt !== false && !sameStatusNotDue && !sm2Preserved) {
+            activityEventToRecord = {
+              id: newId('act'),
+              kind: 'practice',
+              at: now,
+              questionId: question.id,
+              chapterId: question.chapterId,
+              count: 1,
+              status: validStatus,
+            };
+          }
         }
 
         // Compact rawItems inside the same write queue so concurrent appends are never lost
         // and historical orphan records remain intact for dedupeHash rebinding
         if (recordCount + appended >= 400) {
           await writeCompacted(rawItems);
+        }
+
+        if (activityEventToRecord) {
+          await this.store.appendStudyActivityEvent(courseId, activityEventToRecord);
         }
 
         const nextHashIndex = buildMasteryHashIndex(rawItems);
@@ -2752,7 +3024,7 @@ export class CourseNotesService {
         return computed;
       },
     );
-    this.dueCountCache.delete(courseId);
+    this.invalidateAnalyticsCaches(courseId);
     return result;
   }
 
@@ -2778,7 +3050,7 @@ export class CourseNotesService {
         await writeCompacted(rawItems);
       },
     );
-    this.dueCountCache.delete(courseId);
+    this.invalidateAnalyticsCaches(courseId);
   }
 
   async getCourseAnkiCards(
@@ -3121,6 +3393,7 @@ export class CourseNotesService {
   ): Promise<ImportCourseBundleServiceResult> {
     this.assertWritable();
     const res = await importCourseBundle(this.store, zipPath, options);
+    this.invalidateAnalyticsCaches(res.course.id);
     const overview = (await this.getCourseOverview(res.course.id))!;
     return { ...res, overview };
   }
@@ -3292,5 +3565,851 @@ export class CourseNotesService {
       cardCount: cards.length,
       outputPath,
     };
+  }
+
+  // ============================================================================
+  // v0.6.0 Sprint Features: Mock Exam, Study Analytics, Global Search & Formulas, Variants
+  // ============================================================================
+
+  async generateMockExam(
+    courseId: string,
+    options: GenerateMockExamOptions = {},
+  ): Promise<ExamPaper> {
+    if (this.readOnly && courseId !== DEMO_COURSE_ID) {
+      throw new ReadOnlyDemoError('在线只读演示模式仅允许访问内置示例课。');
+    }
+    const course = await this.store.loadCourse(courseId);
+    if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
+
+    if (options.count !== undefined) {
+      if (
+        typeof options.count !== 'number' ||
+        !Number.isInteger(options.count) ||
+        options.count < EXAM_MIN_COUNT ||
+        options.count > EXAM_MAX_COUNT
+      ) {
+        throw new ValidationError(
+          `无效抽题数量 count（必须为 ${EXAM_MIN_COUNT}–${EXAM_MAX_COUNT} 之间的整数）`,
+        );
+      }
+    }
+    if (options.origin !== undefined) {
+      const parsedOrigin = ExamOriginFilterSchema.safeParse(options.origin);
+      if (!parsedOrigin.success) {
+        throw new ValidationError(
+          `无效来源筛选 origin：${String(options.origin)}（允许值：all | book | ai_generated）`,
+        );
+      }
+    }
+    if (options.pool !== undefined) {
+      const parsedPool = ExamPoolFilterSchema.safeParse(options.pool);
+      if (!parsedPool.success) {
+        throw new ValidationError(
+          `无效题池筛选 pool：${String(options.pool)}（允许值：all | needs_review | due_today | unmarked）`,
+        );
+      }
+    }
+    if (options.typeMix !== undefined) {
+      const parsedMix = ExamTypeMixSchema.safeParse(options.typeMix);
+      if (!parsedMix.success) {
+        throw new ValidationError(
+          `无效题型配比 typeMix：${parsedMix.error.issues[0]?.message ?? '必须为非负整数且总和在 1–60 之间'}`,
+        );
+      }
+      const mix = parsedMix.data;
+      const mixTotal =
+        (mix.choice ?? 0) +
+        (mix.fill_blank ?? 0) +
+        (mix.short_answer ?? 0) +
+        (mix.calculation ?? 0);
+      if (mixTotal < 1 || mixTotal > EXAM_MAX_COUNT) {
+        throw new ValidationError(
+          `题型配比 typeMix 总题数必须为 ${EXAM_MIN_COUNT}–${EXAM_MAX_COUNT} 之间的正整数`,
+        );
+      }
+      if (options.count !== undefined && options.count !== mixTotal) {
+        throw new ValidationError(
+          `参数冲突：同时传入 count (${options.count}) 与 typeMix（总和 ${mixTotal}）时两者必须一致`,
+        );
+      }
+    }
+    if (options.pointsByType !== undefined) {
+      const parsedPts = ExamPointsByTypeSchema.safeParse(options.pointsByType);
+      if (!parsedPts.success) {
+        throw new ValidationError(
+          `无效分值配置 pointsByType：${parsedPts.error.issues[0]?.message ?? '必须为正数'}`,
+        );
+      }
+    }
+    if (options.durationMinutes !== undefined) {
+      if (
+        typeof options.durationMinutes !== 'number' ||
+        !Number.isInteger(options.durationMinutes) ||
+        options.durationMinutes < 1 ||
+        options.durationMinutes > 360
+      ) {
+        throw new ValidationError('无效限时 durationMinutes（必须为 1–360 之间的整数分钟）');
+      }
+    }
+
+    const [rawChapters, questions, masteryRes] = await Promise.all([
+      this.store.loadChapters(courseId),
+      this.getCourseQuestions(courseId),
+      this.getCourseMastery(courseId),
+    ]);
+    const chapters = applyPdfParentGroups(rawChapters, course.sources);
+
+    const paper = generateMockExamPaper({
+      courseId: course.id,
+      courseTitle: course.title,
+      title: options.title,
+      chapters,
+      questions,
+      masteryMap: masteryRes.items,
+      chapterIds: options.chapterIds,
+      origin: options.origin,
+      pool: options.pool,
+      count: options.count,
+      typeMix: options.typeMix,
+      pointsByType: options.pointsByType,
+      durationMinutes: options.durationMinutes,
+      seed: options.seed,
+      nowMs: options.nowMs,
+    });
+
+    if (!this.readOnly) {
+      await this.store.saveIssuedExamPaper(courseId, paper);
+    }
+    return paper;
+  }
+
+  async listExamSessions(courseId: string): Promise<ExamSessionRecord[]> {
+    if (this.readOnly && courseId !== DEMO_COURSE_ID) {
+      throw new ReadOnlyDemoError('在线只读演示模式仅允许查询内置示例课模考记录。');
+    }
+    const course = await this.store.loadCourse(courseId);
+    if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
+    return this.store.loadCourseExamRecords(courseId);
+  }
+
+  async deleteExamSession(courseId: string, examId: string): Promise<boolean> {
+    this.assertWritable();
+    return this.store.withCourseLock(courseId, 'delete_exam', async () => {
+      const course = await this.store.loadCourse(courseId);
+      if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
+      const deleted = await this.store.deleteExamRecord(courseId, examId);
+      if (deleted) {
+        this.invalidateAnalyticsCaches(courseId);
+      }
+      return deleted;
+    });
+  }
+
+  async submitExamSession(
+    courseId: string,
+    input: SubmitExamSessionInput,
+  ): Promise<SubmitExamSessionResult> {
+    this.assertWritable();
+    const syncMastery = input.syncMastery === true;
+    const submissionId = input.submissionId?.trim() || undefined;
+    if (submissionId && !/^[a-zA-Z0-9_-]{1,120}$/.test(submissionId)) {
+      throw new ValidationError('无效的提交幂等标识 submissionId');
+    }
+
+    return this.store.withCourseLock(courseId, 'submit_exam', async () => {
+      const course = await this.store.loadCourse(courseId);
+      if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
+
+      const existingExams = await this.store.loadCourseExamRecords(courseId);
+
+      // 1. Idempotency guard: replay exact saved session on retry without inflating exams or SM-2
+      if (submissionId) {
+        const existingBySub = existingExams.find((e) => e.submissionId === submissionId);
+        if (existingBySub) {
+          return {
+            record: existingBySub,
+            syncedMasteryCount: existingBySub.syncedQuestionIds?.length ?? 0,
+            idempotentReplay: true,
+          };
+        }
+      }
+
+      const serverNowMs = Date.now();
+      const serverNowIso = new Date(serverNowMs).toISOString();
+
+      // Validate submittedAt clock skew (cannot be > 5 minutes in the future!)
+      let effectiveSubmittedIso = serverNowIso;
+      if (input.submittedAt !== undefined) {
+        const parsedSubMs = parseStrictIsoTimestampMs(input.submittedAt);
+        if (parsedSubMs === null) {
+          throw new ValidationError('无效交卷时间 submittedAt（必须为带时区的合法 ISO-8601 时间）');
+        }
+        if (parsedSubMs > serverNowMs + MAX_EXAM_FUTURE_CLOCK_SKEW_MS) {
+          throw new ValidationError('交卷时间 submittedAt 不能晚于服务器当前时间');
+        }
+        effectiveSubmittedIso = new Date(parsedSubMs).toISOString();
+      }
+
+      const [rawChapters, questions] = await Promise.all([
+        this.store.loadChapters(courseId),
+        this.getCourseQuestions(courseId),
+      ]);
+      const chapters = applyPdfParentGroups(rawChapters, course.sources);
+      const chapterTitleById: Record<string, string> = {};
+      for (const ch of chapters) {
+        chapterTitleById[ch.id] = formatChapterBreadcrumb(ch);
+      }
+      const questionById = new Map(questions.map((q) => [q.id, q]));
+
+      // Build unique-only dedupeHash index (refuses ambiguous fallback when multiple questions share a hash)
+      const hashCounts = new Map<string, number>();
+      for (const q of questions) {
+        if (q.dedupeHash) hashCounts.set(q.dedupeHash, (hashCounts.get(q.dedupeHash) ?? 0) + 1);
+      }
+      const uniqueQuestionByHash = new Map<string, Question>();
+      for (const q of questions) {
+        if (q.dedupeHash && hashCounts.get(q.dedupeHash) === 1) {
+          uniqueQuestionByHash.set(q.dedupeHash, q);
+        }
+      }
+
+      let finalRecord: ExamSessionRecord;
+      if (input.record) {
+        if (!input.allowTrustedRecord) {
+          throw new ValidationError(
+            '禁止直接提交客户端成绩记录，请通过 paperId 与作答 responses 提交由服务端权威判分',
+          );
+        }
+        const explicitId = input.record.id?.trim() || newId('exam');
+        const duplicateExisting = existingExams.find((e) => e.id === explicitId);
+        if (duplicateExisting) {
+          throw new CourseNotesError(
+            `模考记录 ID ${explicitId} 已存在，请勿重复提交。`,
+            409,
+            'EXAM_ALREADY_EXISTS',
+          );
+        }
+        const parsedRecord = ExamSessionRecordSchema.safeParse({
+          ...input.record,
+          id: explicitId,
+          ...(submissionId ? { submissionId } : {}),
+          courseId,
+          submittedAt: input.submittedAt ? effectiveSubmittedIso : input.record.submittedAt,
+          masterySynced: false,
+        });
+        if (!parsedRecord.success) {
+          throw new ValidationError(
+            `模考成绩记录格式无效：${parsedRecord.error.issues[0]?.message ?? '校验失败'}`,
+          );
+        }
+        if (
+          (parsedRecord.data.pendingReviewCount ?? 0) > 0 ||
+          parsedRecord.data.results.some((r) => r.outcome === 'pending_review')
+        ) {
+          throw new ValidationError('模考记录包含未确认的待复核题，请完成人工判分后再保存');
+        }
+        finalRecord = parsedRecord.data;
+      } else {
+        const requestedPaperId = input.paperId?.trim() || input.paper?.id?.trim() || '';
+        if (!requestedPaperId && !input.paper) {
+          throw new ValidationError('提交模考必须提供试卷编号 paperId（或 paper）与作答 responses');
+        }
+
+        const issuedPaper = requestedPaperId
+          ? await this.store.loadIssuedExamPaper(courseId, requestedPaperId)
+          : null;
+        if (input.requireIssuedPaper && !issuedPaper) {
+          throw new ValidationError(
+            `无效或已过期的试卷编号（${requestedPaperId || '空'}），请重新组卷后再交卷。`,
+          );
+        }
+
+        let sourcePaper: ExamPaper;
+        if (issuedPaper) {
+          sourcePaper = issuedPaper;
+        } else {
+          const parsedClientPaper = ExamPaperSchema.safeParse({
+            ...input.paper,
+            courseId,
+          });
+          if (!parsedClientPaper.success) {
+            throw new ValidationError(
+              `模考试卷格式无效：${parsedClientPaper.error.issues[0]?.message ?? '校验失败'}`,
+            );
+          }
+          sourcePaper = parsedClientPaper.data;
+        }
+
+        // Re-hydrate EVERY question from authoritative course question store (NEVER trust client answers/points!)
+        const authoritativeQuestions = sourcePaper.questions.map((snap, idx) => {
+          const authQ = questionById.get(snap.questionId);
+          if (!authQ) {
+            throw new ValidationError(`试卷包含不属于本课程或已删除的题目：${snap.questionId}`);
+          }
+          const authoritativePoints = issuedPaper
+            ? snap.points
+            : (sourcePaper.config.pointsByType?.[authQ.type] ??
+              DEFAULT_EXAM_POINTS_BY_TYPE[authQ.type]);
+          return {
+            ...snap,
+            order: idx + 1,
+            questionId: authQ.id,
+            chapterId: authQ.chapterId,
+            chapterTitle: chapterTitleById[authQ.chapterId] ?? snap.chapterTitle,
+            dedupeHash: authQ.dedupeHash,
+            type: authQ.type,
+            difficulty: authQ.difficulty,
+            points: authoritativePoints,
+            stem: authQ.stem,
+            options: authQ.type === 'choice' && authQ.options ? [...authQ.options] : undefined,
+            answer: authQ.answer,
+            explanation: authQ.explanation,
+            citations: authQ.citations,
+          };
+        });
+
+        const authoritativePaper: ExamPaper = {
+          ...sourcePaper,
+          courseId,
+          questionCount: authoritativeQuestions.length,
+          totalPoints:
+            Math.round(authoritativeQuestions.reduce((s, q) => s + q.points, 0) * 100) / 100,
+          questions: authoritativeQuestions,
+        };
+
+        const graded = gradeExamSubmission(authoritativePaper, input.responses ?? [], {
+          startedAt: input.startedAt,
+          submittedAt: effectiveSubmittedIso,
+          elapsedSec: input.elapsedSec,
+          chapterTitleById,
+          sessionId: newId('exam'),
+          submissionId,
+          masterySynced: false,
+        });
+
+        // P0 enforcement: subjective / low-confidence pending items MUST be explicitly confirmed before saving
+        if (graded.pendingReviewCount > 0) {
+          throw new ValidationError(
+            `尚有 ${graded.pendingReviewCount} 道主观或待复核题未手动判定，请逐题点击「对 / 半对 / 错」确认后再提交保存。`,
+          );
+        }
+        finalRecord = ExamSessionRecordSchema.parse(graded.record);
+      }
+
+      // 2. Two-phase atomic commit: sync mastery FIRST (with rollback backup), THEN append exam, THEN append study-activity!
+      let syncedMasteryCount = 0;
+      const syncedQuestionIds: string[] = [];
+      let masterySummary: MasterySummary | undefined;
+      let dueSummary: DueReviewSummary | undefined;
+
+      const masteryFilePath = this.store.masteryPath(courseId);
+      let masteryBackupRaw: string | null = null;
+      let masteryMutated = false;
+
+      if (syncMastery) {
+        masteryBackupRaw = await fs
+          .readFile(masteryFilePath, 'utf8')
+          .catch((e: NodeJS.ErrnoException) => {
+            if (e.code === 'ENOENT') return null;
+            throw e;
+          });
+        const parentMap = new Map(chapters.map((c) => [c.id, getChapterParentLabels(c)]));
+        const reviewNowMs = parseStrictIsoTimestampMs(finalRecord.submittedAt) ?? serverNowMs;
+        const effectiveReviewIso = new Date(Math.min(reviewNowMs, serverNowMs)).toISOString();
+
+        const syncRes = await this.store.mutateCourseMastery(
+          courseId,
+          async ({ readRawMap, appendRecordsAtomic, writeCompacted }) => {
+            const { items: rawItems, recordCount } = await readRawMap(parentMap);
+            // Build hash index ONCE outside the loop & update incrementally (O(n), NOT O(n^2)!)
+            const hashIndex = buildMasteryHashIndex(rawItems);
+            const batchRecords: MasteryLogRecord[] = [];
+            const seenInExam = new Set<string>();
+
+            for (const item of finalRecord.results) {
+              const mappedStatus = mapExamOutcomeToMastery(item.outcome);
+              if (!mappedStatus) continue; // unanswered / pending_review -> leave mastery untouched
+
+              const question =
+                questionById.get(item.questionId) ??
+                (item.dedupeHash ? uniqueQuestionByHash.get(item.dedupeHash) : undefined);
+              if (!question || seenInExam.has(question.id)) continue;
+              seenInExam.add(question.id);
+
+              const prev = resolveQuestionMastery(question, rawItems, hashIndex);
+              // Backdating guard: NEVER allow a backdated exam submission to roll back a newer SM-2 review state!
+              const prevAnchorMs =
+                parseStrictIsoTimestampMs(prev?.lastReviewedAt) ??
+                parseStrictIsoTimestampMs(prev?.updatedAt);
+              if (prevAnchorMs !== null && reviewNowMs < prevAnchorMs) {
+                continue;
+              }
+
+              const sm2 = computeNextReviewState(prev, mappedStatus, effectiveReviewIso);
+              const prevAnchorIso = prev?.lastReviewedAt ?? prev?.updatedAt;
+              const sm2Preserved =
+                Boolean(prev) &&
+                prev!.status === mappedStatus &&
+                prevAnchorIso === sm2.lastReviewedAt &&
+                prev!.nextReviewAt === sm2.nextReviewAt &&
+                prev!.easeFactor === sm2.easeFactor &&
+                prev!.repetitions === sm2.repetitions &&
+                prev!.intervalDays === sm2.intervalDays;
+              const sameStatusNotDue =
+                Boolean(prev) &&
+                prev!.status === mappedStatus &&
+                prev!.nextReviewAt !== undefined &&
+                !isQuestionDueForReview(prev, Math.min(reviewNowMs, serverNowMs));
+
+              // Skip no-op writes when SM-2 preserved previous state (prevents log inflation & false attempts)
+              if (sm2Preserved) {
+                continue;
+              }
+
+              const nextAttempts = sameStatusNotDue
+                ? (prev?.attempts ?? 1)
+                : (prev?.attempts ?? 0) + 1;
+
+              const entry: QuestionMasteryEntry = {
+                questionId: question.id,
+                chapterId: question.chapterId,
+                dedupeHash: question.dedupeHash,
+                status: mappedStatus,
+                attempts: nextAttempts,
+                lastAnswer:
+                  item.userAnswer !== undefined ? item.userAnswer.slice(0, 500) : prev?.lastAnswer,
+                updatedAt: serverNowIso,
+                ...sm2,
+              };
+
+              batchRecords.push({
+                op: 'set',
+                questionId: question.id,
+                chapterId: question.chapterId,
+                sourceExamId: finalRecord.id,
+                entry,
+                at: effectiveReviewIso,
+              });
+              syncedMasteryCount++;
+              syncedQuestionIds.push(question.id);
+              rawItems[question.id] = entry;
+              if (entry.dedupeHash) {
+                hashIndex.set(entry.dedupeHash, entry);
+              }
+
+              if (prev && prev.questionId !== question.id) {
+                batchRecords.push({
+                  op: 'delete',
+                  questionId: prev.questionId,
+                  chapterId: prev.chapterId,
+                  sourceExamId: finalRecord.id,
+                  at: effectiveReviewIso,
+                });
+                delete rawItems[prev.questionId];
+              }
+            }
+
+            if (batchRecords.length > 0) {
+              await this.store.ensureStudyActivityBackfilledFromMastery(courseId);
+              await appendRecordsAtomic(batchRecords);
+              masteryMutated = true;
+              if (recordCount + batchRecords.length >= 400) {
+                await writeCompacted(rawItems);
+              }
+            }
+
+            const finalHashIndex = buildMasteryHashIndex(rawItems);
+            const boundItems: Record<string, QuestionMasteryEntry> = {};
+            for (const q of questions) {
+              const hit = resolveQuestionMastery(q, rawItems, finalHashIndex);
+              if (hit) {
+                boundItems[q.id] = { ...hit, questionId: q.id, chapterId: q.chapterId };
+              }
+            }
+            return {
+              summary: summarizeMastery(questions, boundItems),
+              dueSummary: computeDueReviewSummary(questions, boundItems, serverNowMs),
+            };
+          },
+        );
+        masterySummary = syncRes.summary;
+        dueSummary = syncRes.dueSummary;
+      }
+
+      const persistedRecord: ExamSessionRecord = ExamSessionRecordSchema.parse({
+        ...finalRecord,
+        masterySynced: syncMastery,
+        ...(syncedQuestionIds.length > 0 ? { syncedQuestionIds } : {}),
+      });
+
+      try {
+        await this.store.appendExamRecord(courseId, persistedRecord);
+      } catch (err) {
+        // Roll back mastery.jsonl if persisting exam record failed so both files stay consistent!
+        if (masteryMutated) {
+          if (masteryBackupRaw === null) {
+            await fs.rm(masteryFilePath, { force: true }).catch(() => undefined);
+          } else {
+            await writeFileAtomic(masteryFilePath, masteryBackupRaw).catch(() => undefined);
+          }
+        }
+        throw err;
+      }
+
+      // Append immutable exam activity event to `study-activity.jsonl` (decoupled from mastery compaction & time-proximity guessing!)
+      const answeredQIds = persistedRecord.results
+        .filter((r) => r.outcome !== 'unanswered' && r.outcome !== 'pending_review')
+        .map((r) => r.questionId);
+      await this.store.ensureStudyActivityBackfilledFromMastery(courseId);
+      await this.store.appendStudyActivityEvent(courseId, {
+        id: `act_exam_${persistedRecord.id}`,
+        kind: 'exam',
+        at: persistedRecord.submittedAt,
+        examId: persistedRecord.id,
+        count: persistedRecord.answeredCount,
+        ...(answeredQIds.length > 0 ? { questionIds: answeredQIds } : {}),
+      });
+
+      this.invalidateAnalyticsCaches(courseId);
+      return {
+        record: persistedRecord,
+        syncedMasteryCount,
+        ...(masterySummary ? { masterySummary } : {}),
+        ...(dueSummary ? { dueSummary } : {}),
+      };
+    });
+  }
+
+  async getCourseStudyAnalytics(
+    courseId: string,
+    opts: StudyAnalyticsQueryOptions = {},
+  ): Promise<CourseStudyAnalytics> {
+    if (this.readOnly && courseId !== DEMO_COURSE_ID) {
+      throw new ReadOnlyDemoError('在线只读演示模式仅允许查看内置示例课学习统计。');
+    }
+    if (
+      opts.timeZone !== undefined &&
+      opts.timeZone.trim() !== '' &&
+      !isValidIanaTimeZone(opts.timeZone)
+    ) {
+      throw new ValidationError(`无效时区标识 timeZone："${opts.timeZone}"`);
+    }
+    const course = await this.store.loadCourse(courseId);
+    if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
+
+    const [rawChapters, questions, rawMasteryLogs, examRecords, activityEvents] = await Promise.all(
+      [
+        this.store.loadChapters(courseId),
+        this.getCourseQuestions(courseId),
+        this.store.loadRawMasteryLogRecordsLenient(courseId),
+        this.store.loadCourseExamRecords(courseId),
+        this.store.loadStudyActivityEvents(courseId),
+      ],
+    );
+    const chapters = applyPdfParentGroups(rawChapters, course.sources);
+    const parentMap = new Map(chapters.map((c) => [c.id, getChapterParentLabels(c)]));
+    const masteryData = await this.store.loadCourseMasteryMap(courseId, parentMap);
+
+    return computeStudyAnalytics({
+      chapters,
+      questions,
+      masteryRecords: rawMasteryLogs,
+      ...(activityEvents.length > 0 ? { activityEvents } : {}),
+      currentMasteryMap: masteryData.items,
+      examRecords,
+      days: opts.days,
+      nowMs: opts.nowMs,
+      timeZone: opts.timeZone,
+      tzOffsetMinutes: opts.tzOffsetMinutes,
+    });
+  }
+
+  async getGlobalStudyAnalytics(
+    opts: StudyAnalyticsQueryOptions = {},
+  ): Promise<GlobalStudyAnalytics> {
+    if (
+      opts.timeZone !== undefined &&
+      opts.timeZone.trim() !== '' &&
+      !isValidIanaTimeZone(opts.timeZone)
+    ) {
+      throw new ValidationError(`无效时区标识 timeZone："${opts.timeZone}"`);
+    }
+    const useOverallCache = opts.nowMs === undefined;
+    const overallCacheKey = `${this.readOnly ? 'ro' : 'rw'}:${opts.days ?? 84}:${opts.timeZone ?? ''}:${opts.tzOffsetMinutes ?? ''}`;
+    if (useOverallCache) {
+      const hit = this.globalAnalyticsOverallCache.get(overallCacheKey);
+      if (hit && hit.expiresAtMs > Date.now()) {
+        return hit.result;
+      }
+    }
+
+    const nowMs = opts.nowMs ?? Date.now();
+    const allCourses = await this.store.listCourses();
+    const targetCourses = this.readOnly
+      ? allCourses.filter((c) => c.id === DEMO_COURSE_ID || c.isDemo)
+      : allCourses;
+
+    const inputs: CourseActivitySummaryInput[] = await mapLimit(
+      targetCourses,
+      FILE_IO_CONCURRENCY_LIMIT,
+      async (course) => {
+        const [mStat, eStat, aStat] = await Promise.all([
+          fs.stat(this.store.masteryPath(course.id)).catch(() => null),
+          fs.stat(this.store.examsPath(course.id)).catch(() => null),
+          fs.stat(this.store.studyActivityPath(course.id)).catch(() => null),
+        ]);
+        const mTag = mStat?.isFile() ? `${mStat.mtimeMs}:${mStat.ctimeMs}:${mStat.size}` : '0';
+        const eTag = eStat?.isFile() ? `${eStat.mtimeMs}:${eStat.ctimeMs}:${eStat.size}` : '0';
+        const aTag = aStat?.isFile() ? `${aStat.mtimeMs}:${aStat.ctimeMs}:${aStat.size}` : '0';
+        const fingerprint = `${mTag}|${eTag}|${aTag}`;
+
+        const hasAnyFile =
+          (mStat?.isFile() && mStat.size > 0) ||
+          (eStat?.isFile() && eStat.size > 0) ||
+          (aStat?.isFile() && aStat.size > 0);
+        if (!hasAnyFile) {
+          this.globalAnalyticsCache.delete(course.id);
+          return {
+            courseId: course.id,
+            courseTitle: course.title,
+            events: [],
+            examScores: [],
+            dueReviewCount: 0,
+          };
+        }
+
+        let cached = this.globalAnalyticsCache.get(course.id);
+        if (!cached || cached.fingerprint !== fingerprint) {
+          const [rawMasteryLogs, examRecords, activityEvents] = await Promise.all([
+            mStat?.isFile() && mStat.size > 0
+              ? this.store.loadRawMasteryLogRecordsLenient(course.id)
+              : Promise.resolve([]),
+            eStat?.isFile() && eStat.size > 0
+              ? this.store.loadCourseExamRecords(course.id)
+              : Promise.resolve([]),
+            aStat?.isFile() && aStat.size > 0
+              ? this.store.loadStudyActivityEvents(course.id)
+              : Promise.resolve([]),
+          ]);
+          const events = extractCourseActivityEvents(
+            rawMasteryLogs,
+            examRecords,
+            activityEvents.length > 0 ? activityEvents : undefined,
+          );
+          const examScores = examRecords
+            .filter((e) => e.totalQuestions > 0 && e.answeredCount > 0)
+            .map((e) => e.scorePercent);
+          cached = { fingerprint, events, examScores };
+          this.setGlobalAnalyticsCourseCache(course.id, cached);
+        } else {
+          // Refresh LRU order on cache hit
+          this.setGlobalAnalyticsCourseCache(course.id, cached);
+        }
+
+        const dueReviewCount = this.readOnly
+          ? 0
+          : await this.getCourseDueReviewCount(course.id, nowMs).catch(() => 0);
+
+        return {
+          courseId: course.id,
+          courseTitle: course.title,
+          events: cached.events,
+          examScores: cached.examScores,
+          dueReviewCount,
+        };
+      },
+    );
+
+    const result = aggregateGlobalStudyAnalytics({
+      courses: inputs,
+      days: opts.days,
+      nowMs,
+      timeZone: opts.timeZone,
+      tzOffsetMinutes: opts.tzOffsetMinutes,
+    });
+    if (useOverallCache) {
+      if (this.globalAnalyticsOverallCache.size >= 32) {
+        this.globalAnalyticsOverallCache.clear();
+      }
+      this.globalAnalyticsOverallCache.set(overallCacheKey, {
+        expiresAtMs: Date.now() + GLOBAL_ANALYTICS_OVERALL_TTL_MS,
+        result,
+      });
+    }
+    return result;
+  }
+
+  async searchCourse(
+    courseId: string,
+    query: string,
+    opts?: { kinds?: CourseSearchEntityKind[]; limit?: number },
+  ): Promise<CourseSearchResult> {
+    if (this.readOnly && courseId !== DEMO_COURSE_ID) {
+      throw new ReadOnlyDemoError('在线只读演示模式仅允许检索内置示例课内容。');
+    }
+    const course = await this.store.loadCourse(courseId);
+    if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
+
+    const fingerprint = await this.computeSearchIndexFingerprint(courseId);
+    const cached = this.courseSearchIndexCache.get(courseId);
+    let index: CourseGlobalIndex;
+
+    if (cached && cached.fingerprint === fingerprint) {
+      this.setSearchIndexCache(courseId, cached);
+      index = cached.index;
+    } else {
+      const [rawChapters, questions] = await Promise.all([
+        this.store.loadChapters(courseId),
+        this.getCourseQuestions(courseId),
+      ]);
+      const chapters = applyPdfParentGroups(rawChapters, course.sources);
+      const notesPairs = await mapLimit(
+        chapters,
+        FILE_IO_CONCURRENCY_LIMIT,
+        async (ch) => [ch.id, await this.store.loadChapterNotes(courseId, ch.id)] as const,
+      );
+      const notesByChapterId = new Map<string, ChapterNotesJSON>();
+      for (const [chId, note] of notesPairs) {
+        if (note) notesByChapterId.set(chId, note);
+      }
+
+      index = buildCourseGlobalIndex({
+        courseId: course.id,
+        chapters,
+        notesByChapterId,
+        questions,
+      });
+      this.setSearchIndexCache(courseId, { fingerprint, index });
+    }
+    return searchCourseGlobal(index, query, opts);
+  }
+
+  async getCourseFormulaHandbook(courseId: string): Promise<CourseFormulaHandbookResult> {
+    if (this.readOnly && courseId !== DEMO_COURSE_ID) {
+      throw new ReadOnlyDemoError('在线只读演示模式仅允许查看内置示例课公式速查总表。');
+    }
+    const course = await this.store.loadCourse(courseId);
+    if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
+
+    const rawChapters = await this.store.loadChapters(courseId);
+    const chapters = applyPdfParentGroups(rawChapters, course.sources);
+    const notesPairs = await mapLimit(
+      chapters,
+      FILE_IO_CONCURRENCY_LIMIT,
+      async (ch) => [ch.id, await this.store.loadChapterNotes(courseId, ch.id)] as const,
+    );
+    const notesByChapterId = new Map<string, ChapterNotesJSON>();
+    for (const [chId, note] of notesPairs) {
+      if (note) notesByChapterId.set(chId, note);
+    }
+
+    return {
+      courseId: course.id,
+      courseTitle: course.title,
+      handbook: collectCourseFormulaHandbook(chapters, notesByChapterId),
+    };
+  }
+
+  async exportCourseFormulaHandbookMarkdown(
+    courseId: string,
+  ): Promise<FormulaHandbookMarkdownResult> {
+    const { courseTitle, handbook } = await this.getCourseFormulaHandbook(courseId);
+    const markdown = exportFormulaHandbookMarkdown({ courseTitle, handbook });
+    const safe = courseTitle.replace(/[^\w\u4e00-\u9fff-]+/g, '_').slice(0, 40) || courseId;
+    return {
+      filename: `${safe}_公式速查手账.md`,
+      markdown,
+      contentType: 'text/markdown; charset=utf-8',
+      formulaCount: handbook.totalUniqueFormulas,
+    };
+  }
+
+  async generateQuestionVariants(
+    courseId: string,
+    questionId: string,
+    options: GenerateQuestionVariantsOptions = {},
+  ): Promise<GenerateQuestionVariantsServiceResult> {
+    this.assertWritable();
+    if (options.count !== undefined) {
+      if (
+        typeof options.count !== 'number' ||
+        !Number.isInteger(options.count) ||
+        options.count < 1 ||
+        options.count > 3
+      ) {
+        throw new ValidationError('变式题数量 count 仅支持 1–3 之间的整数');
+      }
+    }
+    const count: QuestionVariantCount = options.count ?? 2;
+
+    return this.store.withCourseLock(courseId, `question_variant:${questionId}`, async () => {
+      const course = await this.store.loadCourse(courseId);
+      if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
+      if (course.isDemo) {
+        throw new ReadOnlyCourseError('内置示例课为只读课程，不可生成错题变式强化题。');
+      }
+
+      const [chapters, allQuestions, config] = await Promise.all([
+        this.store.loadChapters(courseId),
+        this.getCourseQuestions(courseId),
+        this.configStore.load(),
+      ]);
+      const sourceQuestion = allQuestions.find((q) => q.id === questionId);
+      if (!sourceQuestion) throw new NotFoundError(`题目不存在：${questionId}`);
+      if (sourceQuestion.variantOfQuestionId) {
+        throw new ValidationError(
+          `题目 ${sourceQuestion.id} 本身已是变式题（源自 ${sourceQuestion.variantOfLabel ?? sourceQuestion.variantOfQuestionId}），请回到原题卡片发起变式强化，避免链式重复出题。`,
+        );
+      }
+      const chapter = chapters.find((c) => c.id === sourceQuestion.chapterId);
+      if (!chapter) throw new NotFoundError(`章节不存在：${sourceQuestion.chapterId}`);
+
+      const { segMap, verifiedPages } = await this.loadHydratedCourseSegments(course);
+      const providers = createProviders(config, {
+        useMock: options.useMock,
+        mockOptions: options.mockOptions,
+      });
+
+      const chapterExisting = allQuestions.filter((q) => q.chapterId === chapter.id);
+      const res = await generateQuestionVariantsWithLLM({
+        courseId,
+        chapter,
+        sourceQuestion,
+        modality: course.modality,
+        pureTextMode: providers.vlm === null,
+        vlmVerifiedPages: verifiedPages,
+        sources: course.sources,
+        segmentMap: segMap,
+        existingQuestions: chapterExisting,
+        llm: providers.llm,
+        jsonMode: providers.jsonMode,
+        maxOutputTokens: providers.maxOutputTokens,
+        count,
+      });
+
+      if (res.added.length > 0) {
+        const prevExtra = await this.store.loadChapterExtraQuestions(courseId, chapter.id);
+        await this.store.saveChapterExtraQuestions(courseId, {
+          schemaVersion: SCHEMA_VERSION,
+          courseId,
+          chapterId: chapter.id,
+          updatedAt: new Date().toISOString(),
+          questions: [...(prevExtra?.questions ?? []), ...res.added],
+        });
+        await this.refreshAnkiCardsAndCourseStats(courseId);
+        this.invalidateSearchIndexCache(courseId);
+      }
+
+      const totalInChapter = (await this.getCourseQuestions(courseId, { chapterId: chapter.id }))
+        .length;
+      return {
+        sourceQuestionId: sourceQuestion.id,
+        chapterId: chapter.id,
+        added: res.added,
+        totalInChapter,
+        droppedDuplicates: res.droppedDuplicates,
+        usage: res.usage,
+      };
+    });
   }
 }

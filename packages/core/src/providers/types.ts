@@ -20,6 +20,7 @@ export interface TextCompletionRequest {
       | 'lecture_chapter'
       | 'exercise_batch'
       | 'more_questions'
+      | 'question_variant'
       | 'solve_question'
       | 'question_tutor'
       | 'answer_key_extract';
@@ -28,6 +29,9 @@ export interface TextCompletionRequest {
     batchIndex?: number;
     targetQuestionCount?: number;
     existingStemCount?: number;
+    sourceQuestionId?: string;
+    sourceQuestionType?: string;
+    sourceQuestionDifficulty?: string;
     pageRange?: { start: number; end: number };
   };
 }

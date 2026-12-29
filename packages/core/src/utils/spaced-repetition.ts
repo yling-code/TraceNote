@@ -24,7 +24,14 @@ export const LEGACY_REVIEW_INTERVAL_DAYS = 1;
 export const LEGACY_MASTERED_INTERVAL_DAYS = 3;
 
 const ISO_DATETIME_WITH_OFFSET_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/i;
+
+export function isValidCalendarYmd(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
+}
 
 export interface SpacedRepetitionState {
   intervalDays: number;
@@ -91,7 +98,21 @@ export function clampEaseFactor(ef: number): number {
 export function parseStrictIsoTimestampMs(iso?: string): number | null {
   if (typeof iso !== 'string') return null;
   const trimmed = iso.trim();
-  if (!trimmed || !ISO_DATETIME_WITH_OFFSET_RE.test(trimmed)) return null;
+  const match = ISO_DATETIME_WITH_OFFSET_RE.exec(trimmed);
+  if (!match) return null;
+  const year = Number.parseInt(match[1]!, 10);
+  const month = Number.parseInt(match[2]!, 10);
+  const day = Number.parseInt(match[3]!, 10);
+  const hour = Number.parseInt(match[4]!, 10);
+  const minute = Number.parseInt(match[5]!, 10);
+  const second = Number.parseInt(match[6]!, 10);
+  if (!isValidCalendarYmd(year, month, day)) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  if (match[7] !== undefined && match[8] !== undefined) {
+    const offH = Number.parseInt(match[7], 10);
+    const offM = Number.parseInt(match[8], 10);
+    if (offH > 14 || offM > 59) return null;
+  }
   const ms = Date.parse(trimmed);
   return Number.isFinite(ms) ? ms : null;
 }

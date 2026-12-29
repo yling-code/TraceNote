@@ -783,6 +783,8 @@ export function ChapterBridgeModal({
   );
 }
 
+export type QuestionBridgeModalMode = BridgeQuestionSolveMode | 'variant';
+
 export function QuestionBridgeModal({
   courseId,
   question,
@@ -794,11 +796,12 @@ export function QuestionBridgeModal({
   courseId: string;
   question: Question;
   questionLabel: string;
-  initialMode?: BridgeQuestionSolveMode;
+  initialMode?: QuestionBridgeModalMode;
   onClose: () => void;
-  onImported: (questionId: string, mode: BridgeQuestionSolveMode) => Promise<void> | void;
+  onImported: (questionId: string, mode: QuestionBridgeModalMode) => Promise<void> | void;
 }) {
-  const [mode, setMode] = useState<BridgeQuestionSolveMode>(initialMode);
+  const [mode, setMode] = useState<QuestionBridgeModalMode>(initialMode);
+  const [variantCount, setVariantCount] = useState<1 | 2 | 3>(2);
   const [exported, setExported] = useState<WebBridgeExportedTask | null>(null);
   const [exportLoading, setExportLoading] = useState(true);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -836,7 +839,8 @@ export function QuestionBridgeModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [importing, onClose]);
 
-  const baseTaskId = `question_solve:${question.id}`;
+  const baseTaskId =
+    mode === 'variant' ? `question_variant:${question.id}` : `question_solve:${question.id}`;
   const draftKey = `${baseTaskId}:${mode}`;
   const rawText = draftsByMode[draftKey] ?? '';
   const effectiveStatus = resolveQuestionAnswerStatus(question);
@@ -859,10 +863,17 @@ export function QuestionBridgeModal({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: ctrl.signal,
-      body: JSON.stringify({
-        taskId: baseTaskId,
-        questionMode: mode,
-      }),
+      body: JSON.stringify(
+        mode === 'variant'
+          ? {
+              taskId: baseTaskId,
+              variantCount,
+            }
+          : {
+              taskId: baseTaskId,
+              questionMode: mode,
+            },
+      ),
     })
       .then(async (r) => {
         const d = (await r.json().catch(() => ({}))) as WebBridgeExportedTask & { error?: string };
@@ -887,9 +898,9 @@ export function QuestionBridgeModal({
     return () => {
       ctrl.abort();
     };
-  }, [courseId, baseTaskId, mode]);
+  }, [courseId, baseTaskId, mode, variantCount]);
 
-  const handleSwitchMode = (nextMode: BridgeQuestionSolveMode) => {
+  const handleSwitchMode = (nextMode: QuestionBridgeModalMode) => {
     if (importing || exportLoading || nextMode === mode) return;
     setMode(nextMode);
     setExported(null);
@@ -910,12 +921,17 @@ export function QuestionBridgeModal({
     }, 2000);
   };
 
+  const isExportSynced =
+    mode === 'variant'
+      ? exported?.kind === 'question_variant'
+      : exported?.meta.questionMode === mode;
+
   const handleImport = async () => {
     if (
       !rawText.trim() ||
       importing ||
       !exported ||
-      exported.meta.questionMode !== mode ||
+      !isExportSynced ||
       (isProtectedAnswer && !forceOverride)
     ) {
       return;
@@ -930,14 +946,24 @@ export function QuestionBridgeModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: ctrl.signal,
-        body: JSON.stringify({
-          taskId: baseTaskId,
-          questionMode: mode,
-          rawText,
-          providerLabel: 'web-ai-paste',
-          expectedSnapshotHash: exported.snapshotHash,
-          ...(forceOverride ? { force: true } : {}),
-        }),
+        body: JSON.stringify(
+          mode === 'variant'
+            ? {
+                taskId: baseTaskId,
+                variantCount,
+                rawText,
+                providerLabel: 'web-ai-paste',
+                expectedSnapshotHash: exported.snapshotHash,
+              }
+            : {
+                taskId: baseTaskId,
+                questionMode: mode,
+                rawText,
+                providerLabel: 'web-ai-paste',
+                expectedSnapshotHash: exported.snapshotHash,
+                ...(forceOverride ? { force: true } : {}),
+              },
+        ),
       });
       const data = (await res.json().catch(() => ({}))) as WebBridgeImportResult & {
         error?: string;
@@ -969,7 +995,7 @@ export function QuestionBridgeModal({
     !importing &&
     !exportLoading &&
     Boolean(exported) &&
-    exported?.meta.questionMode === mode &&
+    isExportSynced &&
     rawText.trim().length > 0 &&
     (!isProtectedAnswer || forceOverride);
 
@@ -988,13 +1014,17 @@ export function QuestionBridgeModal({
         <div className="modal-head">
           <div style={{ minWidth: 0 }}>
             <div className="row" style={{ gap: 7 }}>
-              <strong style={{ fontSize: 15 }}>无 API 手动补解 / 补图</strong>
+              <strong style={{ fontSize: 15 }}>
+                {mode === 'variant' ? '无 API 手动生成同考点变式题' : '无 API 手动补解 / 补图'}
+              </strong>
               <span className="tag mono">{questionLabel}</span>
             </div>
             <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-              {mode === 'diagram_only'
-                ? '仅追加或更新本题示意图（SVG / Mermaid），绝不改动既有答案与解析文字'
-                : '写入本题覆盖层（参考答案、分步解析与可选示意图），即时渲染公式与图形'}
+              {mode === 'variant'
+                ? '基于原题核心考点与错题笔记生成不重复变式强化题，自动去重并打上「原题变式」标签'
+                : mode === 'diagram_only'
+                  ? '仅追加或更新本题示意图（SVG / Mermaid），绝不改动既有答案与解析文字'
+                  : '写入本题覆盖层（参考答案、分步解析与可选示意图），即时渲染公式与图形'}
             </div>
           </div>
           <button
@@ -1043,8 +1073,45 @@ export function QuestionBridgeModal({
               >
                 仅补画解析图
               </button>
+              {!question.variantOfQuestionId && (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === 'variant'}
+                  disabled={importing || exportLoading}
+                  className={`seg-btn${mode === 'variant' ? ' active' : ''}`}
+                  style={{ height: 27, padding: '0 11px', fontSize: 12.5 }}
+                  onClick={() => handleSwitchMode('variant')}
+                  data-testid="quiz-bridge-mode-variant"
+                >
+                  同考点变式题
+                </button>
+              )}
             </div>
           </div>
+
+          {mode === 'variant' && (
+            <div className="row-between" style={{ gap: 8 }}>
+              <span style={{ fontSize: 12.5, color: 'var(--ink-2)' }}>目标变式题数量：</span>
+              <div className="segmented" role="radiogroup" aria-label="变式题数量">
+                {([1, 2, 3] as const).map((cnt) => (
+                  <button
+                    key={cnt}
+                    type="button"
+                    role="radio"
+                    aria-checked={variantCount === cnt}
+                    disabled={importing || exportLoading}
+                    className={`seg-btn${variantCount === cnt ? ' active' : ''}`}
+                    style={{ height: 25, padding: '0 10px', fontSize: 12 }}
+                    onClick={() => setVariantCount(cnt)}
+                    data-testid={`quiz-bridge-variant-count-${cnt}`}
+                  >
+                    {cnt} 道
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {isProtectedAnswer && (
             <div
@@ -1075,7 +1142,9 @@ export function QuestionBridgeModal({
             <div className="row-between" style={{ gap: 10 }}>
               <div>
                 <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink)' }}>
-                  1. 复制本题{mode === 'diagram_only' ? '补图' : '解答'}提示词发给任意网页 AI
+                  1. 复制本题
+                  {mode === 'variant' ? '变式强化' : mode === 'diagram_only' ? '补图' : '解答'}
+                  提示词发给任意网页 AI
                 </div>
                 <div
                   className="muted mono num"
@@ -1133,9 +1202,11 @@ export function QuestionBridgeModal({
               rows={6}
               style={{ minHeight: 124, fontSize: 12.5 }}
               placeholder={
-                mode === 'diagram_only'
-                  ? '粘贴仅含示意图的 JSON，例如 {"diagram": {"kind": "mermaid", "code": "flowchart LR\\n  A --> B", "caption": "..."}}'
-                  : '粘贴单题解答 JSON，例如 {"answer": "...", "explanation": "...", "diagram": {...}}'
+                mode === 'variant'
+                  ? '粘贴变式题数组 JSON，例如 {"questions": [{"type": "calculation", "difficulty": "medium", "stem": "...", "answer": "...", "explanation": "...", "refs": []}]}'
+                  : mode === 'diagram_only'
+                    ? '粘贴仅含示意图的 JSON，例如 {"diagram": {"kind": "mermaid", "code": "flowchart LR\\n  A --> B", "caption": "..."}}'
+                    : '粘贴单题解答 JSON，例如 {"answer": "...", "explanation": "...", "diagram": {...}}'
               }
               value={rawText}
               disabled={importing}
@@ -1160,9 +1231,11 @@ export function QuestionBridgeModal({
 
         <div className="modal-foot">
           <span className="muted" style={{ fontSize: 12 }}>
-            {mode === 'diagram_only'
-              ? '严格保留原答案与解析不变，仅更新示意图'
-              : '自动校验 JSON 与安全 SVG / Mermaid 语法'}
+            {mode === 'variant'
+              ? '自动去重并追加至本章巩固题库（带「原题变式」标记）'
+              : mode === 'diagram_only'
+                ? '严格保留原答案与解析不变，仅更新示意图'
+                : '自动校验 JSON 与安全 SVG / Mermaid 语法'}
           </span>
           <div className="row" style={{ gap: 8 }}>
             <button
@@ -1180,7 +1253,11 @@ export function QuestionBridgeModal({
               onClick={() => void handleImport()}
               data-testid="quiz-bridge-import-btn"
             >
-              {importing ? '校验写入中…' : '校验并写入本题'}
+              {importing
+                ? '校验写入中…'
+                : mode === 'variant'
+                  ? '校验并导入变式题'
+                  : '校验并写入本题'}
             </button>
           </div>
         </div>
