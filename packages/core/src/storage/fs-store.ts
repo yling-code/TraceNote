@@ -47,10 +47,86 @@ import {
   type VlmPageArtifact,
 } from '../types/schemas.js';
 import type { LenientMasteryLogRecord } from '../utils/study-analytics.js';
+import { parseStrictIsoTimestampMs } from '../utils/spaced-repetition.js';
 import { resolveQuestionAnswerStatus } from '../utils/diagram-utils.js';
 
 export const sha256Hex = (input: string | Buffer, len = 64): string =>
   crypto.createHash('sha256').update(input).digest('hex').slice(0, len);
+
+function isRealCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || year < 1000 || year > 9999) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(
+    `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T00:00:00.000Z`,
+  );
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
+}
+
+/** Normalize legacy ISO-like timestamps into strict offset-bearing ISO strings accepted by activity schema. */
+function normalizeLegacyActivityIso(raw?: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})(?=$|[T\s])/.exec(trimmed);
+  if (dateMatch) {
+    if (!isRealCalendarDate(Number(dateMatch[1]), Number(dateMatch[2]), Number(dateMatch[3]))) {
+      return null;
+    }
+  }
+
+  const shapeCheck = (iso: string): string | null =>
+    StudyActivityEventSchema.shape.at.safeParse(iso).success ? iso : null;
+
+  const strictMs = parseStrictIsoTimestampMs(trimmed);
+  if (strictMs !== null) {
+    return shapeCheck(new Date(strictMs).toISOString());
+  }
+
+  if (dateMatch && trimmed.length === 10) {
+    const ms = Date.parse(`${trimmed}T12:00:00.000Z`);
+    return Number.isFinite(ms) ? shapeCheck(new Date(ms).toISOString()) : null;
+  }
+
+  const localLike = /^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$/.exec(trimmed);
+  if (localLike) {
+    const ms = Date.parse(`${localLike[1]}T${localLike[2]}Z`);
+    return Number.isFinite(ms) ? shapeCheck(new Date(ms).toISOString()) : null;
+  }
+
+  if (dateMatch && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    const withT = trimmed.replace(/^(\d{4}-\d{2}-\d{2})[T\s]/, '$1T');
+    const ms = Date.parse(withT);
+    return Number.isFinite(ms) ? shapeCheck(new Date(ms).toISOString()) : null;
+  }
+
+  return null;
+}
+
+export function buildExamStudyActivityEvent(exam: ExamSessionRecord): StudyActivityEvent | null {
+  if (!(exam.answeredCount > 0 || exam.masterySynced)) return null;
+  const at =
+    normalizeLegacyActivityIso(exam.submittedAt) ?? normalizeLegacyActivityIso(exam.startedAt);
+  if (!at) return null;
+
+  const rawId = `act_exam_${exam.id}`;
+  const id = rawId.length <= 160 ? rawId : `act_exam_${sha256Hex(exam.id, 24)}`;
+  const answeredQIds = exam.results
+    .filter((r) => r.outcome !== 'unanswered' && r.outcome !== 'pending_review')
+    .map((r) => r.questionId)
+    .slice(0, 200);
+  const qIds = answeredQIds.length ? answeredQIds : (exam.syncedQuestionIds ?? []).slice(0, 200);
+
+  const checked = StudyActivityEventSchema.safeParse({
+    id,
+    kind: 'exam',
+    at,
+    examId: exam.id,
+    count: Math.max(0, Math.floor(exam.answeredCount ?? 0)),
+    ...(qIds.length > 0 ? { questionIds: qIds } : {}),
+  });
+  return checked.success ? checked.data : null;
+}
 
 /** Compute SHA-256 hex digest and exact byte size of a file via streaming (O(1) RAM for 200MB+ PDFs). */
 export async function sha256File(filePath: string): Promise<{ sha256: string; byteSize: number }> {
@@ -1044,21 +1120,73 @@ export class FSStore {
       .catch(() => false);
     if (exists) return;
 
-    const rawMastery = await this.loadRawMasteryLogRecordsLenient(cid);
+    const [rawMastery, examRecords] = await Promise.all([
+      this.loadRawMasteryLogRecordsLenient(cid),
+      this.loadCourseExamRecords(cid),
+    ]);
     const migrated: StudyActivityEvent[] = [];
+
+    for (const exam of examRecords) {
+      const ev = buildExamStudyActivityEvent(exam);
+      if (ev) migrated.push(ev);
+    }
+
+    const syncedExamRefsByQid = new Map<string, Array<{ examId: string; submittedMs: number }>>();
+    for (const exam of examRecords) {
+      if (!exam.masterySynced) continue;
+      const submittedMs = parseStrictIsoTimestampMs(exam.submittedAt);
+      if (submittedMs === null) continue;
+      const qids = exam.syncedQuestionIds?.length
+        ? exam.syncedQuestionIds
+        : exam.results
+            .filter((r) => r.outcome !== 'unanswered' && r.outcome !== 'pending_review')
+            .map((r) => r.questionId);
+      for (const qid of new Set(qids)) {
+        const list = syncedExamRefsByQid.get(qid) ?? [];
+        list.push({ examId: exam.id, submittedMs });
+        syncedExamRefsByQid.set(qid, list);
+      }
+    }
+
     let idx = 0;
     for (const rec of rawMastery) {
       if (rec.op !== 'set' && rec.op !== undefined) continue;
-      const at = rec.at ?? rec.entry?.lastReviewedAt ?? rec.entry?.updatedAt;
-      if (!at) continue;
+      let atIso: string | null = null;
+      for (const cand of [rec.at, rec.entry?.lastReviewedAt, rec.entry?.updatedAt]) {
+        atIso = normalizeLegacyActivityIso(cand);
+        if (atIso) break;
+      }
+      if (!atIso) continue;
+      const atMs = Date.parse(atIso);
+      const questionId = rec.questionId ?? rec.entry?.questionId;
+
+      let linkedExamId =
+        typeof rec.sourceExamId === 'string' && rec.sourceExamId.trim()
+          ? rec.sourceExamId.trim()
+          : undefined;
+      if (!linkedExamId && questionId) {
+        const candidates = syncedExamRefsByQid.get(questionId) ?? [];
+        let best: { examId: string; submittedMs: number } | null = null;
+        for (const cand of candidates) {
+          if (Math.abs(cand.submittedMs - atMs) > 10_000) continue;
+          if (!best || Math.abs(cand.submittedMs - atMs) < Math.abs(best.submittedMs - atMs)) {
+            best = cand;
+          }
+        }
+        if (best) linkedExamId = best.examId;
+      }
+
+      const seq = ++idx;
       const parsed = StudyActivityEventSchema.safeParse({
-        id: `act_mig_${idx++}_${sha256Hex(`${rec.questionId ?? rec.entry?.questionId ?? ''}:${at}:${idx}`, 10)}`,
+        id: `act_mig_${seq}_${sha256Hex(`${questionId ?? ''}:${atIso}:${seq}`, 10)}`,
         kind: 'practice',
-        at,
-        questionId: rec.questionId ?? rec.entry?.questionId,
-        chapterId: rec.chapterId ?? rec.entry?.chapterId,
+        at: atIso,
+        ...(questionId ? { questionId } : {}),
+        ...(rec.chapterId || rec.entry?.chapterId
+          ? { chapterId: rec.chapterId ?? rec.entry?.chapterId }
+          : {}),
         count: 1,
-        ...(rec.sourceExamId ? { sourceExamId: rec.sourceExamId } : {}),
+        ...(linkedExamId ? { sourceExamId: linkedExamId } : {}),
         ...(rec.entry?.status === 'mastered' ||
         rec.entry?.status === 'review' ||
         rec.entry?.status === 'wrong'

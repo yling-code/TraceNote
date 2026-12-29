@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   APP_VERSION,
   PROVIDER_PRESETS,
@@ -25,6 +25,25 @@ interface ConnectionTestViewResult {
   error?: string;
   hint?: string;
 }
+
+interface ProviderModelOption {
+  id: string;
+  ownedBy?: string;
+}
+
+interface ModelListViewState {
+  open: boolean;
+  query: string;
+  models: ProviderModelOption[];
+  error: string | null;
+}
+
+const createEmptyModelList = (): ModelListViewState => ({
+  open: false,
+  query: '',
+  models: [],
+  error: null,
+});
 
 const presetToCfg = (p: keyof typeof PROVIDER_PRESETS, apiKey = ''): ProviderConfig => ({
   ...PROVIDER_PRESETS[p],
@@ -107,6 +126,36 @@ export function SettingsClient({
   const [testingVlm, setTestingVlm] = useState(false);
   const [vlmTestResult, setVlmTestResult] = useState<ConnectionTestViewResult | null>(null);
 
+  const [fetchingModels, setFetchingModels] = useState<{ llm: boolean; vlm: boolean }>({
+    llm: false,
+    vlm: false,
+  });
+  const [modelLists, setModelLists] = useState<Record<'llm' | 'vlm', ModelListViewState>>(() => ({
+    llm: createEmptyModelList(),
+    vlm: createEmptyModelList(),
+  }));
+  const modelFetchAbortRef = useRef<Record<'llm' | 'vlm', AbortController | null>>({
+    llm: null,
+    vlm: null,
+  });
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      setModelLists((prev) =>
+        prev.llm.open || prev.vlm.open
+          ? { llm: { ...prev.llm, open: false }, vlm: { ...prev.vlm, open: false } }
+          : prev,
+      );
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      modelFetchAbortRef.current.llm?.abort();
+      modelFetchAbortRef.current.vlm?.abort();
+    };
+  }, []);
+
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [copiedUpdateCmd, setCopiedUpdateCmd] = useState(false);
@@ -162,7 +211,249 @@ export function SettingsClient({
     }
   };
 
+  const clearModelList = (target: 'llm' | 'vlm') => {
+    modelFetchAbortRef.current[target]?.abort();
+    modelFetchAbortRef.current[target] = null;
+    setFetchingModels((prev) => (prev[target] ? { ...prev, [target]: false } : prev));
+    setModelLists((prev) => ({ ...prev, [target]: createEmptyModelList() }));
+  };
+
+  const handleFetchModels = async (target: 'llm' | 'vlm') => {
+    if (readOnlyDemo || serverStopped || fetchingModels[target]) return;
+    modelFetchAbortRef.current[target]?.abort();
+    const ctrl = new AbortController();
+    modelFetchAbortRef.current[target] = ctrl;
+    setFetchingModels((prev) => ({ ...prev, [target]: true }));
+    setModelLists((prev) => ({
+      ...prev,
+      [target]: { ...prev[target], error: null },
+    }));
+
+    const draftCfg = target === 'llm' ? llm : vlm;
+    try {
+      const res = await fetch('/api/config/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target,
+          draft: {
+            baseUrl: draftCfg.baseUrl,
+            apiKey: draftCfg.apiKey,
+            timeoutMs: draftCfg.timeoutMs,
+          },
+        }),
+        signal: ctrl.signal,
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        models?: ProviderModelOption[];
+        error?: string;
+        hint?: string;
+      };
+      if (ctrl.signal.aborted || modelFetchAbortRef.current[target] !== ctrl) return;
+
+      const models = Array.isArray(data.models)
+        ? data.models.filter(
+            (m): m is ProviderModelOption =>
+              Boolean(m) && typeof m.id === 'string' && m.id.trim().length > 0,
+          )
+        : [];
+      const ok = Boolean(res.ok && data.ok && models.length > 0);
+      setModelLists((prev) => ({
+        ...prev,
+        [target]: ok
+          ? { open: true, query: '', models, error: null }
+          : {
+              open: false,
+              query: '',
+              models: [],
+              error:
+                data.hint ||
+                data.error ||
+                (res.ok
+                  ? '该服务商未返回可用模型，请手动填写模型标识。'
+                  : `获取模型列表失败（HTTP ${res.status}）`),
+            },
+      }));
+    } catch (err) {
+      if (ctrl.signal.aborted || modelFetchAbortRef.current[target] !== ctrl) return;
+      setModelLists((prev) => ({
+        ...prev,
+        [target]: {
+          open: false,
+          query: '',
+          models: [],
+          error: `获取模型列表请求异常：${err instanceof Error ? err.message : String(err)}`,
+        },
+      }));
+    } finally {
+      if (modelFetchAbortRef.current[target] === ctrl) {
+        modelFetchAbortRef.current[target] = null;
+        setFetchingModels((prev) => ({ ...prev, [target]: false }));
+      }
+    }
+  };
+
+  const renderModelListPanel = (target: 'llm' | 'vlm') => {
+    const st = modelLists[target];
+    const q = st.query.trim().toLowerCase();
+    const filtered = q
+      ? st.models.filter(
+          (m) => m.id.toLowerCase().includes(q) || (m.ownedBy ?? '').toLowerCase().includes(q),
+        )
+      : st.models;
+    const currentModel = target === 'llm' ? llm.model : vlm.model;
+
+    const selectModel = (modelId: string) => {
+      if (target === 'llm') {
+        setLlm((prev) => ({ ...prev, model: modelId }));
+        setLlmTestResult(null);
+      } else {
+        setVlm((prev) => ({ ...prev, model: modelId }));
+        setVlmTestResult(null);
+      }
+      setModelLists((prev) => ({
+        ...prev,
+        [target]: { ...prev[target], open: false, query: '' },
+      }));
+    };
+
+    return (
+      <>
+        {st.error && (
+          <div
+            className="notice-strip notice-danger"
+            style={{ fontSize: 12.5, padding: '6px 10px' }}
+            data-testid={`${target}-models-fetch-error`}
+          >
+            {st.error}
+          </div>
+        )}
+        {st.open && st.models.length > 0 && (
+          <div
+            className="stack"
+            style={{
+              gap: 6,
+              padding: 8,
+              border: '1px solid var(--line-strong)',
+              borderRadius: 8,
+              background: 'var(--surface)',
+              boxShadow: 'var(--shadow-card)',
+              maxWidth: '100%',
+              minWidth: 0,
+            }}
+            role="region"
+            aria-label={target === 'llm' ? '可选文本模型列表' : '可选视觉模型列表'}
+            data-testid={`${target}-models-panel`}
+          >
+            <div className="row-between" style={{ gap: 8, fontSize: 12, color: 'var(--ink-2)' }}>
+              <span className="num">
+                {q
+                  ? `匹配 ${filtered.length} / 共 ${st.models.length} 个模型`
+                  : `共 ${st.models.length} 个模型`}
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ height: 22, padding: '0 6px', fontSize: 12 }}
+                onClick={() =>
+                  setModelLists((prev) => ({
+                    ...prev,
+                    [target]: { ...prev[target], open: false },
+                  }))
+                }
+              >
+                收起
+              </button>
+            </div>
+            <div className="search-box search-box-compact">
+              <input
+                type="search"
+                className="search-box-input"
+                placeholder="搜索模型标识或归属…"
+                aria-label={target === 'llm' ? '搜索文本模型候选' : '搜索视觉模型候选'}
+                value={st.query}
+                onChange={(e) =>
+                  setModelLists((prev) => ({
+                    ...prev,
+                    [target]: { ...prev[target], query: e.target.value },
+                  }))
+                }
+                data-testid={`${target}-models-filter`}
+              />
+            </div>
+            <div
+              className="stack"
+              style={{ gap: 2, maxHeight: 180, overflowY: 'auto', minWidth: 0 }}
+              role="listbox"
+              aria-label="模型候选列表"
+            >
+              {filtered.length === 0 ? (
+                <div className="field-hint" style={{ padding: '4px 6px' }}>
+                  无匹配模型，可直接在上方输入框手动填写。
+                </div>
+              ) : (
+                filtered.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="option"
+                    aria-selected={currentModel === m.id}
+                    className="btn btn-ghost"
+                    style={{
+                      width: '100%',
+                      justifyContent: 'flex-start',
+                      height: 'auto',
+                      minHeight: 28,
+                      padding: '4px 7px',
+                      fontSize: 12,
+                      borderRadius: 4,
+                      textAlign: 'left',
+                    }}
+                    title={m.ownedBy ? `${m.id}（${m.ownedBy}）` : m.id}
+                    onClick={() => selectModel(m.id)}
+                    data-testid={`${target}-model-option`}
+                  >
+                    <span
+                      className="mono"
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {m.id}
+                    </span>
+                    {m.ownedBy && (
+                      <span
+                        style={{
+                          fontSize: 11,
+                          color: 'var(--muted)',
+                          maxWidth: '45%',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          flexShrink: 0,
+                        }}
+                      >
+                        {m.ownedBy}
+                      </span>
+                    )}
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+      </>
+    );
+  };
+
   const applyPreset = (p: ProviderPreset) => {
+    clearModelList('llm');
+    clearModelList('vlm');
     setLlmTestResult(null);
     if (vlmMode === 'same') setVlmTestResult(null);
     if (p in PROVIDER_PRESETS) {
@@ -386,13 +677,28 @@ export function SettingsClient({
               className="input mono"
               value={llm.baseUrl}
               onChange={(e) => {
+                clearModelList('llm');
                 setLlmTestResult(null);
                 setLlm({ ...llm, baseUrl: e.target.value });
               }}
             />
           </div>
           <div className="field">
-            <label htmlFor="llm-model">模型标识 (Model)</label>
+            <div className="row-between" style={{ gap: 8 }}>
+              <label htmlFor="llm-model">模型标识 (Model)</label>
+              {!readOnlyDemo && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ height: 25, padding: '0 8px', fontSize: 12 }}
+                  disabled={fetchingModels.llm || serverStopped}
+                  onClick={() => void handleFetchModels('llm')}
+                  data-testid="fetch-llm-models-btn"
+                >
+                  {fetchingModels.llm ? '拉取中…' : '获取列表'}
+                </button>
+              )}
+            </div>
             <input
               id="llm-model"
               className="input mono"
@@ -402,6 +708,7 @@ export function SettingsClient({
                 setLlm({ ...llm, model: e.target.value });
               }}
             />
+            {renderModelListPanel('llm')}
           </div>
           <div className="field">
             <label htmlFor="llm-key">API Key（保留 **** 不修改，留空则清除）</label>
@@ -412,6 +719,8 @@ export function SettingsClient({
               value={llm.apiKey}
               placeholder="sk-..."
               onChange={(e) => {
+                clearModelList('llm');
+                if (vlmMode === 'same') clearModelList('vlm');
                 setLlmTestResult(null);
                 setLlm({ ...llm, apiKey: e.target.value });
               }}
@@ -540,13 +849,28 @@ export function SettingsClient({
                   className="input mono"
                   value={vlm.baseUrl}
                   onChange={(e) => {
+                    clearModelList('vlm');
                     setVlmTestResult(null);
                     setVlm({ ...vlm, baseUrl: e.target.value });
                   }}
                 />
               </div>
               <div className="field">
-                <label htmlFor="vlm-model">视觉模型标识</label>
+                <div className="row-between" style={{ gap: 8 }}>
+                  <label htmlFor="vlm-model">视觉模型标识</label>
+                  {!readOnlyDemo && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ height: 25, padding: '0 8px', fontSize: 12 }}
+                      disabled={fetchingModels.vlm || serverStopped}
+                      onClick={() => void handleFetchModels('vlm')}
+                      data-testid="fetch-vlm-models-btn"
+                    >
+                      {fetchingModels.vlm ? '拉取中…' : '获取列表'}
+                    </button>
+                  )}
+                </div>
                 <input
                   id="vlm-model"
                   className="input mono"
@@ -556,6 +880,7 @@ export function SettingsClient({
                     setVlm({ ...vlm, model: e.target.value });
                   }}
                 />
+                {renderModelListPanel('vlm')}
               </div>
               <div className="field">
                 <label htmlFor="vlm-key">视觉 API Key</label>
@@ -566,6 +891,7 @@ export function SettingsClient({
                   value={vlm.apiKey}
                   placeholder="sk-..."
                   onChange={(e) => {
+                    clearModelList('vlm');
                     setVlmTestResult(null);
                     setVlm({ ...vlm, apiKey: e.target.value });
                   }}

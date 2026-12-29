@@ -221,9 +221,13 @@ export {
 export {
   MINIMAL_1X1_PNG_BASE64,
   MINIMAL_VLM_PING_PNG_BASE64,
+  fetchProviderModels,
   testModelConnection,
+  type FetchProviderModelsInput,
+  type FetchProviderModelsResult,
   type ModelConnectionTestInput,
   type ModelConnectionTestResult,
+  type ProviderModelItem,
 } from './providers/connection-test.js';
 export {
   generateMoreChapterQuestions,

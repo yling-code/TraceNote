@@ -18,7 +18,7 @@ const ROOT_PKG_VERSION = (
 
 let server: IsolatedServerHandle;
 
-test.describe('TraceNote v0.6.0 Local Mode E2E Regression', () => {
+test.describe('TraceNote v0.6.1 Local Mode E2E Regression', () => {
   test.beforeAll(async () => {
     server = await startIsolatedWebServer({
       preferredPort: 3100,
@@ -318,7 +318,7 @@ test.describe('TraceNote v0.6.0 Local Mode E2E Regression', () => {
     errors.assertNoErrors();
   });
 
-  test('e) Settings v0.6.0 & Check Update button + Export Share Bundle modal privacy defaults', async ({
+  test('e) Settings v0.6.1 & Check Update button + Export Share Bundle modal privacy defaults', async ({
     page,
   }) => {
     const errors = attachErrorGuard(page);
@@ -328,6 +328,8 @@ test.describe('TraceNote v0.6.0 Local Mode E2E Regression', () => {
     const versionSection = page.getByTestId('version-update-section');
     await expect(versionSection).toBeVisible();
     await expect(versionSection).toContainText(`v${ROOT_PKG_VERSION}`);
+    await expect(versionSection).toContainText('v0.6.1');
+    await expect(page.getByTestId('fetch-llm-models-btn')).toBeVisible();
     const checkUpdateBtn = page.getByTestId('check-update-btn');
     await expect(checkUpdateBtn).toBeVisible();
     await expect(checkUpdateBtn).toBeEnabled();
@@ -763,8 +765,12 @@ test.describe('TraceNote v0.6.0 Local Mode E2E Regression', () => {
     // P3 Audit verification: actually emulate print media and verify .print-only sheet renders cleanly with white background & hidden topbar!
     await page.emulateMedia({ media: 'print' });
     const printCheck = await page.evaluate(() => {
-      const sheet = document.querySelector('[data-testid="exam-print-sheet"]') as HTMLElement | null;
-      const topbarEl = document.querySelector('[data-testid="workspace-topbar"]') as HTMLElement | null;
+      const sheet = document.querySelector(
+        '[data-testid="exam-print-sheet"]',
+      ) as HTMLElement | null;
+      const topbarEl = document.querySelector(
+        '[data-testid="workspace-topbar"]',
+      ) as HTMLElement | null;
       return {
         sheetDisplay: sheet ? window.getComputedStyle(sheet).display : 'missing',
         sheetTextLen: sheet?.textContent?.trim().length ?? 0,

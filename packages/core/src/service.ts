@@ -60,7 +60,9 @@ import {
 import { hydrateSegmentText } from './pipeline/segment-hydrator.js';
 import {
   MINIMAL_1X1_PNG_BASE64,
+  fetchProviderModels,
   testModelConnection,
+  type FetchProviderModelsResult,
   type ModelConnectionTestResult,
 } from './providers/connection-test.js';
 import { createProviders } from './providers/factory.js';
@@ -86,9 +88,9 @@ import {
   ValidationError,
   applyQuestionOverrides,
   assertSafeQuestionImageId,
+  buildExamStudyActivityEvent,
   newId,
   sha256Hex,
-  writeFileAtomic,
 } from './storage/fs-store.js';
 import {
   CURRENT_CHAPTERIZER_VERSION,
@@ -705,6 +707,24 @@ export class CourseNotesService {
     }
     const savedConfig = await this.configStore.load();
     return testModelConnection({
+      target: input.target,
+      draft: input.draft,
+      timeoutMs: input.timeoutMs,
+      savedConfig,
+    });
+  }
+
+  async listProviderModels(input: {
+    target: 'llm' | 'vlm';
+    draft?: Partial<ProviderConfig>;
+    timeoutMs?: number;
+  }): Promise<FetchProviderModelsResult> {
+    this.assertWritable();
+    if (input.target !== 'llm' && input.target !== 'vlm') {
+      throw new ValidationError(`无效模型列表目标：${String(input.target)}（允许值：llm | vlm）`);
+    }
+    const savedConfig = await this.configStore.load();
+    return fetchProviderModels({
       target: input.target,
       draft: input.draft,
       timeoutMs: input.timeoutMs,
@@ -3726,6 +3746,28 @@ export class CourseNotesService {
       if (submissionId) {
         const existingBySub = existingExams.find((e) => e.submissionId === submissionId);
         if (existingBySub) {
+          try {
+            await this.store.ensureStudyActivityBackfilledFromMastery(courseId);
+            const activityEvents = await this.store.loadStudyActivityEvents(courseId);
+            const hasExamActivity = activityEvents.some(
+              (ev) =>
+                ev.kind === 'exam' &&
+                (ev.examId === existingBySub.id || ev.id === `act_exam_${existingBySub.id}`),
+            );
+            if (!hasExamActivity) {
+              const examActivity = buildExamStudyActivityEvent(existingBySub);
+              if (examActivity) {
+                await this.store.appendStudyActivityEvent(courseId, examActivity);
+                this.invalidateAnalyticsCaches(courseId);
+              }
+            }
+          } catch (healErr) {
+            console.warn(
+              `[TraceNote] 幂等重放补写模考活动事件失败（继续返回已存记录）：${
+                healErr instanceof Error ? healErr.message : String(healErr)
+              }`,
+            );
+          }
           return {
             record: existingBySub,
             syncedMasteryCount: existingBySub.syncedQuestionIds?.length ?? 0,
@@ -3896,24 +3938,17 @@ export class CourseNotesService {
         finalRecord = ExamSessionRecordSchema.parse(graded.record);
       }
 
-      // 2. Two-phase atomic commit: sync mastery FIRST (with rollback backup), THEN append exam, THEN append study-activity!
+      // 2. Sync mastery under the write queue first, then persist exam; rollback reverts ONLY this session's keys inside the write lock.
       let syncedMasteryCount = 0;
       const syncedQuestionIds: string[] = [];
       let masterySummary: MasterySummary | undefined;
       let dueSummary: DueReviewSummary | undefined;
 
-      const masteryFilePath = this.store.masteryPath(courseId);
-      let masteryBackupRaw: string | null = null;
-      let masteryMutated = false;
+      const rollbackBefore = new Map<string, QuestionMasteryEntry | undefined>();
+      const rollbackAfter = new Map<string, QuestionMasteryEntry | null>();
+      const parentMap = new Map(chapters.map((c) => [c.id, getChapterParentLabels(c)]));
 
       if (syncMastery) {
-        masteryBackupRaw = await fs
-          .readFile(masteryFilePath, 'utf8')
-          .catch((e: NodeJS.ErrnoException) => {
-            if (e.code === 'ENOENT') return null;
-            throw e;
-          });
-        const parentMap = new Map(chapters.map((c) => [c.id, getChapterParentLabels(c)]));
         const reviewNowMs = parseStrictIsoTimestampMs(finalRecord.submittedAt) ?? serverNowMs;
         const effectiveReviewIso = new Date(Math.min(reviewNowMs, serverNowMs)).toISOString();
 
@@ -3982,6 +4017,16 @@ export class CourseNotesService {
                 ...sm2,
               };
 
+              const touchedKeys =
+                prev && prev.questionId !== question.id
+                  ? [question.id, prev.questionId]
+                  : [question.id];
+              for (const key of touchedKeys) {
+                if (!rollbackBefore.has(key)) {
+                  rollbackBefore.set(key, rawItems[key] ? { ...rawItems[key] } : undefined);
+                }
+              }
+
               batchRecords.push({
                 op: 'set',
                 questionId: question.id,
@@ -4007,12 +4052,15 @@ export class CourseNotesService {
                 });
                 delete rawItems[prev.questionId];
               }
+
+              for (const key of touchedKeys) {
+                rollbackAfter.set(key, rawItems[key] ? { ...rawItems[key] } : null);
+              }
             }
 
             if (batchRecords.length > 0) {
               await this.store.ensureStudyActivityBackfilledFromMastery(courseId);
               await appendRecordsAtomic(batchRecords);
-              masteryMutated = true;
               if (recordCount + batchRecords.length >= 400) {
                 await writeCompacted(rawItems);
               }
@@ -4045,30 +4093,77 @@ export class CourseNotesService {
       try {
         await this.store.appendExamRecord(courseId, persistedRecord);
       } catch (err) {
-        // Roll back mastery.jsonl if persisting exam record failed so both files stay consistent!
-        if (masteryMutated) {
-          if (masteryBackupRaw === null) {
-            await fs.rm(masteryFilePath, { force: true }).catch(() => undefined);
-          } else {
-            await writeFileAtomic(masteryFilePath, masteryBackupRaw).catch(() => undefined);
+        // Compensate ONLY keys written by this session inside the mastery write queue so concurrent unrelated writes survive.
+        if (rollbackAfter.size > 0) {
+          try {
+            await this.store.mutateCourseMastery(
+              courseId,
+              async ({ readRawMap, appendRecordsAtomic }) => {
+                const { items: currentItems } = await readRawMap(parentMap);
+                const rollbackRecords: MasteryLogRecord[] = [];
+                const atIso = new Date().toISOString();
+                for (const [key, afterEntry] of rollbackAfter) {
+                  const current = currentItems[key];
+                  const stillOurs =
+                    afterEntry === null
+                      ? current === undefined
+                      : Boolean(current) &&
+                        current!.updatedAt === afterEntry.updatedAt &&
+                        current!.lastReviewedAt === afterEntry.lastReviewedAt &&
+                        current!.status === afterEntry.status &&
+                        current!.attempts === afterEntry.attempts;
+                  if (!stillOurs) continue;
+
+                  const beforeEntry = rollbackBefore.get(key);
+                  if (beforeEntry) {
+                    rollbackRecords.push({
+                      op: 'set',
+                      questionId: beforeEntry.questionId,
+                      chapterId: beforeEntry.chapterId,
+                      entry: beforeEntry,
+                      at: atIso,
+                    });
+                    currentItems[key] = beforeEntry;
+                  } else {
+                    rollbackRecords.push({
+                      op: 'delete',
+                      questionId: key,
+                      ...(afterEntry?.chapterId ? { chapterId: afterEntry.chapterId } : {}),
+                      at: atIso,
+                    });
+                    delete currentItems[key];
+                  }
+                }
+                if (rollbackRecords.length > 0) {
+                  await appendRecordsAtomic(rollbackRecords);
+                }
+              },
+            );
+          } catch (rollbackErr) {
+            console.warn(
+              `[TraceNote] 模考落盘失败后回滚 mastery 异常：${
+                rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)
+              }`,
+            );
           }
         }
         throw err;
       }
 
-      // Append immutable exam activity event to `study-activity.jsonl` (decoupled from mastery compaction & time-proximity guessing!)
-      const answeredQIds = persistedRecord.results
-        .filter((r) => r.outcome !== 'unanswered' && r.outcome !== 'pending_review')
-        .map((r) => r.questionId);
-      await this.store.ensureStudyActivityBackfilledFromMastery(courseId);
-      await this.store.appendStudyActivityEvent(courseId, {
-        id: `act_exam_${persistedRecord.id}`,
-        kind: 'exam',
-        at: persistedRecord.submittedAt,
-        examId: persistedRecord.id,
-        count: persistedRecord.answeredCount,
-        ...(answeredQIds.length > 0 ? { questionIds: answeredQIds } : {}),
-      });
+      // Activity append is non-fatal: exams.jsonl is already durable and analytics compensates uncovered exams.
+      try {
+        await this.store.ensureStudyActivityBackfilledFromMastery(courseId);
+        const examActivity = buildExamStudyActivityEvent(persistedRecord);
+        if (examActivity) {
+          await this.store.appendStudyActivityEvent(courseId, examActivity);
+        }
+      } catch (activityErr) {
+        console.warn(
+          `[TraceNote] 模考活动事件追加失败（exams.jsonl 已落盘，统计层自动补偿）：${
+            activityErr instanceof Error ? activityErr.message : String(activityErr)
+          }`,
+        );
+      }
 
       this.invalidateAnalyticsCaches(courseId);
       return {

@@ -4702,7 +4702,7 @@ export async function importBridgeResult(
       });
 
       const chapterExisting = questions.filter((q) => q.chapterId === chapter.id);
-      const { added, droppedDuplicates } = materializeQuestionVariants({
+      const { added, droppedDuplicates, rejectedInvalid } = materializeQuestionVariants({
         courseId,
         chapterId: chapter.id,
         sourceQuestion: question,
@@ -4713,7 +4713,7 @@ export async function importBridgeResult(
       });
       if (added.length === 0) {
         throw new ValidationError(
-          `任务 ${parsed.canonicalId} 导入的候选变式题全部与现有题库重复（共过滤 ${droppedDuplicates} 题），请让 AI 更换数值与问法后重新生成。`,
+          `任务 ${parsed.canonicalId} 导入的候选变式题全部被过滤（重复或同义复述 ${droppedDuplicates} 题，题型/格式不符 ${rejectedInvalid} 题），请让 AI 更换数值与问法后重新生成。`,
         );
       }
 

@@ -2,6 +2,18 @@
 
 本文件记录 **溯记 · TraceNote** 每个发布版本的核心新增功能与体验修复；GitHub Releases 发版流程会自动截取对应版本的更新说明并展示在发布页顶部。
 
+## v0.6.1
+
+### 新增：设置页一键「获取模型列表」
+- **一键拉取 `/v1/models`**：在「设置」页文本生成模型与独立视觉模型（`separate`）的模型标识字段旁新增克制的 **「获取列表」** 按钮（只读演示模式隐藏）。点击后请求 OpenAI 兼容接口 `GET ${baseUrl}/models`，兼容 `{ data: [{ id, owned_by }] }`、顶层数组 `[{ id }]` 与 `{ models: [{ id | name }] }` 三种返回格式，自动去重并按字典序排序；输入框下方渲染紧凑可搜索候选面板（显示模型数量/匹配数、关键词过滤、点击即填入并自动收起、`Esc` 关闭），完整保留手动输入能力；修改 `Base URL` 或 `API Key` 时自动清空过期列表并中止在途请求。
+- **凭据安全与资源防护**：与 `testModelConnection` 抽取共用凭据/Base URL 安全校验门——用户变更 `Base URL` 而未重新输入明文 Key（留空或 `****` 掩码）时直接拒绝并给出友好中文提示，绝不把已存 Key 发往变更后的地址；仅允许 `http://` / `https://`；超时严格封顶 15 秒，流式读取响应体设 2 MiB 上限防超大响应 OOM；对不支持 `/models`（404/405）的服务商返回「该服务商暂不支持自动拉取模型列表，请手动填写模型标识」。
+- **薄封装 API 与测试**：新增 `POST /api/config/models` 统一走 `guardMutationRequest`（403 `READONLY_DEMO` + 同源 CSRF 防护），严格校验 `target` 并仅白名单提取 `draft.baseUrl / apiKey / timeoutMs`；Core 新增 `fetchProviderModels` 与 `CourseNotesService.listProviderModels`，保持零新增生产依赖。
+
+### 修复：v0.6.0 发版后复核问题闭环
+- **旧版已同步考试回填活动流不再翻倍（P1）**：`ensureStudyActivityBackfilledFromMastery` 先将历史有效考试（有作答或已同步掌握度）迁移为 `kind: 'exam'` 活动事件，再将无 `sourceExamId` 但命中对应 `masterySynced` 考试题集且时间戳相差 ≤ 10 秒的旧 `mastery.jsonl` `set` 行归属到该 `sourceExamId`；迁移时间戳统一规范化为合法带时区 ISO（兼容回退 `rec.at → lastReviewedAt → updatedAt`、纯日期与非标准分隔符，拒绝不存在的日历日期），保证 10 题旧同步考试在回填前后均严格计 10 次、`totalExamSessions` 计 1 次，且重复执行幂等不重复写入。
+- **交卷回滚纳入 mastery 写锁与活动写入容错补偿（P2）**：移除写队列外的整文件备份与覆盖回滚，改为在 `mutateCourseMastery` 写锁回调内按“本场修改前后快照 + 当前值仍属本场写入”逐键生成补偿 `set`/`delete` 记录，既不误伤也不覆盖窗口期内的并发单题掌握度写入；交卷末尾 `study-activity.jsonl` 写入改为独立 `try/catch`（异常仅 `console.warn` 告警不误报交卷失败，统计层自动补偿未覆盖考试）；`submissionId` 幂等重放命中已有考试时顺手检查并补写缺失的 `act_exam_<id>` 活动事件（已存在不重复追加）。
+- **变式纯文本年份/题号干扰与拒收文案精修（P3）**：无 `$...$` 数学式的纯文本题干在提取数字参数前剔除年份（如 `2024年` / `2025 年`）与题首编号（如 `第3题` / `习题1-2` / `例2`），同步作用于概念归一化文本，防止仅改年份/题号绕过文本去重且不误伤真实参数换数；变式物化新增独立的题型/格式不符过滤计数，API 与零 API 桥接在候选全部被拒时分别展示「重复或同义复述」与「题型/格式不符」数量，不再出现全因题型不符却提示 `共过滤 0 题`。
+
 ## v0.6.0
 
 ### 核心能力升级：考前冲刺与知识贯通（定时模拟组卷 · 学习热力图 · 全课秒搜与公式总表 · 错题变式强化）

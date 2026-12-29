@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CourseNotesError,
   CourseNotesService,
@@ -11,6 +11,7 @@ import {
   ValidationError,
   buildSyntheticPdf,
   computeQuestionDedupeHash,
+  fetchProviderModels,
   generateQuestionVariantsWithLLM,
   materializeQuestionVariants,
   openZipArchive,
@@ -19,6 +20,7 @@ import {
   type LLMProvider,
 } from '../src/index.js';
 import {
+  AppConfigSchema,
   ExamLogRecordSchema,
   QuestionSchema,
   SCHEMA_VERSION,
@@ -2074,5 +2076,625 @@ describe('v0.6.0 Sprint Features — Core Engines, Persistence, Bundle Privacy &
     } finally {
       await expBundle.cleanup();
     }
+  });
+});
+
+describe('v0.6.1 patch regressions — model list fetch, legacy activity backfill, locked rollback & variant labels', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('fetchProviderModels parses formats with dedupe/sort, blocks saved-key exfil on baseUrl change, handles 404/405 and body/timeout caps', async () => {
+    const savedCfg = AppConfigSchema.parse({
+      llm: {
+        preset: 'custom',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-saved-models-secret-key-1234',
+        model: 'saved-model',
+        timeoutMs: 90_000,
+      },
+      vlm: null,
+    });
+    const origFetch = globalThis.fetch;
+    try {
+      let lastUrl = '';
+      let lastAuth = '';
+      let lastMethod = '';
+      globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+        lastUrl = String(url);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        lastAuth = String(headers.Authorization ?? '');
+        lastMethod = String(init?.method ?? '');
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'z-model', owned_by: 'org-z' },
+              { id: 'a-model' },
+              { id: 'z-model', owned_by: 'other' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      const okOpenAi = await fetchProviderModels({
+        target: 'llm',
+        draft: { baseUrl: 'https://api.example.com/v1/', apiKey: '****' },
+        savedConfig: savedCfg,
+      });
+      expect(okOpenAi.ok).toBe(true);
+      expect(okOpenAi.models).toEqual([{ id: 'a-model' }, { id: 'z-model', ownedBy: 'org-z' }]);
+      expect(lastUrl).toBe('https://api.example.com/v1/models');
+      expect(lastAuth).toBe('Bearer sk-saved-models-secret-key-1234');
+      expect(lastMethod).toBe('GET');
+
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify([{ id: 'm2' }, { id: 'm1' }, { id: 'm1' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch;
+      const arrRes = await fetchProviderModels({ target: 'llm', savedConfig: savedCfg });
+      expect(arrRes.ok).toBe(true);
+      expect(arrRes.models.map((m) => m.id)).toEqual(['m1', 'm2']);
+
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({ models: [{ name: 'g-2' }, { id: 'g-1' }, { name: 'g-2' }] }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        )) as typeof fetch;
+      const objRes = await fetchProviderModels({ target: 'llm', savedConfig: savedCfg });
+      expect(objRes.ok).toBe(true);
+      expect(objRes.models.map((m) => m.id)).toEqual(['g-1', 'g-2']);
+
+      let fetchCalls = 0;
+      globalThis.fetch = (async () => {
+        fetchCalls++;
+        return new Response(JSON.stringify({ data: [{ id: 'stolen' }] }), { status: 200 });
+      }) as typeof fetch;
+      const exfilBlank = await fetchProviderModels({
+        target: 'llm',
+        draft: { baseUrl: 'https://evil.example.net/v1' },
+        savedConfig: savedCfg,
+      });
+      const exfilMasked = await fetchProviderModels({
+        target: 'llm',
+        draft: { baseUrl: 'https://evil.example.net/v1', apiKey: '****' },
+        savedConfig: savedCfg,
+      });
+      const badProto = await fetchProviderModels({
+        target: 'llm',
+        draft: { baseUrl: 'ftp://api.example.com/v1', apiKey: 'plain-key' },
+        savedConfig: savedCfg,
+      });
+      expect(exfilBlank.ok).toBe(false);
+      expect(exfilBlank.error).toContain('重新填写');
+      expect(exfilMasked.ok).toBe(false);
+      expect(exfilMasked.error).toContain('重新填写');
+      expect(badProto.ok).toBe(false);
+      expect(badProto.error).toContain('无效 Base URL');
+      expect(badProto.hint).toContain('http://');
+      expect(fetchCalls).toBe(0);
+
+      for (const status of [404, 405]) {
+        globalThis.fetch = (async () => new Response('not supported', { status })) as typeof fetch;
+        const unsupported = await fetchProviderModels({ target: 'llm', savedConfig: savedCfg });
+        expect(unsupported.ok).toBe(false);
+        expect(unsupported.hint).toContain('该服务商暂不支持自动拉取模型列表，请手动填写模型标识');
+      }
+
+      globalThis.fetch = (async () =>
+        new Response('x'.repeat(2 * 1024 * 1024 + 128), { status: 200 })) as typeof fetch;
+      const hugeRes = await fetchProviderModels({ target: 'llm', savedConfig: savedCfg });
+      expect(hugeRes.ok).toBe(false);
+      expect(hugeRes.error).toContain('2 MiB');
+
+      globalThis.fetch = ((_url: unknown, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new Error('Request timeout aborted')),
+            { once: true },
+          );
+        })) as typeof fetch;
+      const timeoutRes = await fetchProviderModels({
+        target: 'llm',
+        draft: { timeoutMs: 30 },
+        savedConfig: savedCfg,
+      });
+      expect(timeoutRes.ok).toBe(false);
+      expect(timeoutRes.hint).toContain('超时');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('legacy mastery.jsonl without sourceExamId + synced exams.jsonl backfill keeps 10-question exam count at 10 (no doubling)', async () => {
+    const dir = await makeTmpDir();
+    const svc = new CourseNotesService({ dataDir: path.join(dir, 'data') });
+    const cid = 'crs_legacy_backfill_v061';
+    await fs.mkdir(svc.store.courseDir(cid), { recursive: true });
+
+    const submittedAt = '2026-05-09T07:30:00.000Z';
+    const results = Array.from({ length: 10 }, (_, i) => ({
+      questionId: `q_legacy_${i}`,
+      chapterId: 'ch_01',
+      type: 'choice' as const,
+      points: 5,
+      earnedPoints: i === 0 ? 0 : 5,
+      outcome: (i === 0 ? 'wrong' : 'correct') as 'wrong' | 'correct',
+    }));
+    const exam: ExamSessionRecord = {
+      id: 'exam_legacy_sync_v061',
+      courseId: cid,
+      title: '旧版已同步模考卷',
+      startedAt: '2026-05-09T07:00:00.000Z',
+      submittedAt,
+      elapsedSec: 1800,
+      totalQuestions: 10,
+      answeredCount: 10,
+      correctCount: 9,
+      partialCount: 0,
+      wrongCount: 1,
+      unansweredCount: 0,
+      totalPoints: 50,
+      earnedPoints: 45,
+      scorePercent: 90,
+      accuracy: 0.9,
+      chapterScores: [],
+      weakChapterIds: [],
+      results,
+      masterySynced: true,
+    };
+    await fs.writeFile(
+      svc.store.examsPath(cid),
+      `${JSON.stringify(ExamLogRecordSchema.parse({ op: 'add', examId: exam.id, record: exam, at: submittedAt }))}\n`,
+      'utf8',
+    );
+
+    const legacyRows: Array<Record<string, unknown>> = results.map((r) => ({
+      op: 'set',
+      questionId: r.questionId,
+      chapterId: 'ch_01',
+      at: submittedAt,
+      entry: {
+        questionId: r.questionId,
+        chapterId: 'ch_01',
+        status: r.outcome === 'wrong' ? 'wrong' : 'mastered',
+        attempts: 1,
+        updatedAt: submittedAt,
+      },
+    }));
+    legacyRows.push(
+      {
+        op: 'set',
+        questionId: 'q_non_strict_at',
+        chapterId: 'ch_01',
+        at: '2026-05-08 09:00:00+08:00',
+        entry: {
+          questionId: 'q_non_strict_at',
+          chapterId: 'ch_01',
+          status: 'mastered',
+          attempts: 1,
+          updatedAt: '2026-05-08T01:00:00.000Z',
+        },
+      },
+      {
+        op: 'set',
+        questionId: 'q_bare_date',
+        chapterId: 'ch_01',
+        at: '2026-05-06',
+        entry: {
+          questionId: 'q_bare_date',
+          chapterId: 'ch_01',
+          status: 'mastered',
+          attempts: 1,
+          updatedAt: '2026-05-06T03:00:00.000Z',
+        },
+      },
+      {
+        op: 'set',
+        questionId: 'q_impossible_date',
+        chapterId: 'ch_01',
+        at: '2026-02-30T00:00:00Z',
+        entry: {
+          questionId: 'q_impossible_date',
+          chapterId: 'ch_01',
+          status: 'review',
+          attempts: 1,
+          updatedAt: '2026-05-05T03:00:00.000Z',
+        },
+      },
+    );
+    await fs.writeFile(
+      svc.store.masteryPath(cid),
+      `${legacyRows.map((r) => JSON.stringify(r)).join('\n')}\n`,
+      'utf8',
+    );
+
+    const examRecords = await svc.store.loadCourseExamRecords(cid);
+    expect(examRecords).toHaveLength(1);
+    const masteryRecords = await svc.store.loadRawMasteryLogRecordsLenient(cid);
+    const baseParams = {
+      chapters: makeTestChapters(),
+      questions: [],
+      masteryRecords: masteryRecords as unknown as MasteryLogRecord[],
+      examRecords,
+      nowMs: Date.parse('2026-05-10T04:00:00.000Z'),
+      tzOffsetMinutes: 480,
+      days: 14,
+    };
+    const before = computeStudyAnalytics(baseParams);
+    expect(before.streak.totalExamSessions).toBe(1);
+    expect(before.heatmap.find((d) => d.date === '2026-05-09')?.count).toBe(10);
+
+    await svc.store.ensureStudyActivityBackfilledFromMastery(cid);
+    const activityEvents = await svc.store.loadStudyActivityEvents(cid);
+    const after = computeStudyAnalytics({ ...baseParams, activityEvents });
+
+    expect(after.streak.totalAttempts).toBe(before.streak.totalAttempts);
+    expect(after.streak.totalExamSessions).toBe(before.streak.totalExamSessions);
+    expect(after.heatmap.map((d) => [d.date, d.count])).toEqual(
+      before.heatmap.map((d) => [d.date, d.count]),
+    );
+    expect(after.heatmap.find((d) => d.date === '2026-05-09')?.count).toBe(10);
+    expect(after.streak.currentStreak).toBe(before.streak.currentStreak);
+    expect(after.streak.longestStreak).toBe(before.streak.longestStreak);
+
+    expect(activityEvents.filter((ev) => ev.kind === 'exam' && ev.examId === exam.id)).toHaveLength(
+      1,
+    );
+    expect(activityEvents.filter((ev) => ev.sourceExamId === exam.id)).toHaveLength(10);
+
+    const secondRunLen = activityEvents.length;
+    await svc.store.ensureStudyActivityBackfilledFromMastery(cid);
+    expect(await svc.store.loadStudyActivityEvents(cid)).toHaveLength(secondRunLen);
+  });
+
+  it('rolls back failed exam persistence inside mastery write lock without clobbering concurrent unrelated mastery writes', async () => {
+    const dir = await makeTmpDir();
+    const svc = new CourseNotesService({ dataDir: path.join(dir, 'data') });
+    try {
+      const pdfBuf = buildSyntheticPdf({
+        bookmarks: [{ title: '第一章 导数基础', page: 1, level: 0 }],
+        pages: [
+          {
+            lines: [
+              { text: '第一章 导数基础', size: 16, bold: true },
+              { text: '导数与单调性练习。', size: 11 },
+            ],
+          },
+          {
+            lines: [
+              { text: '习题1 求函数 y=x^2 的导数。', size: 11 },
+              { text: '答：2x', size: 11 },
+              { text: '习题2 求函数 y=x^3 的导数。', size: 11 },
+              { text: '答：3x^2', size: 11 },
+              { text: '习题3 求函数 y=2x+1 的导数。', size: 11 },
+              { text: '答：2', size: 11 },
+              { text: '习题4 求函数 y=x^4 的导数。', size: 11 },
+              { text: '答：4x^3', size: 11 },
+            ],
+          },
+        ],
+      });
+      const course = await svc.createCourse({
+        title: 'v0.6.1 锁内回滚测试课',
+        files: [
+          {
+            name: 'rollback.pdf',
+            kind: 'pdf',
+            buffer: pdfBuf,
+            exercisePageRanges: [{ start: 2, end: 2 }],
+          },
+        ],
+      });
+      await svc.ingestCourse(course.id);
+      await svc.startBuildJob(course.id, { mode: 'full', useMock: true, awaitCompletion: true });
+
+      const allQuestions = await svc.getCourseQuestions(course.id);
+      expect(allQuestions.length).toBeGreaterThanOrEqual(3);
+      const paper = await svc.generateMockExam(course.id, { count: 2, seed: 'v061-rollback-seed' });
+      expect(paper.questions.length).toBe(2);
+      const qA = paper.questions[0]!.questionId;
+      const qB = paper.questions[1]!.questionId;
+      const concurrentQ = allQuestions.find((q) => q.id !== qA && q.id !== qB)!;
+
+      await svc.setQuestionMastery(course.id, {
+        questionId: qA,
+        status: 'review',
+        lastAnswer: 'pre-exam-review',
+      });
+      const masteryBefore = await svc.getCourseMastery(course.id);
+      const preQa = masteryBefore.items[qA];
+      expect(preQa?.status).toBe('review');
+      expect(masteryBefore.items[qB]).toBeUndefined();
+      expect(masteryBefore.items[concurrentQ.id]).toBeUndefined();
+
+      const mutateSpy = vi.spyOn(svc.store, 'mutateCourseMastery');
+      const appendSpy = vi.spyOn(svc.store, 'appendExamRecord').mockImplementationOnce(async () => {
+        await svc.setQuestionMastery(course.id, {
+          questionId: concurrentQ.id,
+          status: 'wrong',
+          lastAnswer: 'concurrent-unrelated-update',
+        });
+        throw new Error('simulated appendExamRecord failure');
+      });
+
+      try {
+        await expect(
+          svc.submitExamSession(course.id, {
+            paperId: paper.id,
+            responses: [
+              { questionId: qA, userAnswer: 'wrong-a', manualOutcome: 'wrong' },
+              { questionId: qB, userAnswer: 'right-b', manualOutcome: 'correct' },
+            ],
+            syncMastery: true,
+            submissionId: 'v061-rollback-sub-1',
+          }),
+        ).rejects.toThrow('simulated appendExamRecord failure');
+      } finally {
+        appendSpy.mockRestore();
+      }
+
+      expect(mutateSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(await svc.listExamSessions(course.id)).toHaveLength(0);
+
+      const masteryAfter = await svc.getCourseMastery(course.id);
+      expect(masteryAfter.items[qA]?.status).toBe('review');
+      expect(masteryAfter.items[qA]?.nextReviewAt).toBe(preQa!.nextReviewAt);
+      expect(masteryAfter.items[qA]?.updatedAt).toBe(preQa!.updatedAt);
+      expect(masteryAfter.items[qA]?.attempts).toBe(preQa!.attempts);
+      expect(masteryAfter.items[qB]).toBeUndefined();
+      expect(masteryAfter.items[concurrentQ.id]?.status).toBe('wrong');
+      expect(masteryAfter.items[concurrentQ.id]?.lastAnswer).toBe('concurrent-unrelated-update');
+    } finally {
+      await svc.saveConfig({ llm: null, vlm: null });
+    }
+  });
+
+  it('tolerates exam activity append failure without failing submission and heals missing event on submissionId replay', async () => {
+    const dir = await makeTmpDir();
+    const svc = new CourseNotesService({ dataDir: path.join(dir, 'data') });
+    try {
+      const pdfBuf = buildSyntheticPdf({
+        bookmarks: [{ title: '第一章 导数基础', page: 1, level: 0 }],
+        pages: [
+          {
+            lines: [
+              { text: '第一章 导数基础', size: 16, bold: true },
+              { text: '导数与极值练习。', size: 11 },
+            ],
+          },
+          {
+            lines: [
+              { text: '习题1 求函数 y=x^2 的导数。', size: 11 },
+              { text: '答：2x', size: 11 },
+              { text: '习题2 求函数 y=x^3 的导数。', size: 11 },
+              { text: '答：3x^2', size: 11 },
+            ],
+          },
+        ],
+      });
+      const course = await svc.createCourse({
+        title: 'v0.6.1 活动补偿测试课',
+        files: [
+          {
+            name: 'activity-heal.pdf',
+            kind: 'pdf',
+            buffer: pdfBuf,
+            exercisePageRanges: [{ start: 2, end: 2 }],
+          },
+        ],
+      });
+      await svc.ingestCourse(course.id);
+      await svc.startBuildJob(course.id, { mode: 'full', useMock: true, awaitCompletion: true });
+
+      const allQuestions = await svc.getCourseQuestions(course.id);
+      const paper = await svc.generateMockExam(course.id, { count: 1, seed: 'v061-heal-seed' });
+      const qid = paper.questions[0]!.questionId;
+
+      // Pre-create non-empty activity stream so backfill is a no-op and only explicit exam append writes this exam's event.
+      const otherQ = allQuestions.find((q) => q.id !== qid)!;
+      await svc.setQuestionMastery(course.id, { questionId: otherQ.id, status: 'review' });
+
+      const origAppend = svc.store.appendStudyActivityEvent.bind(svc.store);
+      const appendSpy = vi
+        .spyOn(svc.store, 'appendStudyActivityEvent')
+        .mockImplementation(async (_cid, ev) => {
+          if (ev.kind === 'exam') throw new Error('simulated study-activity write failure');
+          return origAppend(_cid, ev);
+        });
+
+      const first = await svc.submitExamSession(course.id, {
+        paperId: paper.id,
+        responses: [
+          { questionId: qid, userAnswer: paper.questions[0]!.answer, manualOutcome: 'correct' },
+        ],
+        syncMastery: true,
+        submissionId: 'v061-heal-submission-1',
+      });
+      expect(first.idempotentReplay).toBeUndefined();
+      expect(await svc.listExamSessions(course.id)).toHaveLength(1);
+      const eventsBeforeReplay = await svc.store.loadStudyActivityEvents(course.id);
+      expect(
+        eventsBeforeReplay.some((ev) => ev.kind === 'exam' && ev.examId === first.record.id),
+      ).toBe(false);
+
+      const masteryAfterFirst = await svc.getCourseMastery(course.id);
+      appendSpy.mockRestore();
+
+      const replay1 = await svc.submitExamSession(course.id, {
+        paperId: paper.id,
+        responses: [{ questionId: qid, userAnswer: 'different-ignored', manualOutcome: 'wrong' }],
+        syncMastery: true,
+        submissionId: 'v061-heal-submission-1',
+      });
+      expect(replay1.idempotentReplay).toBe(true);
+      expect(replay1.record.id).toBe(first.record.id);
+      expect(await svc.listExamSessions(course.id)).toHaveLength(1);
+
+      const eventsAfterReplay = await svc.store.loadStudyActivityEvents(course.id);
+      expect(
+        eventsAfterReplay.filter((ev) => ev.kind === 'exam' && ev.examId === first.record.id),
+      ).toHaveLength(1);
+      const masteryAfterReplay = await svc.getCourseMastery(course.id);
+      expect(masteryAfterReplay.items[qid]?.status).toBe('mastered');
+      expect(masteryAfterReplay.items[qid]?.attempts).toBe(masteryAfterFirst.items[qid]?.attempts);
+
+      await svc.submitExamSession(course.id, {
+        paperId: paper.id,
+        submissionId: 'v061-heal-submission-1',
+        syncMastery: true,
+      });
+      const eventsAfterSecondReplay = await svc.store.loadStudyActivityEvents(course.id);
+      expect(
+        eventsAfterSecondReplay.filter((ev) => ev.kind === 'exam' && ev.examId === first.record.id),
+      ).toHaveLength(1);
+    } finally {
+      await svc.saveConfig({ llm: null, vlm: null });
+    }
+  });
+
+  it('rejects plain-text year-only and question-label-only variant paraphrases while accepting real parameter changes, and reports type-mismatch counts clearly', async () => {
+    const mkQuestion = (id: string, stem: string): Question => ({
+      id,
+      courseId: 'crs_v061_variant',
+      chapterId: 'ch_01',
+      type: 'short_answer',
+      difficulty: 'medium',
+      stem,
+      answer: '标准差反映数据离散程度',
+      explanation: '标准差定义',
+      citations: [{ kind: 'inferred', label: '测试', confidence: 'medium' }],
+      inferred: true,
+      confidence: 'medium',
+      dedupeHash: computeQuestionDedupeHash(stem),
+    });
+
+    const srcStem = '2024 年样题：已知样本容量为 100，简述标准差的意义。';
+    const src = mkQuestion('qv_src_year', srcStem);
+    const yearOnly = materializeQuestionVariants({
+      courseId: 'crs_v061_variant',
+      chapterId: 'ch_01',
+      sourceQuestion: src,
+      parsed: {
+        questions: [
+          {
+            type: 'short_answer',
+            difficulty: 'medium',
+            stem: '2025 年样题：已知样本容量为 100，简述标准差的意义。',
+            answer: '衡量波动大小的指标',
+            explanation: '标准差用于刻画离散程度',
+            refs: [],
+          },
+        ],
+      },
+      existingQuestions: [src],
+      maxAccept: 1,
+    });
+    expect(yearOnly.added).toHaveLength(0);
+    expect(yearOnly.droppedDuplicates).toBe(1);
+
+    const labelOnly = materializeQuestionVariants({
+      courseId: 'crs_v061_variant',
+      chapterId: 'ch_01',
+      sourceQuestion: mkQuestion('qv_src_label', '第 3 题：已知样本容量为 100，简述标准差的意义。'),
+      parsed: {
+        questions: [
+          {
+            type: 'short_answer',
+            difficulty: 'medium',
+            stem: '第 4 题：已知样本容量为 100，简述标准差的意义。',
+            answer: '衡量波动大小的指标',
+            explanation: '标准差用于刻画离散程度',
+            refs: [],
+          },
+        ],
+      },
+      existingQuestions: [
+        mkQuestion('qv_src_label', '第 3 题：已知样本容量为 100，简述标准差的意义。'),
+      ],
+      maxAccept: 1,
+    });
+    expect(labelOnly.added).toHaveLength(0);
+
+    const realParamChange = materializeQuestionVariants({
+      courseId: 'crs_v061_variant',
+      chapterId: 'ch_01',
+      sourceQuestion: src,
+      parsed: {
+        questions: [
+          {
+            type: 'short_answer',
+            difficulty: 'medium',
+            stem: '2024 年样题：已知样本容量为 250，简述标准差的意义。',
+            answer: '衡量波动大小的指标',
+            explanation: '标准差用于刻画离散程度',
+            refs: [],
+          },
+        ],
+      },
+      existingQuestions: [src],
+      maxAccept: 1,
+    });
+    expect(realParamChange.added).toHaveLength(1);
+
+    const wrongTypePayload = JSON.stringify({
+      questions: [
+        {
+          type: 'choice',
+          difficulty: 'medium',
+          stem: '完全不同形式的选项题甲',
+          options: ['A. 甲', 'B. 乙'],
+          answer: 'A',
+          explanation: '解析甲',
+          refs: [],
+        },
+        {
+          type: 'choice',
+          difficulty: 'medium',
+          stem: '完全不同形式的选项题乙',
+          options: ['A. 甲', 'B. 乙'],
+          answer: 'B',
+          explanation: '解析乙',
+          refs: [],
+        },
+      ],
+    });
+    const fakeLLM = {
+      completeJson: vi.fn(async () => ({
+        content: wrongTypePayload,
+        model: 'fake-type-mismatch',
+        finishReason: 'stop',
+        inputTokens: 10,
+        outputTokens: 20,
+        estimatedCost: 0,
+        currency: 'CNY',
+      })),
+    } as unknown as LLMProvider;
+
+    const failure = await generateQuestionVariantsWithLLM({
+      courseId: 'crs_v061_variant',
+      chapter: makeTestChapters()[0]!,
+      sourceQuestion: src,
+      modality: 'pdf',
+      pureTextMode: true,
+      sources: [],
+      segmentMap: new Map(),
+      existingQuestions: [src],
+      llm: fakeLLM,
+      jsonMode: 'json_object',
+      maxOutputTokens: 2000,
+      count: 2,
+    }).catch((e: unknown) => e);
+
+    expect(failure).toBeInstanceOf(ValidationError);
+    const msg = (failure as Error).message;
+    expect(msg).toContain('重复或同义复述 0 题');
+    expect(msg).toContain('题型/格式不符 4 题');
+    expect(msg).not.toContain('共过滤 0 题');
   });
 });

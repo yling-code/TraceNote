@@ -33,6 +33,7 @@ import {
 import { GET as getHealth } from '@/app/api/health/route';
 import { GET as getConfig, PUT as putConfig } from '@/app/api/config/route';
 import { POST as postConfigTest } from '@/app/api/config/test/route';
+import { POST as postConfigModels } from '@/app/api/config/models/route';
 import { GET as listCourses, POST as createCourse } from '@/app/api/courses/route';
 import {
   GET as getCourse,
@@ -3310,6 +3311,159 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
       await deleteCourse(new Request(`http://localhost/api/courses/${cid}`, { method: 'DELETE' }), {
         params: Promise.resolve({ id: cid }),
       }).catch(() => undefined);
+    }
+  });
+
+  it('v0.6.1 POST /api/config/models fetches models safely, blocks cross-baseUrl key reuse, CSRF and readonly demo (config reset in finally)', async () => {
+    const prevReadonlyFlag = process.env.COURSE_NOTES_READONLY_DEMO;
+    const origFetch = globalThis.fetch;
+    try {
+      const saveRes = await putConfig(
+        new Request('http://localhost/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            llm: {
+              preset: 'custom',
+              baseUrl: 'https://saved-models.example.com/v1',
+              apiKey: 'sk-web-models-saved-key-777',
+              model: 'saved-m',
+            },
+            vlm: null,
+          }),
+        }),
+      );
+      expect(saveRes.status).toBe(200);
+
+      const calls: Array<{ url: string; auth: string; method?: string }> = [];
+      globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        calls.push({
+          url: String(url),
+          auth: String(headers.Authorization ?? ''),
+          method: init?.method,
+        });
+        return new Response(
+          JSON.stringify({
+            data: [{ id: 'model-z', owned_by: 'lab-z' }, { id: 'model-a' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      const okRes = await postConfigModels(
+        new Request('http://localhost/api/config/models', {
+          method: 'POST',
+          headers: {
+            Host: 'localhost',
+            Origin: 'http://localhost',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            target: 'llm',
+            draft: {
+              baseUrl: 'https://saved-models.example.com/v1/',
+              apiKey: '****',
+              pdftoppmPath: '/tmp/should-be-ignored',
+            },
+          }),
+        }),
+      );
+      expect(okRes.status).toBe(200);
+      const okBody = (await okRes.json()) as {
+        ok: boolean;
+        models: Array<{ id: string; ownedBy?: string }>;
+      };
+      expect(okBody.ok).toBe(true);
+      expect(okBody.models).toEqual([{ id: 'model-a' }, { id: 'model-z', ownedBy: 'lab-z' }]);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toBe('https://saved-models.example.com/v1/models');
+      expect(calls[0]!.auth).toBe('Bearer sk-web-models-saved-key-777');
+      expect(calls[0]!.method).toBe('GET');
+
+      const badTarget = await postConfigModels(
+        new Request('http://localhost/api/config/models', {
+          method: 'POST',
+          headers: { Host: 'localhost', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target: 'image' }),
+        }),
+      );
+      expect(badTarget.status).toBe(400);
+
+      const beforeExfilCalls = calls.length;
+      for (const draft of [
+        { baseUrl: 'https://evil-models.example.net/v1' },
+        { baseUrl: 'https://evil-models.example.net/v1', apiKey: '****' },
+      ]) {
+        const exfilRes = await postConfigModels(
+          new Request('http://localhost/api/config/models', {
+            method: 'POST',
+            headers: {
+              Host: 'localhost',
+              Origin: 'http://localhost',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ target: 'llm', draft }),
+          }),
+        );
+        expect(exfilRes.status).toBe(200);
+        const exfilBody = (await exfilRes.json()) as { ok: boolean; error?: string };
+        expect(exfilBody.ok).toBe(false);
+        expect(exfilBody.error).toContain('重新填写');
+      }
+      expect(calls.length).toBe(beforeExfilCalls);
+
+      const plainTextRes = await postConfigModels(
+        new Request('http://localhost/api/config/models', {
+          method: 'POST',
+          headers: { Host: 'localhost', 'Content-Type': 'text/plain' },
+          body: JSON.stringify({ target: 'llm' }),
+        }),
+      );
+      expect(plainTextRes.status).toBe(415);
+
+      const csrfRes = await postConfigModels(
+        new Request('http://localhost/api/config/models', {
+          method: 'POST',
+          headers: {
+            Host: 'localhost',
+            Origin: 'https://evil.example',
+            'Sec-Fetch-Site': 'cross-site',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ target: 'llm' }),
+        }),
+      );
+      expect(csrfRes.status).toBe(403);
+      expect(((await csrfRes.json()) as { code?: string }).code).toBe('FORBIDDEN_ORIGIN');
+      expect(calls.length).toBe(beforeExfilCalls);
+
+      process.env.COURSE_NOTES_READONLY_DEMO = '1';
+      const roRes = await postConfigModels(
+        new Request('http://localhost/api/config/models', {
+          method: 'POST',
+          headers: {
+            Host: 'localhost',
+            Origin: 'http://localhost',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ target: 'llm' }),
+        }),
+      );
+      expect(roRes.status).toBe(403);
+      expect(((await roRes.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+      expect(calls.length).toBe(beforeExfilCalls);
+    } finally {
+      if (prevReadonlyFlag === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
+      else process.env.COURSE_NOTES_READONLY_DEMO = prevReadonlyFlag;
+      globalThis.fetch = origFetch;
+      await putConfig(
+        new Request('http://localhost/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ llm: null, vlm: null }),
+        }),
+      );
     }
   });
 });

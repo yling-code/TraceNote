@@ -37,7 +37,7 @@
 | :---: | :---: |
 | ![Light Anki 3D Flashcard Studio](./docs/screenshots/05-anki-csv-preview.png) | ![Dark Theme Reader and Scan Warning](./docs/screenshots/06-dark-theme-scan-warning.png) |
 
-| Import Hub (Lecture / Exercise / Answer Book Modes + `.zip` Bundle + Estimator) | Settings (LLM / VLM Connection Test + Version & Updates) |
+| Import Hub (Lecture / Exercise / Answer Book Modes + `.zip` Bundle + Estimator) | Settings (One-Click Model List / Connection Test + Version & Updates) |
 | :---: | :---: |
 | ![Import Modes, Bundle Tab and Cost Estimator](./docs/screenshots/07-import-estimate-job.png) | ![Model Connection Test and Update Checker](./docs/screenshots/08-settings-advanced.png) |
 
@@ -162,7 +162,7 @@ Zero CLI required — works right inside the Windows Portable ZIP:
 
 ## Models & Estimated Cost
 
-Configure keys in **Settings** (`/settings`, stored locally in `data/config.json`) and click **Test Connection** to verify in seconds — **or run completely keyless via the Zero-API Subscription Bridge**:
+Configure keys in **Settings** (`/settings`, stored locally in `data/config.json`) and click **Test Connection** to verify in seconds — or click **获取列表 (Fetch List)** beside the model ID field to pull available models from `/models` into a searchable quick-pick panel (with `Esc` to close and manual typing still supported; if you change Base URL you must re-enter a plaintext API key so a saved key is never sent to a new address; providers without `/models` can be typed manually). **You can also run completely keyless via the Zero-API Subscription Bridge**:
 
 | Setup | Best For | How to Configure | Typical Cost |
 | :--- | :--- | :--- | :--- |

@@ -170,8 +170,9 @@ function extractMathAndNumberSignature(stem: string, options?: string[]): Varian
     }
   }
 
-  // 3. Extract numeric constants (integers & decimals, normalizing minus)
-  const numSource = exactMathExprs.length > 0 ? exactMathExprs.join(' ') : combined;
+  // 3. Extract numeric constants (integers & decimals, normalizing minus); exclude year/question labels in plain text
+  const numSource =
+    exactMathExprs.length > 0 ? exactMathExprs.join(' ') : stripNonParameterYearAndLabels(combined);
   const numericValues = (numSource.match(/\d+(?:\.\d+)?/g) ?? []).map((n) =>
     n.replace(/^0+(?=\d)/, ''),
   );
@@ -204,8 +205,17 @@ const CONCEPT_SYNONYM_REPLACEMENTS: ReadonlyArray<[RegExp, string]> = [
   [/一阶导数|导函数/g, '导数'],
 ];
 
+function stripNonParameterYearAndLabels(text: string): string {
+  return text
+    .replace(/(?:19|20)\d{2}\s*年/g, ' ')
+    .replace(/第\s*\d+\s*题/g, ' ')
+    .replace(/(?:习题|练习题?|复习题|思考题|自测题)\s*\d+(?:\s*[-–—.]\s*\d+)*/g, ' ')
+    .replace(/题号\s*\d+/g, ' ')
+    .replace(/(?<![\u4e00-\u9fff])例\s*\d+(?:\s*[-.]\s*\d+)?/g, ' ');
+}
+
 function canonicalizeConceptualText(raw: string): string {
-  let s = raw.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+  let s = stripNonParameterYearAndLabels(raw.normalize('NFKC')).toLowerCase().replace(/\s+/g, '');
   for (const [re, rep] of CONCEPT_SYNONYM_REPLACEMENTS) {
     s = s.replace(re, rep);
   }
@@ -335,7 +345,12 @@ export function materializeQuestionVariants(params: {
   maxAccept: QuestionVariantCount;
   refContext?: ChapterRefContext;
   allowedTypes?: QuestionType[];
-}): { added: Question[]; droppedDuplicates: number; rejectedStems: string[] } {
+}): {
+  added: Question[];
+  droppedDuplicates: number;
+  rejectedInvalid: number;
+  rejectedStems: string[];
+} {
   const { courseId, chapterId, sourceQuestion, parsed, existingQuestions, maxAccept, refContext } =
     params;
 
@@ -348,6 +363,7 @@ export function materializeQuestionVariants(params: {
   const variantOfLabel = formatVariantSourceLabel(sourceQuestion);
   const candidates: Question[] = [];
   const rejectedStems: string[] = [];
+  let rejectedInvalid = 0;
 
   for (const q of parsed.questions) {
     const trimmedStem = q.stem.trim();
@@ -356,9 +372,12 @@ export function materializeQuestionVariants(params: {
 
     // Drop blank candidates or mismatched question types defensively
     if (!trimmedStem || !trimmedAnswer || !trimmedExplanation) {
+      rejectedInvalid++;
+      rejectedStems.push(`[空白题干/答案/解析] ${trimmedStem.slice(0, 60) || '(空)'}`);
       continue;
     }
     if (!allowedTypeSet.has(q.type)) {
+      rejectedInvalid++;
       rejectedStems.push(
         `[题型不符 ${q.type}!= ${sourceQuestion.type}] ${trimmedStem.slice(0, 60)}`,
       );
@@ -367,6 +386,8 @@ export function materializeQuestionVariants(params: {
     const cleanOptions =
       q.type === 'choice' ? (q.options ?? []).map((o) => o.trim()).filter(Boolean) : undefined;
     if (q.type === 'choice' && (!cleanOptions || cleanOptions.length < 2)) {
+      rejectedInvalid++;
+      rejectedStems.push(`[选择题选项不足] ${trimmedStem.slice(0, 60)}`);
       continue;
     }
 
@@ -444,7 +465,7 @@ export function materializeQuestionVariants(params: {
     accepted.push(cand);
   }
 
-  return { added: accepted, droppedDuplicates, rejectedStems };
+  return { added: accepted, droppedDuplicates, rejectedInvalid, rejectedStems };
 }
 
 export interface GenerateQuestionVariantsResult {
@@ -488,6 +509,7 @@ export async function generateQuestionVariantsWithLLM(params: {
   let currency: Currency = 'CNY';
   const collected: Question[] = [];
   let totalDropped = 0;
+  let totalInvalid = 0;
   const rejectedFeedback: string[] = [];
 
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -551,17 +573,19 @@ export async function generateQuestionVariantsWithLLM(params: {
 
     try {
       const parsed = LLMMoreQuestionsOutputSchema.parse(repairAndParseJson(res.content));
-      const { added, droppedDuplicates, rejectedStems } = materializeQuestionVariants({
-        courseId: params.courseId,
-        chapterId: params.chapter.id,
-        sourceQuestion: params.sourceQuestion,
-        parsed,
-        existingQuestions: currentPool,
-        maxAccept: remainingNeeded,
-        refContext: refCtx,
-      });
+      const { added, droppedDuplicates, rejectedInvalid, rejectedStems } =
+        materializeQuestionVariants({
+          courseId: params.courseId,
+          chapterId: params.chapter.id,
+          sourceQuestion: params.sourceQuestion,
+          parsed,
+          existingQuestions: currentPool,
+          maxAccept: remainingNeeded,
+          refContext: refCtx,
+        });
       collected.push(...added);
       totalDropped += droppedDuplicates;
+      totalInvalid += rejectedInvalid;
       rejectedFeedback.push(...rejectedStems);
 
       if (collected.length >= count) {
@@ -600,9 +624,9 @@ export async function generateQuestionVariantsWithLLM(params: {
     };
   }
 
-  if (totalDropped > 0 || rejectedFeedback.length > 0) {
+  if (totalDropped > 0 || totalInvalid > 0) {
     throw new ValidationError(
-      `题目 ${params.sourceQuestion.id} 生成的候选变式题全部与现有题库重复或不符合题型要求（共过滤 ${totalDropped} 题），请稍后重试或手动桥接指定新参数。`,
+      `题目 ${params.sourceQuestion.id} 生成的候选变式题全部被过滤（重复或同义复述 ${totalDropped} 题，题型/格式不符 ${totalInvalid} 题），请稍后重试或手动桥接指定新参数。`,
     );
   }
 

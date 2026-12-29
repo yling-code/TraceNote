@@ -1,4 +1,4 @@
-export const APP_VERSION = '0.6.0' as const;
+export const APP_VERSION = '0.6.1' as const;
 export const TRACENOTE_REPO = 'yling-code/TraceNote' as const;
 export const TRACENOTE_RELEASES_URL = 'https://github.com/yling-code/TraceNote/releases' as const;
 export const SCHEMA_VERSION = '1.0' as const;
