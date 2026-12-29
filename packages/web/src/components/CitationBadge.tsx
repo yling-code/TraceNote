@@ -27,9 +27,10 @@ export function CitationBadgeList({
   return (
     <span className={inline ? 'cite-inline' : 'cite-block'}>
       {list.map((c, i) => {
+        const isPageCite = c.kind === 'pdf' || c.kind === 'pptx';
         const cls = [
           'cite-chip',
-          c.kind === 'pdf' ? 'cite-pdf' : c.kind === 'inferred' ? 'cite-inferred' : 'cite-tr',
+          isPageCite ? 'cite-pdf' : c.kind === 'inferred' ? 'cite-inferred' : 'cite-tr',
           c.confidence === 'low' ? 'cite-low' : '',
         ]
           .filter(Boolean)
@@ -55,7 +56,7 @@ export function CitationBadgeList({
               onJump(c);
             }}
           >
-            {c.kind === 'pdf' ? <IconPage /> : <IconClock />}
+            {isPageCite ? <IconPage /> : <IconClock />}
             <span>{c.label}</span>
           </button>
         );

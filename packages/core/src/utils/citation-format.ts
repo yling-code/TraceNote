@@ -39,6 +39,10 @@ export function formatCitationLabel(
     const p = cite.page ?? 1;
     return multiSourceName ? `${shortSourceLabel(multiSourceName)}·p${p}` : `pdf:p${p}`;
   }
+  if (cite.kind === 'pptx') {
+    const p = cite.page ?? 1;
+    return multiSourceName ? `ppt:${shortSourceLabel(multiSourceName)}·p${p}` : `ppt:p${p}`;
+  }
   if (cite.kind === 'transcript') {
     const ts = formatTimestamp(cite.startSec ?? 0);
     return multiSourceName ? `${shortSourceLabel(multiSourceName)}·${ts}` : `transcript:${ts}`;
@@ -48,7 +52,7 @@ export function formatCitationLabel(
 }
 
 export interface ParsedCitationLabel {
-  kind: 'pdf' | 'transcript' | 'text' | 'inferred';
+  kind: 'pdf' | 'pptx' | 'transcript' | 'text' | 'inferred';
   page?: number;
   startSec?: number;
   paragraphIndex?: number;
@@ -58,14 +62,28 @@ export interface ParsedCitationLabel {
 export function parseCitationLabel(label: string): ParsedCitationLabel | null {
   const s = label.trim();
   if (s === '推断') return { kind: 'inferred' };
+  const pptM = /^ppt:(?:(.+?)·)?p(\d+)$/i.exec(s);
+  if (pptM) {
+    const page = Number(pptM[2]);
+    if (!Number.isInteger(page) || page < 1) return null;
+    return pptM[1] ? { kind: 'pptx', page, sourcePrefix: pptM[1] } : { kind: 'pptx', page };
+  }
   const pdfM = /^(?:(.+?)·|pdf:)p(\d+)$/i.exec(s);
-  if (pdfM) return { kind: 'pdf', page: Number(pdfM[2]), sourcePrefix: pdfM[1] };
+  if (pdfM) {
+    const page = Number(pdfM[2]);
+    if (!Number.isInteger(page) || page < 1) return null;
+    return pdfM[1] ? { kind: 'pdf', page, sourcePrefix: pdfM[1] } : { kind: 'pdf', page };
+  }
   const trM = /^(?:(.+?)·|transcript:)(\d{1,2}:\d{2}(?::\d{2})?)$/i.exec(s);
   if (trM) {
     const sec = parseTimestamp(trM[2]!);
     if (sec !== null) return { kind: 'transcript', startSec: sec, sourcePrefix: trM[1] };
   }
   const txtM = /^(?:(.+?)·|text:)§(\d+)$/i.exec(s);
-  if (txtM) return { kind: 'text', paragraphIndex: Number(txtM[2]), sourcePrefix: txtM[1] };
+  if (txtM) {
+    const paragraphIndex = Number(txtM[2]);
+    if (!Number.isInteger(paragraphIndex) || paragraphIndex < 1) return null;
+    return { kind: 'text', paragraphIndex, sourcePrefix: txtM[1] };
+  }
   return null;
 }

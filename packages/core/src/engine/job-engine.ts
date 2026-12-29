@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import { PdftoppmMissingError, renderPdfPageToPng } from '../parsers/pdf-vlm.js';
 import { buildAnkiCards, exportCardsToAnkiCsv } from '../pipeline/anki-builder.js';
 import {
@@ -9,12 +10,14 @@ import {
   type BackfillTargetQuestion,
 } from '../pipeline/answer-key-extractor.js';
 import {
+  computePptxSlideImageFingerprint,
   computeVlmPageInputHash,
   evaluateExerciseChapterCache,
   isLectureChapterCacheValid,
   isVlmPageArtifactValid,
   resolveEffectiveExerciseBatchSize,
 } from '../pipeline/cache-validity.js';
+import { getSlideBodyOnlyText } from '../parsers/pptx-parser.js';
 import {
   computeChapterInputHash,
   generateChapterArtifacts,
@@ -71,8 +74,10 @@ import type {
   Question,
   ScanPageWarning,
   Segment,
+  SourceKind,
   VlmPageArtifact,
 } from '../types/schemas.js';
+import { isCoursewareSourceKind } from '../utils/chapter-groups.js';
 import { resolveQuestionAnswerStatus } from '../utils/diagram-utils.js';
 
 export interface StartBuildOptions {
@@ -295,7 +300,7 @@ export class JobEngine {
       throw new ReadOnlyCourseError('内置示例课为只读体验课程，不可执行答案回填。');
     }
     const answerKeys = course.sources.filter(
-      (s) => s.kind === 'pdf' && s.contentMode === 'answer_key',
+      (s) => isCoursewareSourceKind(s.kind) && s.contentMode === 'answer_key',
     );
     if (!answerKeys.length) {
       throw new ValidationError(
@@ -429,7 +434,7 @@ export class JobEngine {
 
     // Preserve manual_override flags even if overrides.sources came from VLM stage
     const mergedSources = (overrides?.sources ?? course.sources).map((s) =>
-      s.kind !== 'pdf' || !s.pages
+      !isCoursewareSourceKind(s.kind) || !s.pages
         ? s
         : {
             ...s,
@@ -744,12 +749,13 @@ export class JobEngine {
         for (const s of await this.store.loadParsedSegments(courseId, src.id)) segMap.set(s.id, s);
       }
 
-      // Stage 1: VLM OCR (skips pages with manual override — P0-3; also scans answer_key PDFs)
+      // Stage 1: VLM OCR (skips pages with manual override — P0-3; also scans answer_key PDFs and PPTX scanned slides)
       job.currentStage = 'vlm_ocr';
       const vlmSt = stageOf('vlm_ocr');
       const vlmTargets: Array<{
         sourceId: string;
         sourceName: string;
+        sourceKind: SourceKind;
         page: number;
         seg: Segment;
         sha256: string;
@@ -771,6 +777,7 @@ export class JobEngine {
               vlmTargets.push({
                 sourceId: src.id,
                 sourceName: src.name,
+                sourceKind: src.kind,
                 page: seg.page,
                 seg,
                 sha256: src.sha256,
@@ -781,9 +788,9 @@ export class JobEngine {
           }
         }
       }
-      // Also enqueue scanned/formula_dense pages from answer_key PDFs (reusing permanent artifacts/vlm/ cache)
+      // Also enqueue scanned/formula_dense pages from answer_key PDFs/PPTX (reusing permanent artifacts/vlm/ cache)
       const answerKeySourcesInitial = course.sources.filter(
-        (s) => s.kind === 'pdf' && s.contentMode === 'answer_key',
+        (s) => isCoursewareSourceKind(s.kind) && s.contentMode === 'answer_key',
       );
       for (const src of answerKeySourcesInitial) {
         const pdfPath = this.store.resolveCourseSubpath(courseId, src.relativePath);
@@ -797,6 +804,7 @@ export class JobEngine {
               vlmTargets.push({
                 sourceId: src.id,
                 sourceName: src.name,
+                sourceKind: src.kind,
                 page: seg.page,
                 seg,
                 sha256: src.sha256,
@@ -838,6 +846,10 @@ export class JobEngine {
             page: t.page,
             hashModel: vlmProvider.modelName,
             promptTag,
+            imageFingerprint:
+              t.sourceKind === 'pptx'
+                ? computePptxSlideImageFingerprint(t.seg.slideImageIds)
+                : undefined,
           });
         const hashFor = (t: (typeof vlmTargets)[number]) => {
           if (t.isAnswerKey) return hashForTag(t, 'ak');
@@ -862,6 +874,7 @@ export class JobEngine {
               page: t.page,
               isExercisePage: pageMeta?.isExercisePage,
               targetModel: vlmProvider.modelName,
+              slideImageIds: t.seg.slideImageIds,
             }),
           );
           if (cacheHit && cached) {
@@ -901,17 +914,65 @@ export class JobEngine {
           const pageMeta = srcMeta?.pages?.find((p) => p.page === t.page);
 
           try {
-            const png = await renderPdfPageToPng(t.pdfPath, t.page, {
-              binaryPath: config.pdftoppmPath,
-              signal: ctrl.signal,
-            });
-            const ocrPrompt = t.isAnswerKey
+            let png: Buffer;
+            let extraPngBuffers: Buffer[] | undefined;
+            if (t.sourceKind === 'pptx') {
+              // PPTX slides read ALL declared slide-media images strictly (never silently cache partial OCR!)
+              const imgIds = t.seg.slideImageIds ?? [];
+              if (imgIds.length === 0) {
+                throw new Error(
+                  `PPTX 第 ${t.page} 页未提取到可用位图（可能为矢量/SVG/超限图），无法执行自动 VLM 识图`,
+                );
+              }
+              const loadedBuffers: Buffer[] = [];
+              for (const imgId of imgIds) {
+                const imgPath = this.store.resolveSlideMediaPath(courseId, t.sourceId, imgId);
+                let bytes: Buffer;
+                try {
+                  bytes = await fs.readFile(imgPath);
+                } catch (readErr) {
+                  throw new Error(
+                    `PPTX 第 ${t.page} 页缺少或无法读取内嵌图片 ${imgId}（${readErr instanceof Error ? readErr.message : String(readErr)}），已中止识图以避免缓存残缺结果`,
+                  );
+                }
+                if (bytes.length === 0) {
+                  throw new Error(
+                    `PPTX 第 ${t.page} 页内嵌图片 ${imgId} 为空文件，已中止识图以避免缓存残缺结果`,
+                  );
+                }
+                loadedBuffers.push(bytes);
+              }
+              png = loadedBuffers[0]!;
+              if (loadedBuffers.length > 1) extraPngBuffers = loadedBuffers.slice(1);
+            } else {
+              png = await renderPdfPageToPng(t.pdfPath, t.page, {
+                binaryPath: config.pdftoppmPath,
+                signal: ctrl.signal,
+              });
+            }
+            const baseOcrPrompt = t.isAnswerKey
               ? VLM_OCR_ANSWER_KEY_PROMPT
               : pageMeta?.isExercisePage
                 ? VLM_OCR_EXERCISE_PROMPT
                 : VLM_OCR_DEFAULT_PROMPT;
+            let ocrPrompt = baseOcrPrompt;
+            if (t.sourceKind === 'pptx') {
+              const imgCount = 1 + (extraPngBuffers?.length ?? 0);
+              const nativeBody = getSlideBodyOnlyText(t.seg).trim();
+              const pptxContextLines = [
+                baseOcrPrompt,
+                `\n【PPTX 嵌入素材图说明】以上共 ${imgCount} 张图片是同一张 PPTX 幻灯片（第 ${t.page} 页${t.seg.slideTitle ? `，标题「${t.seg.slideTitle}」` : ''}）中提取的嵌入原图素材（并非 ${imgCount} 页连续页面）。请按图序分别转录每张图中的文字、公式与图表标注（多图请用 [图1]、[图2] 分段标注），切勿将不同插图内容混淆拼接。`,
+              ];
+              if (nativeBody) {
+                pptxContextLines.push(
+                  `【本页已提取的原生幻灯片文字参考（仅作上下文，无需重复整段复抄，重点补充图中信息）】\n${nativeBody.slice(0, 1200)}`,
+                );
+              }
+              ocrPrompt = pptxContextLines.join('\n');
+            }
             const ocr = await vlmProvider.ocrPage({
               pngBuffer: png,
+              ...(extraPngBuffers ? { extraPngBuffers } : {}),
               page: t.page,
               sourceId: t.sourceId,
               prompt: ocrPrompt,
@@ -1051,7 +1112,7 @@ export class JobEngine {
       if (!isBackfillOnlyJob) {
         for (const src of effectiveSources) {
           if (
-            src.kind !== 'pdf' ||
+            !isCoursewareSourceKind(src.kind) ||
             src.contentMode === 'lecture' ||
             src.contentMode === 'answer_key' ||
             !src.pages?.length
@@ -1453,7 +1514,7 @@ export class JobEngine {
 
       // Stage 2.5 (or primary stage for backfill_answers jobs): Non-destructive Answer Key Backfill
       const answerKeySources = effectiveSources.filter(
-        (s) => s.kind === 'pdf' && s.contentMode === 'answer_key',
+        (s) => isCoursewareSourceKind(s.kind) && s.contentMode === 'answer_key',
       );
       if (isBackfillOnlyJob || answerKeySources.length > 0) {
         await checkCancel();
@@ -1479,6 +1540,7 @@ export class JobEngine {
               akPages.push({
                 sourceId: src.id,
                 sourceName: src.name,
+                sourceKind: src.kind,
                 page: seg.page!,
                 segmentId: seg.id,
                 text: seg.text,

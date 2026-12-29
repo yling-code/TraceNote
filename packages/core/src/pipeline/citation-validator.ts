@@ -2,13 +2,15 @@ import { ALIGNMENT_THRESHOLDS } from '../types/constants.js';
 import type {
   Chapter,
   Citation,
+  CitationKind,
   ConfidenceLevel,
   CourseModality,
   Segment,
   Source,
   SupplementItem,
 } from '../types/schemas.js';
-import { formatCitationLabel } from '../utils/citation-format.js';
+import { buildUniquePdfGroupTitles, isCoursewareSourceKind } from '../utils/chapter-groups.js';
+import { formatCitationLabel, shortSourceLabel } from '../utils/citation-format.js';
 import { containmentRatio } from '../utils/text-utils.js';
 
 export interface RefEntry {
@@ -16,6 +18,7 @@ export interface RefEntry {
   segment: Segment;
   source: Source;
   multiSameModality: boolean;
+  uniqueSourceLabel?: string;
 }
 
 export interface ChapterRefContext {
@@ -40,9 +43,38 @@ export function buildChapterRefContext(params: {
   segmentMap: Map<string, Segment>;
 }): ChapterRefContext {
   const srcMap = new Map(params.sources.map((s) => [s.id, s]));
-  const pdfCnt = params.sources.filter((s) => s.kind === 'pdf').length;
-  const trCnt = params.sources.filter((s) => s.kind !== 'pdf' && s.hasTimestamps).length;
-  const txtCnt = params.sources.filter((s) => s.kind !== 'pdf' && !s.hasTimestamps).length;
+  // Keep refCode counting across all courseware sources for 100% hash/ref backward compatibility with v0.5 Bridge;
+  // use body-only count strictly for human-readable `multiSameModality` label formatting (aligning with chapter-groups).
+  const allCoursewareCnt = params.sources.filter((s) => isCoursewareSourceKind(s.kind)).length;
+  const bodyCoursewareSources = params.sources.filter(
+    (s) => isCoursewareSourceKind(s.kind) && s.contentMode !== 'answer_key',
+  );
+  const bodyCoursewareCnt = bodyCoursewareSources.length;
+  const uniqueGroupTitles = buildUniquePdfGroupTitles(params.sources);
+  // Disambiguate short labels across same-kind courseware sources so two files sharing the first 8 chars never collide
+  const uniqueCoursewareCiteLabels = new Map<string, string>();
+  const usedShortByKind = new Map<string, Set<string>>();
+  for (const s of [...bodyCoursewareSources].sort((a, b) => a.order - b.order)) {
+    const kindKey = s.kind === 'pptx' ? 'pptx' : 'pdf';
+    const used = usedShortByKind.get(kindKey) ?? new Set<string>();
+    usedShortByKind.set(kindKey, used);
+    const fullUnique = uniqueGroupTitles.get(s.id) ?? s.name;
+    const baseShort = shortSourceLabel(fullUnique);
+    let candidate = baseShort;
+    let n = 2;
+    while (used.has(candidate)) {
+      const suffix = `(${n++})`;
+      candidate = `${baseShort.slice(0, Math.max(1, 8 - suffix.length))}${suffix}`;
+    }
+    used.add(candidate);
+    uniqueCoursewareCiteLabels.set(s.id, candidate);
+  }
+  const trCnt = params.sources.filter(
+    (s) => !isCoursewareSourceKind(s.kind) && s.hasTimestamps,
+  ).length;
+  const txtCnt = params.sources.filter(
+    (s) => !isCoursewareSourceKind(s.kind) && !s.hasTimestamps,
+  ).length;
 
   const refMap = new Map<string, RefEntry>();
   const pdfRefs: string[] = [];
@@ -55,12 +87,13 @@ export function buildChapterRefContext(params: {
     const src = seg ? srcMap.get(seg.sourceId) : undefined;
     if (!seg || !src) continue;
     const p = seg.page ?? seg.index + 1;
-    const code = pdfCnt > 1 ? `P${src.order + 1}-${p}` : `P${p}`;
+    const code = allCoursewareCnt > 1 ? `P${src.order + 1}-${p}` : `P${p}`;
     refMap.set(code.toUpperCase(), {
       refCode: code,
       segment: seg,
       source: src,
-      multiSameModality: pdfCnt > 1,
+      multiSameModality: bodyCoursewareCnt > 1,
+      uniqueSourceLabel: uniqueCoursewareCiteLabels.get(src.id),
     });
     pdfRefs.push(code);
     if (seg.text.trim()) pdfTexts.push(seg.text);
@@ -108,25 +141,37 @@ export function buildChapterRefContext(params: {
   };
 }
 
-const normRef = (raw: string) =>
+export const normRef = (raw: string) =>
   raw
     .trim()
     .replace(/^\[|\]$/g, '')
-    .replace(/^(?:pdf|transcript|text):/i, '')
+    .replace(/^(?:pdf|pptx|ppt|transcript|text):/i, '')
     .trim()
     .toUpperCase();
 
 function toCitation(entry: RefEntry, ctx: ChapterRefContext, isFormula: boolean): Citation {
   const seg = entry.segment;
-  const multi = entry.multiSameModality ? entry.source.name : undefined;
+  const multi = entry.multiSameModality
+    ? (entry.uniqueSourceLabel ?? entry.source.name)
+    : undefined;
   const quote = seg.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined;
   if (seg.kind === 'pdf_page') {
     const page = seg.page ?? seg.index + 1;
+    const citeKind: CitationKind = entry.source.kind === 'pptx' ? 'pptx' : 'pdf';
     const visualVerified = seg.isManualOverride
       ? true
       : ctx.vlmVerifiedPages
         ? ctx.vlmVerifiedPages.has(`${entry.source.id}:${page}`)
         : !ctx.pureTextMode;
+    const bodyCompactLen = (seg.slideBodyText ?? seg.originalText ?? seg.text).replace(
+      /\s+/g,
+      '',
+    ).length;
+    const unverifiedSparseVisualText =
+      seg.pageKind === 'text' &&
+      Boolean(seg.hasVisualContent) &&
+      !visualVerified &&
+      bodyCompactLen < 60;
     const confidence: ConfidenceLevel =
       seg.pageKind === 'scanned'
         ? visualVerified
@@ -138,10 +183,12 @@ function toCitation(entry: RefEntry, ctx: ChapterRefContext, isFormula: boolean)
             : isFormula
               ? 'low'
               : 'medium'
-          : 'high';
+          : unverifiedSparseVisualText
+            ? 'medium'
+            : 'high';
     return {
-      kind: 'pdf',
-      label: formatCitationLabel({ kind: 'pdf', page }, multi),
+      kind: citeKind,
+      label: formatCitationLabel({ kind: citeKind, page }, multi),
       sourceId: entry.source.id,
       segmentId: seg.id,
       page,

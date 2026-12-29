@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import { renderPdfPageToPng } from '../parsers/pdf-vlm.js';
 import type { LLMProvider, VLMProvider } from '../providers/types.js';
 import { UpstreamProviderError, ValidationError } from '../storage/fs-store.js';
@@ -10,7 +11,11 @@ import type {
   UsageStats,
 } from '../types/schemas.js';
 import { resolveQuestionAnswerStatus } from '../utils/diagram-utils.js';
-import type { PdfPageRenderTarget } from './question-solver.js';
+import {
+  formatVisionAttachmentSummary,
+  type PdfPageRenderTarget,
+  type VisionAttachmentDescriptor,
+} from './question-solver.js';
 
 export const TUTOR_MAX_HISTORY_ROUNDS = 6 as const;
 export const TUTOR_MAX_HISTORY_MESSAGES = TUTOR_MAX_HISTORY_ROUNDS * 2; // 12 messages (6 user + 6 assistant)
@@ -482,6 +487,7 @@ export function buildQuestionTutorPrompt(params: {
   history: QuestionTutorHistoryItem[];
   message: string;
   visionPages?: number[];
+  visionImages?: VisionAttachmentDescriptor[];
   visionFallbackNotice?: string;
   systemPromptChars?: number;
   maxInputTokens?: number;
@@ -562,15 +568,20 @@ export function buildQuestionTutorPrompt(params: {
   const lines: string[] = [];
 
   if (visionPages && visionPages.length > 0) {
+    const visionSummary = formatVisionAttachmentSummary(params.visionImages, visionPages);
     const pageDesc =
-      visionPages.length === 1
+      visionSummary?.headerDesc ??
+      (visionPages.length === 1
         ? `原书第 ${visionPages[0]} 页`
-        : `原书第 ${visionPages.join('、')} 页（共 ${visionPages.length} 张截图按页码顺序附后）`;
+        : `原书第 ${visionPages.join('、')} 页（共 ${visionPages.length} 张截图按页码顺序附后）`);
     lines.push(
       `# 单题看图追问（${pageDesc}）`,
+      ...(visionSummary && visionSummary.mappingLines.length > 0
+        ? ['【附图顺序与来源映射】', ...visionSummary.mappingLines]
+        : []),
       question.sourceNumber
-        ? `【严格聚焦】整页截图可能包含相邻题目，请仅聚焦题号「${escapeXmlData(question.sourceNumber)}」且与下方 <question_data> 题干一致的这一道题进行答疑。`
-        : '【严格聚焦】整页截图可能包含相邻题目，请仅聚焦与下方 <question_data> 题干一致的这一道题进行答疑。',
+        ? `【严格聚焦】整页截图或幻灯片插图可能包含相邻题目，请仅聚焦题号「${escapeXmlData(question.sourceNumber)}」且与下方 <question_data> 题干一致的这一道题进行答疑。`
+        : '【严格聚焦】整页截图或幻灯片插图可能包含相邻题目，请仅聚焦与下方 <question_data> 题干一致的这一道题进行答疑。',
     );
   } else {
     lines.push(`# 单题追问答疑${chapterTitle ? `（${escapeXmlData(chapterTitle)}）` : ''}`);
@@ -638,32 +649,52 @@ export async function askSingleQuestionTutor(
 
   let fallbackNotice: string | undefined;
 
+  const needsPdftoppm = pdfPages.some((t) => t.sourceKind !== 'pptx');
+
   if (wantImage) {
     if (!params.vlm) {
       fallbackNotice = '尚未配置视觉模型（VLM），已自动降级为纯文本追问。';
-    } else if (!params.hasPdftoppm && !params.renderPdfPage) {
-      fallbackNotice = '未检测到 poppler-utils（pdftoppm），已自动降级为纯文本追问。';
     } else if (pdfPages.length === 0) {
-      fallbackNotice = '本题缺少可用的原书 PDF 页面出处或原书文件，已自动降级为纯文本追问。';
+      fallbackNotice = '本题缺少可用的原书 PDF / PPTX 课件页面图像出处，已自动降级为纯文本追问。';
+    } else if (needsPdftoppm && !params.hasPdftoppm && !params.renderPdfPage) {
+      fallbackNotice = '未检测到 poppler-utils（pdftoppm），已自动降级为纯文本追问。';
     } else {
-      const renderOne = async (target: PdfPageRenderTarget): Promise<Buffer> =>
-        params.renderPdfPage
-          ? params.renderPdfPage(target.pdfPath, target.page)
-          : renderPdfPageToPng(target.pdfPath, target.page, {
-              binaryPath: params.pdftoppmPath,
-              signal: params.signal,
-            });
-
       let pngBuffers: Buffer[] | null = null;
+      const visionImages: VisionAttachmentDescriptor[] = [];
       try {
         const rendered: Buffer[] = [];
         for (const target of pdfPages) {
-          rendered.push(await renderOne(target));
+          if (target.sourceKind === 'pptx') {
+            const imgPaths = target.slideImagePaths ?? [];
+            if (imgPaths.length === 0) {
+              throw new Error(`PPTX 第 ${target.page} 页未包含可用嵌入原图`);
+            }
+            for (let i = 0; i < imgPaths.length; i++) {
+              const buf = await fs.readFile(imgPaths[i]!);
+              if (buf.length === 0) throw new Error(`PPTX 第 ${target.page} 页嵌入原图为空`);
+              rendered.push(buf);
+              visionImages.push({
+                sourceKind: 'pptx',
+                page: target.page,
+                subIndex: i + 1,
+                subTotal: imgPaths.length,
+              });
+            }
+          } else {
+            const buf = params.renderPdfPage
+              ? await params.renderPdfPage(target.pdfPath, target.page)
+              : await renderPdfPageToPng(target.pdfPath, target.page, {
+                  binaryPath: params.pdftoppmPath,
+                  signal: params.signal,
+                });
+            rendered.push(buf);
+            visionImages.push({ sourceKind: 'pdf', page: target.page });
+          }
         }
         pngBuffers = rendered;
       } catch (err) {
         if (params.signal?.aborted) throw err;
-        fallbackNotice = '原书 PDF 页面截图渲染失败，已自动降级为纯文本追问。';
+        fallbackNotice = '原书页面截图或幻灯片原图读取失败，已自动降级为纯文本追问。';
       }
 
       if (pngBuffers && pngBuffers.length > 0) {
@@ -677,6 +708,7 @@ export async function askSingleQuestionTutor(
           history: cleanHistory,
           message: cleanMessage,
           visionPages: allPageNums,
+          visionImages,
           systemPromptChars: systemPrompt.length,
           maxInputTokens: params.maxInputTokens,
         });

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { expect, test } from '@playwright/test';
 import {
   startIsolatedWebServer,
@@ -16,9 +17,156 @@ const ROOT_PKG_VERSION = (
   }
 ).version;
 
+function buildNoisyPngBuffer(width = 48, height = 48): Buffer {
+  const rows: Buffer[] = [];
+  for (let y = 0; y < height; y++) {
+    const row = Buffer.allocUnsafe(1 + width * 4);
+    row[0] = 0;
+    for (let x = 0; x < width; x++) {
+      const o = 1 + x * 4;
+      row[o] = (x * 41 + y * 17) & 0xff;
+      row[o + 1] = (x * 73 + y * 31) & 0xff;
+      row[o + 2] = (x * 19 + y * 89) & 0xff;
+      row[o + 3] = 255;
+    }
+    rows.push(row);
+  }
+  const idat = zlib.deflateSync(Buffer.concat(rows), { level: 0 });
+  const makeChunk = (type: string, data: Buffer): Buffer => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const typeBuf = Buffer.from(type, 'ascii');
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(zlib.crc32(Buffer.concat([typeBuf, data])) >>> 0, 0);
+    return Buffer.concat([len, typeBuf, data, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    makeChunk('IHDR', ihdr),
+    makeChunk('IDAT', idat),
+    makeChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function buildStoredZipBuffer(entries: Array<{ name: string; data: string | Buffer }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const dataBuf = typeof entry.data === 'string' ? Buffer.from(entry.data, 'utf8') : entry.data;
+    const crc = zlib.crc32(dataBuf) >>> 0;
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(0, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0x21, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(dataBuf.length, 18);
+    localHeader.writeUInt32LE(dataBuf.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(0, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0x21, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(dataBuf.length, 20);
+    centralHeader.writeUInt32LE(dataBuf.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    localParts.push(localHeader, nameBuf, dataBuf);
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + dataBuf.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+function buildSyntheticPptxBuffer(): Buffer {
+  const pngBytes = buildNoisyPngBuffer(48, 48);
+  return buildStoredZipBuffer([
+    {
+      name: '[Content_Types].xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`,
+    },
+    {
+      name: 'ppt/presentation.xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/><p:sldId id="258" r:id="rId3"/></p:sldIdLst></p:presentation>`,
+    },
+    {
+      name: 'ppt/_rels/presentation.xml.rels',
+      data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide3.xml"/></Relationships>`,
+    },
+    {
+      name: 'ppt/slides/slide1.xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>第一章 傅里叶变换与频谱</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:pPr><a:buChar char="•"/></a:pPr><a:r><a:t>周期信号满足狄利克雷条件即可展开为傅里叶级数。</a:t></a:r></a:p><a:p><a:pPr lvl="1"><a:buChar char="•"/></a:pPr><a:r><a:t>非周期信号频谱密度反映各频率分量幅值与相位。</a:t></a:r></a:p></p:txBody></p:sp><p:pic><p:blipFill><a:blip r:embed="rId2"/></p:blipFill></p:pic></p:spTree></p:cSld></p:sld>`,
+    },
+    {
+      name: 'ppt/slides/_rels/slide1.xml.rels',
+      data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/spectrum.png"/></Relationships>`,
+    },
+    {
+      name: 'ppt/notesSlides/notesSlide1.xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?><p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>演讲者备注：第一页重点讲解频移性质与卷积对偶关系。</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>`,
+    },
+    {
+      name: 'ppt/media/spectrum.png',
+      data: pngBytes,
+    },
+    {
+      name: 'ppt/slides/slide2.xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>常用变换对照表</a:t></a:r></a:p></p:txBody></p:sp><p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>时域信号</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>频域变换</a:t></a:r></a:p></a:txBody></a:tc></a:tr><a:tr><a:tc><a:txBody><a:p><a:r><a:t>冲激函数</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>恒等于 1</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>`,
+    },
+    {
+      name: 'ppt/slides/_rels/slide2.xml.rels',
+      data: `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide2.xml"/></Relationships>`,
+    },
+    {
+      name: 'ppt/notesSlides/notesSlide2.xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?><p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>第二页备注：考试常考冲激信号与阶跃信号变换对。</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>`,
+    },
+    {
+      name: 'ppt/slides/slide3.xml',
+      data: `<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>第三页 奈奎斯特采样定理</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>采样角频率大于最高频率两倍时可利用理想低通滤波器无失真重建连续信号。</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
+    },
+  ]);
+}
+
 let server: IsolatedServerHandle;
 
-test.describe('TraceNote v0.6.2 Local Mode E2E Regression', () => {
+test.describe('TraceNote v0.7.0 Local Mode E2E Regression', () => {
   test.beforeAll(async () => {
     server = await startIsolatedWebServer({
       preferredPort: 3100,
@@ -354,7 +502,7 @@ test.describe('TraceNote v0.6.2 Local Mode E2E Regression', () => {
     errors.assertNoErrors();
   });
 
-  test('e) Settings v0.6.2 & Check Update button + Export Share Bundle modal privacy defaults', async ({
+  test('e) Settings v0.7.0 & Check Update button + Export Share Bundle modal privacy defaults', async ({
     page,
   }) => {
     const errors = attachErrorGuard(page);
@@ -364,7 +512,7 @@ test.describe('TraceNote v0.6.2 Local Mode E2E Regression', () => {
     const versionSection = page.getByTestId('version-update-section');
     await expect(versionSection).toBeVisible();
     await expect(versionSection).toContainText(`v${ROOT_PKG_VERSION}`);
-    await expect(versionSection).toContainText('v0.6.2');
+    await expect(versionSection).toContainText('v0.7.0');
     await expect(page.getByTestId('fetch-llm-models-btn')).toBeVisible();
     const checkUpdateBtn = page.getByTestId('check-update-btn');
     await expect(checkUpdateBtn).toBeVisible();
@@ -859,6 +1007,345 @@ test.describe('TraceNote v0.6.2 Local Mode E2E Regression', () => {
     const todayCount = Number(await todayCell.getAttribute('data-count'));
     expect(todayCount).toBeGreaterThanOrEqual(1);
     await expect(page.getByTestId('home-kpi-streak')).toContainText('1 天');
+
+    errors.assertNoErrors();
+  });
+
+  test('h) v0.7.0 Phase 1B: PDF edge page-turn & page-jump input, PPTX import (.ppt guard) & SlidePane (ppt:pN jump + Lightbox + speaker notes), Quiz focus mode + keyboard shortcuts + mistake tags, Model Profiles, and Home demo dismiss/restore + pin/archive', async ({
+    page,
+    request,
+  }) => {
+    const errors = attachErrorGuard(page);
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // -------------------------------------------------------------------------
+    // 1. PDF Reader Upgrades: floating edge prev/next buttons (zero canvas overlap in light & dark) + click-to-jump page input + Escape cancel
+    // -------------------------------------------------------------------------
+    await page.goto(`${server.url}/courses/${DEMO_COURSE_ID}`, { waitUntil: 'networkidle' });
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.1 / 6');
+    const pdfCanvas = page.locator('canvas.pdf-canvas');
+    await expect(pdfCanvas).toBeVisible();
+    await expect
+      .poll(async () => pdfCanvas.evaluate((c: HTMLCanvasElement) => c.width > 0 && c.height > 0))
+      .toBe(true);
+
+    // Verify floating edge buttons exist and NEVER overlap/obstruct the rendered PDF canvas at 1280x800 (light & dark)
+    const assertEdgeButtonsClearCanvas = async (themeLabel: string) => {
+      const layout = await page.evaluate(() => {
+        const canvas = document.querySelector('canvas.pdf-canvas') as HTMLElement | null;
+        const prev = document.querySelector(
+          '[data-testid="pdf-edge-prev-btn"]',
+        ) as HTMLElement | null;
+        const next = document.querySelector(
+          '[data-testid="pdf-edge-next-btn"]',
+        ) as HTMLElement | null;
+        if (!canvas || !prev || !next) return null;
+        const cr = canvas.getBoundingClientRect();
+        const pr = prev.getBoundingClientRect();
+        const nr = next.getBoundingClientRect();
+        return {
+          docScrollWidth: document.documentElement.scrollWidth,
+          prevClear: pr.right <= cr.left + 1,
+          nextClear: nr.left >= cr.right - 1,
+          prevInViewport: pr.left >= 0 && pr.right <= 1280,
+          nextInViewport: nr.left >= 0 && nr.right <= 1280,
+        };
+      });
+      expect(layout, `${themeLabel}: missing reader elements`).not.toBeNull();
+      expect(layout!.docScrollWidth, `${themeLabel}: horizontal overflow`).toBeLessThanOrEqual(
+        1280,
+      );
+      expect(layout!.prevClear, `${themeLabel}: prev overlaps canvas`).toBe(true);
+      expect(layout!.nextClear, `${themeLabel}: next overlaps canvas`).toBe(true);
+      expect(layout!.prevInViewport, `${themeLabel}: prev clipped`).toBe(true);
+      expect(layout!.nextInViewport, `${themeLabel}: next clipped`).toBe(true);
+    };
+
+    await assertEdgeButtonsClearCanvas('light');
+    await page.getByRole('button', { name: '切换亮暗主题' }).click();
+    await assertEdgeButtonsClearCanvas('dark');
+    await page.getByRole('button', { name: '切换亮暗主题' }).click();
+
+    // Edge prev is disabled on p.1; clicking pdf-edge-next-btn advances to p.2
+    await expect(page.getByTestId('pdf-edge-prev-btn')).toBeDisabled();
+    await page.getByTestId('pdf-edge-next-btn').click();
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.2 / 6');
+    await expect(page.getByTestId('pdf-edge-prev-btn')).toBeEnabled();
+
+    // Click page indicator -> switches to numeric input -> type 4 + Enter -> jumps directly to p.4
+    await page.getByTestId('pdf-page-indicator').click();
+    const jumpInput = page.getByTestId('pdf-page-jump-input');
+    await expect(jumpInput).toBeVisible();
+    await jumpInput.fill('4');
+    await jumpInput.press('Enter');
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.4 / 6');
+
+    // Escape cancels page input without changing page
+    await page.getByTestId('pdf-page-indicator').click();
+    await page.getByTestId('pdf-page-jump-input').fill('2');
+    await page.getByTestId('pdf-page-jump-input').press('Escape');
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.4 / 6');
+
+    // Reader container focused keyboard ArrowLeft -> p.3, while TOC search input is never hijacked
+    await page.getByTestId('pdf-reader-viewport').focus();
+    await page.keyboard.press('ArrowLeft');
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.3 / 6');
+    await page.getByTestId('toc-search-input').focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.3 / 6');
+
+    // -------------------------------------------------------------------------
+    // 2. Native .pptx Import (.ppt guard) & Left SlidePane Reader (title, table, MediaLightbox, speaker notes, ppt:pN jump + highlight)
+    // -------------------------------------------------------------------------
+    await page.goto(`${server.url}/import`, { waitUntil: 'networkidle' });
+    const fileInput = page.getByTestId('import-file-input');
+    await expect(fileInput).toHaveAttribute('accept', /\.pptx/);
+    await expect(page.locator('label[for="course-files"]')).toContainText('PDF / PPTX / 逐字稿');
+
+    // Mis-selecting legacy .ppt immediately displays clear guidance to save as .pptx or .pdf
+    await fileInput.setInputFiles({
+      name: 'old-2003-slides.ppt',
+      mimeType: 'application/vnd.ms-powerpoint',
+      buffer: Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+    });
+    await expect(page.getByTestId('legacy-ppt-warning')).toBeVisible();
+    await expect(page.getByTestId('legacy-ppt-warning')).toContainText('.pptx');
+
+    // Upload real synthetic 3-slide .pptx deck, run offline mock build, and inspect SlidePane
+    const pptxTitle = '信号与系统：原生PPTX课件精读测试课';
+    await page.locator('#course-title').fill(pptxTitle);
+    await fileInput.setInputFiles({
+      name: 'signals-v07.pptx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      buffer: buildSyntheticPptxBuffer(),
+    });
+    await expect(page.getByTestId('legacy-ppt-warning')).toHaveCount(0);
+    await page.getByTestId('import-submit-btn').click();
+
+    const startFullMockBtn = page.getByRole('button', { name: /全课构建/ });
+    await expect(startFullMockBtn).toBeVisible();
+    await startFullMockBtn.click();
+
+    const enterCourseBtn = page.getByRole('link', { name: '进入课程' });
+    await expect(
+      page.getByTestId('job-monitor').locator('.tag-green', { hasText: '已完成' }),
+    ).toBeVisible({ timeout: 20_000 });
+    await enterCourseBtn.click();
+    await expect(page).toHaveURL(/\/courses\/crs_/);
+
+    // SlidePane renders Slide 1 with title, bullet list, embedded figure -> MediaLightbox, and independent speaker notes
+    const slideCard = page.getByTestId('slide-card');
+    await expect(slideCard).toBeVisible();
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.1 / 3');
+    await expect(page.getByTestId('slide-card-title')).toContainText('傅里叶变换与频谱');
+    await expect(page.getByTestId('slide-speaker-notes')).toContainText('演讲者备注');
+    await expect(page.getByTestId('slide-speaker-notes')).toContainText('频移性质与卷积对偶关系');
+
+    // Click embedded PPTX slide image -> opens MediaLightbox cleanly
+    const slideImgBtn = page.getByTestId('slide-image-zoom-btn').first();
+    await expect(slideImgBtn).toBeVisible();
+    await slideImgBtn.click();
+    const slideLightbox = page.getByTestId('media-lightbox');
+    await expect(slideLightbox).toBeVisible();
+    await slideLightbox.getByTestId('lightbox-close-btn').click();
+    await expect(slideLightbox).toBeHidden();
+
+    // Flip to Slide 2 via floating edge button -> verify Markdown table rendered as structured HTML table
+    await page.getByTestId('pdf-edge-next-btn').click();
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.2 / 3');
+    await expect(page.getByTestId('slide-table')).toBeVisible();
+    await expect(page.getByTestId('slide-table')).toContainText('冲激函数');
+
+    // Return to Slide 1, then click a `ppt:p*` citation badge in right Notes pane -> jumps & highlights SlidePane!
+    await page.getByTestId('pdf-edge-prev-btn').click();
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.1 / 3');
+    const pptCiteBadge = page
+      .locator('.notes-sheet button.cite-chip', { hasText: /ppt:p[23]/ })
+      .first();
+    if ((await pptCiteBadge.count()) > 0) {
+      const badgeLabel = (await pptCiteBadge.textContent())?.trim() ?? '';
+      const targetSlideNum = Number(/ppt:p(\d+)/.exec(badgeLabel)?.[1] ?? 2);
+      await pptCiteBadge.click();
+      await expect(page.getByTestId('pdf-page-indicator')).toHaveText(`p.${targetSlideNum} / 3`);
+      await expect(page.getByTestId('slide-card')).toHaveAttribute('data-highlighted', 'true');
+      await expect(page.getByTestId('pdf-jump-notice')).toContainText(
+        `已定位至幻灯片第 ${targetSlideNum} 页`,
+      );
+    } else {
+      const anyPptBadge = page
+        .locator('.notes-sheet button.cite-chip', { hasText: 'ppt:p1' })
+        .first();
+      await expect(anyPptBadge).toBeVisible();
+      await page.getByTestId('pdf-edge-next-btn').click();
+      await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.2 / 3');
+      await anyPptBadge.click();
+      await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.1 / 3');
+      await expect(page.getByTestId('slide-card')).toHaveAttribute('data-highlighted', 'true');
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Quiz Focus Single-Question Mode + Keyboard Shortcuts (Space, 3, ArrowRight) + Input Guard + Mistake Reason Filter
+    // -------------------------------------------------------------------------
+    await page.goto(`${server.url}/courses/${DEMO_COURSE_ID}?tab=quiz`, {
+      waitUntil: 'networkidle',
+    });
+    const totalDemoQuizCount = await page.getByTestId('quiz-question-card').count();
+    expect(totalDemoQuizCount).toBeGreaterThanOrEqual(2);
+
+    // Switch to Focus Single-Question Mode
+    await page.getByTestId('quiz-view-mode-focus').click();
+    await expect(page.getByTestId('quiz-question-card')).toHaveCount(1);
+    await expect(page.getByTestId('quiz-focus-progress')).toHaveText(
+      `第 1 / ${totalDemoQuizCount} 题`,
+    );
+    await expect(page.getByTestId('quiz-focus-shortcut-hint')).toBeVisible();
+
+    const focusCard = page.getByTestId('quiz-question-card').first();
+    await expect(focusCard.locator('.quiz-answer-sheet')).toHaveCount(0);
+
+    // Press Space -> reveals answer sheet
+    await page.keyboard.press('Space');
+    await expect(focusCard.locator('.quiz-answer-sheet')).toBeVisible();
+
+    // Press 3 -> marks as 不会 (wrong) & reveals 5 mistake-reason capsules
+    await page.keyboard.press('3');
+    await expect(focusCard.getByTestId('quiz-mastery-btn-wrong')).toHaveClass(/is-wrong/);
+    const mistakeTagsRow = focusCard.getByTestId('quiz-mistake-tags');
+    await expect(mistakeTagsRow).toBeVisible();
+    for (const label of ['概念不清', '公式记错', '计算粗心', '不会画图', '思路卡壳']) {
+      await expect(mistakeTagsRow).toContainText(label);
+    }
+
+    // Select mistake tag `公式记错` -> persists active state & header badge
+    const formulaTagBtn = focusCard.getByTestId('quiz-mistake-tag-formula');
+    await formulaTagBtn.click();
+    await expect(formulaTagBtn).toHaveClass(/active/);
+    await expect(focusCard.getByTestId('quiz-card-mistake-badge')).toHaveText('公式记错');
+
+    // Press ArrowRight -> moves to question 2
+    await page.keyboard.press('ArrowRight');
+    await expect(page.getByTestId('quiz-focus-progress')).toHaveText(
+      `第 2 / ${totalDemoQuizCount} 题`,
+    );
+
+    // Guard check: typing `1` inside quiz search input MUST NOT trigger mastery shortcut on Q2!
+    const quizSearchInput = page.getByTestId('quiz-search-input');
+    await quizSearchInput.focus();
+    await page.keyboard.type('1');
+    await expect(page.getByTestId('quiz-filter-mastered').locator('.seg-count')).toHaveText('0');
+    await quizSearchInput.fill('');
+    await quizSearchInput.blur();
+
+    // Filter by mistake tag `公式记错` -> isolates the 1 tagged wrong question
+    const mistakeFilterBar = page.getByTestId('quiz-mistake-filter-bar');
+    await expect(mistakeFilterBar).toBeVisible();
+    await mistakeFilterBar.getByTestId('quiz-mistake-filter-formula').click();
+    await expect(page.getByTestId('quiz-focus-progress')).toHaveText('第 1 / 1 题');
+    await expect(page.getByTestId('quiz-card-mistake-badge')).toHaveText('公式记错');
+
+    // Switch back to List mode & verify filter still shows 1 card
+    await page.getByTestId('quiz-view-mode-list').click();
+    await expect(page.getByTestId('quiz-question-card')).toHaveCount(1);
+
+    // -------------------------------------------------------------------------
+    // 4. Settings Multi-Model Profiles: create 2 profiles, verify key masking & persistence, switch active profile
+    // -------------------------------------------------------------------------
+    await page.goto(`${server.url}/settings`, { waitUntil: 'networkidle' });
+    await expect(page.getByTestId('model-profiles-bar')).toBeVisible();
+
+    // Profile 1: 主力 DeepSeek
+    await page.locator('#llm-key').fill('sk-e2e-deepseek-secret-1111');
+    await page.getByTestId('profile-save-as-btn').click();
+    await page.getByTestId('profile-name-input').fill('主力 DeepSeek');
+    await page.getByTestId('profile-save-confirm-btn').click();
+    await expect(page.getByTestId('model-profile-chip')).toHaveCount(1);
+    await expect(page.locator('#llm-key')).toHaveValue(/\*+/);
+    await expect(page.locator('#llm-key')).not.toHaveValue(/secret-1111/);
+
+    // Profile 2: 备用 OpenAI
+    await page.getByRole('button', { name: 'OpenAI' }).click();
+    await page.locator('#llm-key').fill('sk-e2e-openai-secret-2222');
+    await page.getByTestId('profile-save-as-btn').click();
+    await page.getByTestId('profile-name-input').fill('备用 OpenAI');
+    await page.getByTestId('profile-save-confirm-btn').click();
+    await expect(page.getByTestId('model-profile-chip')).toHaveCount(2);
+    await expect(page.locator('#llm-model')).toHaveValue('gpt-4o-mini');
+    await expect(page.locator('#llm-key')).toHaveValue(/\*+/);
+    await expect(page.locator('#llm-key')).not.toHaveValue(/secret-2222/);
+
+    // Switch back to Profile 1 (`主力 DeepSeek`) -> activates deepseek-chat immediately
+    await page.getByTestId('model-profile-chip').filter({ hasText: '主力 DeepSeek' }).click();
+    await expect(page.locator('#llm-model')).toHaveValue('deepseek-chat');
+    await expect(page.locator('.stat-strip')).toContainText('deepseek-chat');
+
+    // Reload /settings -> both profiles & masked keys persist cleanly
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect(page.getByTestId('model-profile-chip')).toHaveCount(2);
+    await expect(page.locator('#llm-model')).toHaveValue('deepseek-chat');
+    await expect(page.locator('#llm-key')).toHaveValue(/\*+/);
+
+    const maskedApiRes = await request.get(`${server.url}/api/config`);
+    const maskedJsonText = await maskedApiRes.text();
+    expect(maskedJsonText).not.toContain('secret-1111');
+    expect(maskedJsonText).not.toContain('secret-2222');
+
+    // -------------------------------------------------------------------------
+    // 5. Home Pin / Category / Archive Collapse + Dismiss Demo Course (survives reload) -> Restore in Settings
+    // -------------------------------------------------------------------------
+    await page.goto(server.url, { waitUntil: 'networkidle' });
+
+    // Pin synthetic workbook course & add a short category tag -> moves to index 0 with 置顶 badge
+    const workbookCard = page
+      .getByTestId('course-card')
+      .filter({ hasText: SYNTHETIC_WORKBOOK_TITLE });
+    await expect(workbookCard).toBeVisible();
+    await workbookCard.getByTestId('home-pin-course-btn').click();
+    await expect(workbookCard.getByTestId('course-pinned-badge')).toHaveText('置顶');
+    await expect(page.getByTestId('course-card').first()).toContainText(SYNTHETIC_WORKBOOK_TITLE);
+
+    await workbookCard.getByTestId('home-category-course-btn').click();
+    await workbookCard.getByTestId('home-category-input').fill('高数核心');
+    await workbookCard.getByTestId('home-category-save-btn').click();
+    await expect(workbookCard.getByTestId('course-category-badge')).toHaveText('高数核心');
+
+    // Archive PPTX course -> collapses by default behind `显示已归档 (1)` toggle
+    const pptxCard = page.getByTestId('course-card').filter({ hasText: pptxTitle });
+    await expect(pptxCard).toBeVisible();
+    await pptxCard.getByTestId('home-archive-course-btn').click();
+    await expect(pptxCard).toHaveCount(0);
+    const toggleArchivedBtn = page.getByTestId('toggle-archived-courses-btn');
+    await expect(toggleArchivedBtn).toContainText('显示已归档 (1)');
+
+    // Expand archived courses -> PPTX card reappears with 已归档 badge -> unarchive restores it
+    await toggleArchivedBtn.click();
+    await expect(pptxCard).toBeVisible();
+    await expect(pptxCard.getByTestId('course-archived-badge')).toHaveText('已归档');
+    await pptxCard.getByTestId('home-archive-course-btn').click();
+    await expect(page.getByTestId('toggle-archived-courses-btn')).toHaveCount(0);
+
+    // Dismiss built-in demo course -> disappears immediately & does NOT resurrect on reload
+    await expect(page.getByRole('link', { name: DEMO_COURSE_TITLE })).toBeVisible();
+    await page.getByTestId('dismiss-demo-course-btn').click();
+    await page.getByTestId('confirm-dismiss-demo-course-btn').click();
+    await expect(page.getByRole('link', { name: DEMO_COURSE_TITLE })).toHaveCount(0);
+
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect(page.getByRole('link', { name: DEMO_COURSE_TITLE })).toHaveCount(0);
+
+    // Go to Settings -> `恢复内置示例课` button is visible -> click to restore -> confirm back on Home!
+    await page.goto(`${server.url}/settings`, { waitUntil: 'networkidle' });
+    const restoreDemoBtn = page.getByTestId('restore-demo-course-btn');
+    await expect(restoreDemoBtn).toBeVisible();
+    await restoreDemoBtn.click();
+    await expect(restoreDemoBtn).toHaveCount(0);
+
+    await page.goto(server.url, { waitUntil: 'networkidle' });
+    await expect(page.getByRole('link', { name: DEMO_COURSE_TITLE })).toBeVisible();
+
+    // Clean up temporary profiles config so subsequent suite checks stay in clean unconfigured state
+    await request.put(`${server.url}/api/config`, {
+      data: { llm: null, vlm: null, profiles: [], activeProfileId: null },
+    });
 
     errors.assertNoErrors();
   });

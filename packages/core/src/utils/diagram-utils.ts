@@ -759,6 +759,8 @@ export function detectFigureQuestion(q: Pick<Question, 'stem' | 'citations'>): {
 } {
   const hasFigure = ALL_DISCIPLINE_FIGURE_RE.test(q.stem);
   const pdfCitation =
-    q.citations.find((c) => c.kind === 'pdf' && typeof c.page === 'number') ?? null;
+    q.citations.find(
+      (c) => (c.kind === 'pdf' || c.kind === 'pptx') && typeof c.page === 'number',
+    ) ?? null;
   return { hasFigure, pdfCitation };
 }

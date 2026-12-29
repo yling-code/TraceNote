@@ -7,9 +7,11 @@ import {
   APP_VERSION,
   PROVIDER_PRESETS,
   TRACENOTE_RELEASES_URL,
+  isMaskedApiKey,
   type AppConfig,
   type AppRuntimeMode,
   type Capabilities,
+  type ModelProfile,
   type ProviderConfig,
   type ProviderPreset,
   type UpdateCheckResult,
@@ -114,6 +116,18 @@ export function SettingsClient({
     initialConfig.vlm && initialConfig.vlm !== 'same' ? initialConfig.vlm : presetToCfg('qwen'),
   );
   const [pdftoppmPath, setPdftoppmPath] = useState(initialConfig.pdftoppmPath ?? '');
+  const [profiles, setProfiles] = useState<ModelProfile[]>(() => initialConfig.profiles ?? []);
+  const [activeProfileId, setActiveProfileId] = useState<string | undefined>(
+    () => initialConfig.activeProfileId,
+  );
+  const [demoDismissed, setDemoDismissed] = useState<boolean>(() =>
+    Boolean(initialConfig.demoDismissed),
+  );
+  const [restoringDemo, setRestoringDemo] = useState(false);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [creatingProfile, setCreatingProfile] = useState(false);
+  const [newProfileName, setNewProfileName] = useState('');
+  const [confirmDeleteProfile, setConfirmDeleteProfile] = useState(false);
   const [caps, setCaps] = useState<Capabilities>(initialCapabilities);
   const [saving, setSaving] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -236,6 +250,7 @@ export function SettingsClient({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           target,
+          ...(activeProfileId ? { profileId: activeProfileId } : {}),
           draft: {
             baseUrl: draftCfg.baseUrl,
             apiKey: draftCfg.apiKey,
@@ -452,12 +467,16 @@ export function SettingsClient({
   };
 
   const applyPreset = (p: ProviderPreset) => {
+    if (profileBusy || saving) return;
     clearModelList('llm');
     clearModelList('vlm');
     setLlmTestResult(null);
     if (vlmMode === 'same') setVlmTestResult(null);
     if (p in PROVIDER_PRESETS) {
-      const next = presetToCfg(p as keyof typeof PROVIDER_PRESETS, llm.apiKey);
+      const targetPreset = PROVIDER_PRESETS[p as keyof typeof PROVIDER_PRESETS];
+      const nextKey =
+        isMaskedApiKey(llm.apiKey) && targetPreset.baseUrl !== llm.baseUrl ? '' : llm.apiKey;
+      const next = presetToCfg(p as keyof typeof PROVIDER_PRESETS, nextKey);
       setLlm(next);
       if (next.supportsVision && vlmMode === 'none') setVlmMode('same');
     } else {
@@ -482,6 +501,7 @@ export function SettingsClient({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           target,
+          ...(activeProfileId ? { profileId: activeProfileId } : {}),
           draft: draftCfg,
         }),
       });
@@ -512,9 +532,178 @@ export function SettingsClient({
     }
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
+  const buildDraftLlmPayload = (): ProviderConfig | null => (llm.apiKey.trim() ? llm : null);
+
+  const buildDraftVlmPayload = (): ProviderConfig | 'same' | null =>
+    vlmMode === 'none'
+      ? null
+      : vlmMode === 'same'
+        ? 'same'
+        : vlm.apiKey.trim()
+          ? { ...vlm, concurrency: llm.concurrency }
+          : null;
+
+  const syncFromConfigResponse = (cfg?: AppConfig, nextCaps?: Capabilities) => {
+    clearModelList('llm');
+    clearModelList('vlm');
+    setLlmTestResult(null);
+    setVlmTestResult(null);
+    if (cfg) {
+      setProfiles(cfg.profiles ?? []);
+      setActiveProfileId(cfg.activeProfileId);
+      setLlm(cfg.llm ?? presetToCfg('deepseek'));
+      const nextMode: VlmMode = cfg.vlm === 'same' ? 'same' : cfg.vlm ? 'separate' : 'none';
+      setVlmMode(nextMode);
+      if (cfg.vlm && cfg.vlm !== 'same') {
+        setVlm(cfg.vlm);
+      } else if (cfg.vlm === null) {
+        setVlm(presetToCfg('qwen'));
+      }
+      setPdftoppmPath(cfg.pdftoppmPath ?? '');
+      if (cfg.demoDismissed !== undefined) {
+        setDemoDismissed(Boolean(cfg.demoDismissed));
+      }
+    }
+    if (nextCaps) {
+      setCaps(nextCaps);
+    }
+  };
+
+  const activeProfile = profiles.find((p) => p.id === activeProfileId) ?? null;
+
+  const handleSelectProfile = async (profileId: string) => {
+    if (readOnlyDemo || serverStopped || profileBusy || saving) return;
+    setConfirmDeleteProfile(false);
+    setCreatingProfile(false);
+    if (profileId === activeProfileId) return;
+    setProfileBusy(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const res = await fetch('/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ activeProfileId: profileId }),
+      });
+      const d = (await res.json()) as {
+        config?: AppConfig;
+        capabilities?: Capabilities;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(d.error || '切换模型方案失败');
+      syncFromConfigResponse(d.config, d.capabilities);
+      const targetName =
+        (d.config?.profiles ?? profiles).find((p) => p.id === profileId)?.name ?? profileId;
+      router.refresh();
+      setNotice(`已切换并激活模型配置方案「${targetName}」。`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleSaveAsNewProfile = async () => {
+    if (readOnlyDemo || serverStopped || profileBusy || saving) return;
+    setNotice(null);
+    const trimmedName = newProfileName.trim();
+    if (!trimmedName) {
+      setError('请输入新配置方案的名称（1–40 字）。');
+      return;
+    }
+    if (profiles.length >= 20) {
+      setError('最多支持保存 20 套模型配置方案，请先删除不再使用的旧方案。');
+      return;
+    }
+    if (isMaskedApiKey(llm.apiKey) || (vlmMode === 'separate' && isMaskedApiKey(vlm.apiKey))) {
+      setError(
+        '新建方案出于密钥安全隔离保护，请重新填写新方案的 API Key（不可直接复制已脱敏的 **** 密钥）。',
+      );
+      return;
+    }
+
+    setProfileBusy(true);
+    setError(null);
+    try {
+      const newProfile: ModelProfile = {
+        id: `prof_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        name: trimmedName,
+        llm: buildDraftLlmPayload(),
+        vlm: buildDraftVlmPayload(),
+        updatedAt: new Date().toISOString(),
+      };
+      const res = await fetch('/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          profiles: [...profiles, newProfile],
+          activeProfileId: newProfile.id,
+          pdftoppmPath: pdftoppmPath.trim(),
+        }),
+      });
+      const d = (await res.json()) as {
+        config?: AppConfig;
+        capabilities?: Capabilities;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(d.error || '另存为模型方案失败');
+      syncFromConfigResponse(d.config, d.capabilities);
+      setCreatingProfile(false);
+      setNewProfileName('');
+      router.refresh();
+      setNotice(`已另存并激活配置方案「${trimmedName}」（密钥已安全脱敏保存）。`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleUpdateActiveProfile = async () => {
+    if (readOnlyDemo || serverStopped || !activeProfile || profileBusy || saving) return;
+    setProfileBusy(true);
+    setConfirmDeleteProfile(false);
+    setNotice(null);
+    setError(null);
+    try {
+      const updatedEntry: ModelProfile = {
+        ...activeProfile,
+        llm: buildDraftLlmPayload(),
+        vlm: buildDraftVlmPayload(),
+        updatedAt: new Date().toISOString(),
+      };
+      const nextProfiles = profiles.map((p) => (p.id === activeProfile.id ? updatedEntry : p));
+      const res = await fetch('/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          profiles: nextProfiles,
+          activeProfileId: activeProfile.id,
+          pdftoppmPath: pdftoppmPath.trim(),
+        }),
+      });
+      const d = (await res.json()) as {
+        config?: AppConfig;
+        capabilities?: Capabilities;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(d.error || '更新当前方案失败');
+      syncFromConfigResponse(d.config, d.capabilities);
+      router.refresh();
+      setNotice(`已更新当前配置方案「${activeProfile.name}」。`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleDeleteActiveProfile = async () => {
+    if (readOnlyDemo || serverStopped || !activeProfile || profileBusy || saving) return;
+    const deletedName = activeProfile.name;
+    const remaining = profiles.filter((p) => p.id !== activeProfile.id);
+    const nextActive = remaining[0]?.id ?? null;
+    setProfileBusy(true);
     setNotice(null);
     setError(null);
     try {
@@ -522,15 +711,90 @@ export function SettingsClient({
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          llm: llm.apiKey.trim() ? llm : null,
-          vlm:
-            vlmMode === 'none'
-              ? null
-              : vlmMode === 'same'
-                ? 'same'
-                : { ...vlm, concurrency: llm.concurrency },
-          pdftoppmPath: pdftoppmPath.trim(),
-        } satisfies Partial<AppConfig>),
+          profiles: remaining,
+          activeProfileId: nextActive,
+          ...(remaining.length === 0 ? { llm: null, vlm: null } : {}),
+        }),
+      });
+      const d = (await res.json()) as {
+        config?: AppConfig;
+        capabilities?: Capabilities;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(d.error || '删除方案失败');
+      syncFromConfigResponse(d.config, d.capabilities);
+      setConfirmDeleteProfile(false);
+      router.refresh();
+      setNotice(
+        remaining[0]
+          ? `已删除方案「${deletedName}」，并切换至「${remaining[0].name}」。`
+          : `已删除方案「${deletedName}」。`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleRestoreDemoCourse = async () => {
+    if (readOnlyDemo || serverStopped || restoringDemo) return;
+    setRestoringDemo(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const res = await fetch('/api/courses/demo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'restore' }),
+      });
+      const d = (await res.json().catch(() => ({}))) as {
+        restored?: boolean;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(d.error || '恢复内置示例课失败');
+      setDemoDismissed(false);
+      router.refresh();
+      setNotice('内置示例课已恢复，返回课程工作台即可直接体验。');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRestoringDemo(false);
+    }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setNotice(null);
+    setError(null);
+    try {
+      const nextLlm = buildDraftLlmPayload();
+      const nextVlm = buildDraftVlmPayload();
+      const patchBody: Partial<AppConfig> = activeProfile
+        ? {
+            profiles: profiles.map((p) =>
+              p.id === activeProfile.id
+                ? {
+                    ...p,
+                    llm: nextLlm,
+                    vlm: nextVlm,
+                    updatedAt: new Date().toISOString(),
+                  }
+                : p,
+            ),
+            activeProfileId: activeProfile.id,
+            pdftoppmPath: pdftoppmPath.trim(),
+          }
+        : {
+            llm: nextLlm,
+            vlm: nextVlm,
+            pdftoppmPath: pdftoppmPath.trim(),
+          };
+      const res = await fetch('/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patchBody),
       });
       const d = (await res.json()) as {
         config?: AppConfig;
@@ -538,12 +802,13 @@ export function SettingsClient({
         error?: string;
       };
       if (!res.ok) throw new Error(d.error || '保存失败');
-      if (d.config?.llm) setLlm(d.config.llm);
-      if (d.config?.vlm && d.config.vlm !== 'same') setVlm(d.config.vlm);
-      setPdftoppmPath(d.config?.pdftoppmPath ?? '');
-      if (d.capabilities) setCaps(d.capabilities);
+      syncFromConfigResponse(d.config, d.capabilities);
       router.refresh();
-      setNotice('配置已保存至本地 data/config.json（密钥已脱敏）。');
+      setNotice(
+        activeProfile
+          ? `配置方案「${activeProfile.name}」已保存至本地 data/config.json（密钥已脱敏）。`
+          : '配置已保存至本地 data/config.json（密钥已脱敏）。',
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -621,6 +886,171 @@ export function SettingsClient({
       {error && <div className="notice-strip notice-danger">{error}</div>}
 
       <form onSubmit={handleSave} className="surface-sheet stack" style={{ gap: 18 }}>
+        {!readOnlyDemo && (
+          <div className="profiles-bar stack" style={{ gap: 10 }} data-testid="model-profiles-bar">
+            <div className="row-between" style={{ gap: 10 }}>
+              <div className="row" style={{ gap: 8, minWidth: 0 }}>
+                <strong style={{ fontSize: 13.5 }}>模型配置方案</strong>
+                {profiles.length > 0 ? (
+                  <div
+                    className="row"
+                    style={{ gap: 6 }}
+                    role="group"
+                    aria-label="已保存模型配置方案"
+                  >
+                    {profiles.map((prof) => {
+                      const isActive = prof.id === activeProfileId;
+                      return (
+                        <button
+                          key={prof.id}
+                          type="button"
+                          className={`filter-chip${isActive ? ' active' : ''}`}
+                          style={{ height: 27, padding: '0 10px', fontSize: 12.5 }}
+                          disabled={profileBusy || saving || serverStopped}
+                          aria-pressed={isActive}
+                          title={prof.llm?.model ? `${prof.name} · ${prof.llm.model}` : prof.name}
+                          onClick={() => void handleSelectProfile(prof.id)}
+                          data-testid="model-profile-chip"
+                          data-profile-id={prof.id}
+                        >
+                          <span>{prof.name}</span>
+                          {prof.llm?.model && (
+                            <span className="mono muted" style={{ fontSize: 11 }}>
+                              {prof.llm.model}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <span className="muted" style={{ fontSize: 12.5 }}>
+                    支持保存多套主力 / 备用模型密钥方案，一键无损切换
+                  </span>
+                )}
+              </div>
+
+              <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ height: 27, padding: '0 10px', fontSize: 12 }}
+                  disabled={profileBusy || saving || serverStopped}
+                  onClick={() => {
+                    setConfirmDeleteProfile(false);
+                    setCreatingProfile((prev) => {
+                      if (!prev && !newProfileName.trim()) {
+                        setNewProfileName(`${PRESET_LABEL[llm.preset]} (${llm.model})`);
+                      }
+                      return !prev;
+                    });
+                  }}
+                  data-testid="profile-save-as-btn"
+                >
+                  另存为方案
+                </button>
+                {activeProfile && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ height: 27, padding: '0 10px', fontSize: 12 }}
+                      disabled={profileBusy || saving || serverStopped}
+                      onClick={() => void handleUpdateActiveProfile()}
+                      data-testid="profile-update-btn"
+                    >
+                      更新当前方案
+                    </button>
+                    {confirmDeleteProfile ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          style={{ height: 27, padding: '0 9px', fontSize: 12 }}
+                          disabled={profileBusy || saving || serverStopped}
+                          onClick={() => void handleDeleteActiveProfile()}
+                          data-testid="profile-delete-confirm-btn"
+                        >
+                          确认删除
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          style={{ height: 27, padding: '0 7px', fontSize: 12 }}
+                          disabled={profileBusy}
+                          onClick={() => setConfirmDeleteProfile(false)}
+                        >
+                          取消
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger-ghost"
+                        style={{ height: 27, padding: '0 9px', fontSize: 12 }}
+                        disabled={profileBusy || saving || serverStopped}
+                        onClick={() => setConfirmDeleteProfile(true)}
+                        data-testid="profile-delete-btn"
+                      >
+                        删除方案
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+
+            {creatingProfile && (
+              <div
+                className="row"
+                style={{ gap: 8, flexWrap: 'nowrap' }}
+                data-testid="profile-create-row"
+              >
+                <input
+                  type="text"
+                  className="input"
+                  style={{ height: 30, fontSize: 13, maxWidth: 280 }}
+                  maxLength={40}
+                  autoFocus
+                  placeholder="输入方案名称（如：主力 DeepSeek）"
+                  aria-label="新配置方案名称"
+                  value={newProfileName}
+                  onChange={(e) => setNewProfileName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleSaveAsNewProfile();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setCreatingProfile(false);
+                    }
+                  }}
+                  data-testid="profile-name-input"
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  style={{ height: 30, padding: '0 12px', fontSize: 12.5 }}
+                  disabled={profileBusy || !newProfileName.trim()}
+                  onClick={() => void handleSaveAsNewProfile()}
+                  data-testid="profile-save-confirm-btn"
+                >
+                  {profileBusy ? '保存中…' : '保存新方案'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{ height: 30, padding: '0 8px', fontSize: 12.5 }}
+                  disabled={profileBusy}
+                  onClick={() => setCreatingProfile(false)}
+                >
+                  取消
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="row-between">
           <div className="row" style={{ gap: 8 }}>
             <strong style={{ fontSize: 15 }}>文本生成模型</strong>
@@ -643,6 +1073,7 @@ export function SettingsClient({
                 key={p}
                 type="button"
                 className={`seg-btn${llm.preset === p ? ' active' : ''}`}
+                disabled={profileBusy || saving || serverStopped}
                 onClick={() => applyPreset(p)}
               >
                 {PRESET_LABEL[p]}
@@ -1022,6 +1453,17 @@ export function SettingsClient({
               </div>
             </div>
             <div className="row" style={{ gap: 8 }}>
+              {demoDismissed && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  disabled={restoringDemo || serverStopped}
+                  onClick={() => void handleRestoreDemoCourse()}
+                  data-testid="restore-demo-course-btn"
+                >
+                  {restoringDemo ? '正在恢复…' : '恢复内置示例课'}
+                </button>
+              )}
               <a
                 href="https://github.com/yling-code/TraceNote/blob/main/CHANGELOG.md"
                 target="_blank"

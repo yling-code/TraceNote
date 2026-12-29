@@ -35,6 +35,16 @@ const STATUS_TAG: Record<Course['status'], { label: string; cls: string } | null
   failed: { label: '需重试', cls: 'tag tag-danger' },
 };
 
+function sortNonDemoCourses(list: Course[]): Course[] {
+  return [...list].sort((a, b) => {
+    const archDiff = (a.archived ? 1 : 0) - (b.archived ? 1 : 0);
+    if (archDiff !== 0) return archDiff;
+    const pinDiff = (a.pinned ? 0 : 1) - (b.pinned ? 0 : 1);
+    if (pinDiff !== 0) return pinDiff;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+}
+
 export function HomeClient({
   initialCourses,
   initialDueCounts = {},
@@ -63,6 +73,13 @@ export function HomeClient({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [renamingBusy, setRenamingBusy] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
+  const [metaBusyId, setMetaBusyId] = useState<string | null>(null);
+  const [categoryEditingId, setCategoryEditingId] = useState<string | null>(null);
+  const [categoryDraft, setCategoryDraft] = useState('');
+  const [confirmDismissDemo, setConfirmDismissDemo] = useState(false);
+  const [dismissingDemo, setDismissingDemo] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -203,14 +220,21 @@ export function HomeClient({
   }, [readOnlyDemo, initialCourses, initialAnalytics]);
 
   const demo = courses.find((c) => c.isDemo);
-  const mine = courses.filter((c) => !c.isDemo);
-  const ordered = useMemo(() => [...mine, ...(demo ? [demo] : [])], [mine, demo]);
+  const mine = useMemo(() => sortNonDemoCourses(courses.filter((c) => !c.isDemo)), [courses]);
+  const activeMine = useMemo(() => mine.filter((c) => !c.archived), [mine]);
+  const archivedMine = useMemo(() => mine.filter((c) => Boolean(c.archived)), [mine]);
+  const allOrdered = useMemo(() => [...mine, ...(demo ? [demo] : [])], [mine, demo]);
+  const visibleOrdered = useMemo(
+    () => [...activeMine, ...(showArchived ? archivedMine : []), ...(demo ? [demo] : [])],
+    [activeMine, archivedMine, showArchived, demo],
+  );
 
   const { totalDueCount, topDueCourseId } = useMemo(() => {
     let sum = 0;
     let bestId: string | null = null;
     let bestVal = 0;
-    for (const c of ordered) {
+    for (const c of allOrdered) {
+      if (c.archived) continue;
       const n = dueCounts[c.id] ?? 0;
       sum += n;
       if (n > bestVal) {
@@ -219,7 +243,7 @@ export function HomeClient({
       }
     }
     return { totalDueCount: sum, topDueCourseId: bestId };
-  }, [ordered, dueCounts]);
+  }, [allOrdered, dueCounts]);
 
   const remove = async (id: string, title: string) => {
     if (!confirm(`确定删除课程「${title}」及其本地产物吗？`)) return;
@@ -232,6 +256,39 @@ export function HomeClient({
     }
   };
 
+  const patchCourseMeta = async (
+    courseId: string,
+    patch: {
+      title?: string;
+      description?: string | null;
+      pinned?: boolean;
+      archived?: boolean;
+      category?: string | null;
+    },
+  ): Promise<Course | null> => {
+    setActionError(null);
+    setMetaBusyId(courseId);
+    try {
+      const res = await fetch(`/api/courses/${encodeURIComponent(courseId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = (await res.json().catch(() => ({}))) as { course?: Course; error?: string };
+      if (!res.ok || !data.course) {
+        setActionError(data.error || '更新课程属性失败');
+        return null;
+      }
+      setCourses((list) => list.map((item) => (item.id === courseId ? data.course! : item)));
+      return data.course;
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
+      setMetaBusyId(null);
+    }
+  };
+
   const submitRename = async (course: Course) => {
     const trimmed = renameDraft.trim();
     if (!trimmed || trimmed === course.title) {
@@ -240,18 +297,56 @@ export function HomeClient({
     }
     setRenamingBusy(true);
     try {
-      const res = await fetch(`/api/courses/${encodeURIComponent(course.id)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: trimmed, description: course.description }),
+      const updated = await patchCourseMeta(course.id, {
+        title: trimmed,
+        description: course.description,
       });
-      const data = (await res.json()) as { course?: Course };
-      if (res.ok && data.course) {
-        setCourses((list) => list.map((item) => (item.id === course.id ? data.course! : item)));
+      if (updated) {
         setRenamingId(null);
       }
     } finally {
       setRenamingBusy(false);
+    }
+  };
+
+  const submitCategory = async (course: Course) => {
+    const trimmed = categoryDraft.trim();
+    if (trimmed === (course.category ?? '')) {
+      setCategoryEditingId(null);
+      return;
+    }
+    const updated = await patchCourseMeta(course.id, {
+      category: trimmed.length > 0 ? trimmed : null,
+    });
+    if (updated) {
+      setCategoryEditingId(null);
+    }
+  };
+
+  const handleDismissDemoCourse = async () => {
+    if (readOnlyDemo || dismissingDemo) return;
+    setActionError(null);
+    setDismissingDemo(true);
+    try {
+      const res = await fetch('/api/courses/demo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'dismiss' }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        dismissed?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        setActionError(data.error || '移除示例课失败');
+        return;
+      }
+      setCourses((list) => list.filter((item) => !item.isDemo));
+      setConfirmDismissDemo(false);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDismissingDemo(false);
     }
   };
 
@@ -261,8 +356,11 @@ export function HomeClient({
         <div>
           <h1 className="page-title">课程工作台</h1>
           <p className="page-sub">
-            <span className="num">共 {ordered.length} 门课程</span>
-            {' · '}本地讲义与课堂逐字稿精读溯源
+            <span className="num">
+              共 {activeMine.length + (demo ? 1 : 0)} 门在读课程
+              {archivedMine.length > 0 ? `（另含 ${archivedMine.length} 门已归档）` : ''}
+            </span>
+            {' · '}本地 PDF / PPTX 课件与课堂逐字稿精读溯源
           </p>
         </div>
         <div className="row">
@@ -323,8 +421,34 @@ export function HomeClient({
         topDueCourseId={topDueCourseId}
       />
 
+      {actionError && (
+        <div className="notice-strip notice-danger" role="alert">
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      {!readOnlyDemo && archivedMine.length > 0 && (
+        <div className="row-between" style={{ marginTop: -6, marginBottom: -4 }}>
+          <span className="muted" style={{ fontSize: 12.5 }}>
+            {showArchived
+              ? `当前展示全部课程（含 ${archivedMine.length} 门已归档课程）`
+              : `已默认折叠 ${archivedMine.length} 门归档课程`}
+          </span>
+          <button
+            type="button"
+            className={`filter-chip${showArchived ? ' active' : ''}`}
+            style={{ height: 27, padding: '0 11px', fontSize: 12.5 }}
+            aria-pressed={showArchived}
+            onClick={() => setShowArchived((v) => !v)}
+            data-testid="toggle-archived-courses-btn"
+          >
+            <span>显示已归档 ({archivedMine.length})</span>
+          </button>
+        </div>
+      )}
+
       <section className="course-grid" aria-label="课程列表">
-        {ordered.map((c) => {
+        {visibleOrdered.map((c) => {
           const unit = formatCourseUnitSummary(c);
           const totalCh = unit.totalCount;
           const doneCh = unit.completedCount;
@@ -337,9 +461,16 @@ export function HomeClient({
               c.status === 'failed' ||
               c.status === 'building');
           const isRenaming = renamingId === c.id;
+          const isEditingCategory = categoryEditingId === c.id;
+          const isMetaBusy = metaBusyId === c.id;
 
           return (
-            <article key={c.id} className="course-card">
+            <article
+              key={c.id}
+              className={`course-card${c.pinned ? ' is-pinned' : ''}${c.archived ? ' is-archived' : ''}`}
+              data-testid="course-card"
+              data-course-id={c.id}
+            >
               <div>
                 <div className="course-card-head">
                   {isRenaming ? (
@@ -385,18 +516,97 @@ export function HomeClient({
                     </Link>
                   )}
 
-                  {c.isDemo ? (
-                    <span className="tag tag-brand">示例</span>
-                  ) : st ? (
-                    <span className={st.cls}>{st.label}</span>
-                  ) : null}
+                  <div className="row" style={{ gap: 5, flexShrink: 0 }}>
+                    {!c.isDemo && c.pinned && (
+                      <span className="tag tag-brand" data-testid="course-pinned-badge">
+                        置顶
+                      </span>
+                    )}
+                    {!c.isDemo && c.archived && (
+                      <span className="tag" data-testid="course-archived-badge">
+                        已归档
+                      </span>
+                    )}
+                    {!c.isDemo &&
+                      c.category &&
+                      (!readOnlyDemo ? (
+                        <button
+                          type="button"
+                          className="tag home-category-pill"
+                          title="点击修改分类标签"
+                          onClick={() => {
+                            setCategoryDraft(c.category ?? '');
+                            setCategoryEditingId(c.id);
+                          }}
+                          data-testid="course-category-badge"
+                        >
+                          {c.category}
+                        </button>
+                      ) : (
+                        <span className="tag" data-testid="course-category-badge">
+                          {c.category}
+                        </span>
+                      ))}
+                    {c.isDemo ? (
+                      <span className="tag tag-brand">示例</span>
+                    ) : st ? (
+                      <span className={st.cls}>{st.label}</span>
+                    ) : null}
+                  </div>
                 </div>
+
+                {!c.isDemo && !readOnlyDemo && isEditingCategory && (
+                  <div
+                    className="row"
+                    style={{ gap: 6, marginTop: 8, flexWrap: 'nowrap' }}
+                    data-testid="home-category-editor"
+                  >
+                    <input
+                      className="input"
+                      style={{ height: 28, fontSize: 12.5, flex: 1, maxWidth: 220 }}
+                      maxLength={24}
+                      value={categoryDraft}
+                      autoFocus
+                      placeholder="分类标签（最多 24 字，留空清除）"
+                      aria-label="编辑课程分类标签"
+                      onChange={(e) => setCategoryDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void submitCategory(c);
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setCategoryEditingId(null);
+                        }
+                      }}
+                      data-testid="home-category-input"
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      style={{ height: 27, padding: '0 9px', fontSize: 12 }}
+                      disabled={isMetaBusy}
+                      onClick={() => void submitCategory(c)}
+                      data-testid="home-category-save-btn"
+                    >
+                      保存
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      style={{ height: 27, padding: '0 7px', fontSize: 12 }}
+                      onClick={() => setCategoryEditingId(null)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
 
                 <div className="course-metrics" data-testid="course-card-metrics">
                   {unit.pdfCount >= 2 && (
                     <>
                       <span className="course-metric-item num">
-                        <strong>{unit.pdfCount}</strong> 份讲义
+                        <strong>{unit.pdfCount}</strong> 份课件
                       </span>
                       <span aria-hidden="true">·</span>
                     </>
@@ -415,6 +625,22 @@ export function HomeClient({
                   <span className="course-metric-item num">
                     <strong>{c.stats.ankiCardCount}</strong> 卡
                   </span>
+                  {!c.isDemo && !readOnlyDemo && !c.category && !isEditingCategory && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        className="home-add-category-link"
+                        onClick={() => {
+                          setCategoryDraft('');
+                          setCategoryEditingId(c.id);
+                        }}
+                        data-testid="home-category-course-btn"
+                      >
+                        + 标签
+                      </button>
+                    </>
+                  )}
                 </div>
 
                 {!c.isDemo && totalCh > 0 && doneCh < totalCh && (
@@ -441,7 +667,7 @@ export function HomeClient({
               </div>
 
               <div className="course-card-foot">
-                <div className="row" style={{ gap: 6 }}>
+                <div className="row" style={{ gap: 5 }}>
                   <Link
                     href={
                       needsBuild && doneCh === 0 ? `/courses/${c.id}?tab=build` : `/courses/${c.id}`
@@ -474,8 +700,68 @@ export function HomeClient({
                   </Link>
                 </div>
 
-                {!c.isDemo && !readOnlyDemo && (
+                {c.isDemo && !readOnlyDemo && (
                   <div className="row" style={{ gap: 4 }}>
+                    {confirmDismissDemo ? (
+                      <>
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          设置页可恢复
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          style={{ height: 26, padding: '0 9px', fontSize: 12 }}
+                          disabled={dismissingDemo}
+                          onClick={() => void handleDismissDemoCourse()}
+                          data-testid="confirm-dismiss-demo-course-btn"
+                        >
+                          {dismissingDemo ? '移除中…' : '确认移除'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          style={{ height: 26, padding: '0 7px', fontSize: 12 }}
+                          disabled={dismissingDemo}
+                          onClick={() => setConfirmDismissDemo(false)}
+                        >
+                          取消
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        style={{ fontSize: 12, color: 'var(--muted)' }}
+                        onClick={() => setConfirmDismissDemo(true)}
+                        title="从首页移除内置示例课（随时可在设置页恢复）"
+                        data-testid="dismiss-demo-course-btn"
+                      >
+                        移除示例课
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {!c.isDemo && !readOnlyDemo && (
+                  <div className="row course-card-actions" style={{ gap: 3 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={isMetaBusy}
+                      onClick={() => void patchCourseMeta(c.id, { pinned: !c.pinned })}
+                      data-testid="home-pin-course-btn"
+                    >
+                      {c.pinned ? '取消置顶' : '置顶'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={isMetaBusy}
+                      onClick={() => void patchCourseMeta(c.id, { archived: !c.archived })}
+                      data-testid="home-archive-course-btn"
+                    >
+                      {c.archived ? '取消归档' : '归档'}
+                    </button>
                     <Link href={`/courses/${c.id}?tab=build`} className="btn btn-sm btn-ghost">
                       构建
                     </Link>
@@ -505,6 +791,26 @@ export function HomeClient({
           );
         })}
 
+        {visibleOrdered.length === 0 && !readOnlyDemo && archivedMine.length > 0 && (
+          <div className="course-invite-card">
+            <div>
+              <h2 className="course-card-title">在读列表已清空</h2>
+              <p className="muted" style={{ margin: '8px 0 0', lineHeight: 1.65 }}>
+                当前有 {archivedMine.length}{' '}
+                门课程处于归档折叠状态，可点击「显示已归档」查看，或直接导入新课程。
+              </p>
+            </div>
+            <div className="row" style={{ paddingTop: 12 }}>
+              <button type="button" className="btn btn-sm" onClick={() => setShowArchived(true)}>
+                展开已归档 ({archivedMine.length})
+              </button>
+              <Link href="/import" className="btn btn-sm btn-primary">
+                导入新课程
+              </Link>
+            </div>
+          </div>
+        )}
+
         {mine.length === 0 &&
           (readOnlyDemo ? (
             <div className="course-invite-card">
@@ -531,7 +837,7 @@ export function HomeClient({
               <div>
                 <h2 className="course-card-title">导入你的第一门课程</h2>
                 <p className="muted" style={{ margin: '8px 0 0', lineHeight: 1.65 }}>
-                  上传 PDF 讲义、SRT/VTT
+                  上传 PDF / PPTX 课件、SRT/VTT
                   字幕或粘贴课堂逐字稿。本地免费完成切章与费用预估，满意后再生成笔记。
                 </p>
               </div>

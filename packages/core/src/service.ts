@@ -10,6 +10,11 @@ import {
 } from './engine/job-engine.js';
 import { parsePdfFile } from './parsers/pdf-parser.js';
 import { checkPdftoppmAvailable } from './parsers/pdf-vlm.js';
+import {
+  assertNotLegacyPptFile,
+  parsePptxFile,
+  sniffSlideImageFormat,
+} from './parsers/pptx-parser.js';
 import { parseTextContent } from './parsers/text-parser.js';
 import {
   exportBridgeTask as runExportBridgeTask,
@@ -47,7 +52,11 @@ import {
   generateMoreChapterQuestions,
   type MoreQuestionsFocus,
 } from './pipeline/question-generator.js';
-import { solveSingleQuestion, type QuestionSolveMode } from './pipeline/question-solver.js';
+import {
+  solveSingleQuestion,
+  type PdfPageRenderTarget,
+  type QuestionSolveMode,
+} from './pipeline/question-solver.js';
 import {
   askSingleQuestionTutor,
   type AskSingleQuestionTutorResult,
@@ -80,6 +89,7 @@ import {
 } from './storage/course-bundle.js';
 import { resolveDefaultDataDir } from './storage/env.js';
 import {
+  CourseLockedError,
   CourseNotesError,
   FSStore,
   NotFoundError,
@@ -110,6 +120,7 @@ import {
   ExamSessionRecordSchema,
   ExamTypeMixSchema,
   MasteryStatusSchema,
+  MistakeTagSchema,
   PageRangeSchema,
   SourceContentModeSchema,
   type AnkiCard,
@@ -134,6 +145,7 @@ import {
   type ManualPageOverride,
   type MasteryLogRecord,
   type MasteryStatus,
+  type MistakeTag,
   type PageRange,
   type ProviderConfig,
   type Question,
@@ -153,6 +165,7 @@ import {
   buildUniquePdfGroupTitles,
   formatChapterBreadcrumb,
   getChapterParentLabels,
+  isCoursewareSourceKind,
   resolveChapterIdsForScope,
 } from './utils/chapter-groups.js';
 import {
@@ -210,6 +223,13 @@ export interface CourseNotesServiceOptions {
   dataDir?: string;
   /** Defense-in-depth read-only mode: blocks all mutating service calls with ReadOnlyDemoError (403). */
   readOnly?: boolean;
+}
+export interface UpdateCourseMetaInput {
+  title?: string;
+  description?: string | null;
+  pinned?: boolean;
+  archived?: boolean;
+  category?: string | null;
 }
 export interface CreateSourceFileInput {
   name: string;
@@ -506,23 +526,43 @@ function mimeFromImageId(imageId: string): string {
 }
 
 function inferKind(name: string, explicit?: SourceKind): SourceKind {
+  assertNotLegacyPptFile(name);
   if (explicit) return explicit;
   const ext = path.extname(name).toLowerCase();
   return ext === '.pdf'
     ? 'pdf'
-    : ext === '.srt'
-      ? 'srt'
-      : ext === '.vtt'
-        ? 'vtt'
-        : ext === '.md' || ext === '.markdown'
-          ? 'md'
-          : 'txt';
+    : ext === '.pptx'
+      ? 'pptx'
+      : ext === '.srt'
+        ? 'srt'
+        : ext === '.vtt'
+          ? 'vtt'
+          : ext === '.md' || ext === '.markdown'
+            ? 'md'
+            : 'txt';
+}
+
+async function readSourceHeaderBytes(f: CreateSourceFileInput): Promise<Uint8Array | undefined> {
+  if (f.buffer && f.buffer.length > 0) {
+    return f.buffer.subarray(0, Math.min(8, f.buffer.length));
+  }
+  const diskPath = f.tempFilePath ?? f.filePath;
+  if (!diskPath) return undefined;
+  const fh = await fs.open(diskPath, 'r').catch(() => null);
+  if (!fh) return undefined;
+  try {
+    const buf = Buffer.allocUnsafe(8);
+    const { bytesRead } = await fh.read(buf, 0, 8, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
 }
 
 function modalityOf(sources: Source[]): CourseModality {
-  const hasPdf = sources.some((s) => s.kind === 'pdf');
-  const hasTxt = sources.some((s) => s.kind !== 'pdf');
-  return hasPdf && hasTxt ? 'mixed' : hasPdf ? 'pdf_only' : 'transcript_only';
+  const hasSlides = sources.some((s) => isCoursewareSourceKind(s.kind));
+  const hasTxt = sources.some((s) => !isCoursewareSourceKind(s.kind));
+  return hasSlides && hasTxt ? 'mixed' : hasSlides ? 'pdf_only' : 'transcript_only';
 }
 
 function sanitizeManualText(raw: string): string {
@@ -700,6 +740,7 @@ export class CourseNotesService {
   async testConnection(input: {
     target: 'llm' | 'vlm';
     draft?: Partial<ProviderConfig>;
+    profileId?: string;
     timeoutMs?: number;
   }): Promise<ModelConnectionTestResult> {
     this.assertWritable();
@@ -710,6 +751,7 @@ export class CourseNotesService {
     return testModelConnection({
       target: input.target,
       draft: input.draft,
+      profileId: input.profileId,
       timeoutMs: input.timeoutMs,
       savedConfig,
     });
@@ -718,6 +760,7 @@ export class CourseNotesService {
   async listProviderModels(input: {
     target: 'llm' | 'vlm';
     draft?: Partial<ProviderConfig>;
+    profileId?: string;
     timeoutMs?: number;
   }): Promise<FetchProviderModelsResult> {
     this.assertWritable();
@@ -728,6 +771,7 @@ export class CourseNotesService {
     return fetchProviderModels({
       target: input.target,
       draft: input.draft,
+      profileId: input.profileId,
       timeoutMs: input.timeoutMs,
       savedConfig,
     });
@@ -749,11 +793,54 @@ export class CourseNotesService {
     };
   }
 
-  ensureDemoCourse = (): Promise<Course> => seedDemoCourseIfNeeded(this.store);
+  async ensureDemoCourse(): Promise<Course | null> {
+    if (!this.readOnly) {
+      const cfg = await this.configStore.load();
+      if (cfg.demoDismissed === true) {
+        return null;
+      }
+    }
+    return seedDemoCourseIfNeeded(this.store);
+  }
+
+  async dismissDemoCourse(): Promise<{ dismissed: true; deleted: boolean }> {
+    this.assertWritable();
+    return this.store.withConfigLock(async () => {
+      const activeLock = await this.store.getActiveCourseLock(DEMO_COURSE_ID);
+      if (activeLock) throw new CourseLockedError(DEMO_COURSE_ID, activeLock);
+      // Delete course directory FIRST; only persist `demoDismissed: true` after deletion succeeds
+      const deleted = await this.store.deleteCourse(DEMO_COURSE_ID);
+      await this.configStore.saveUnlocked({ demoDismissed: true });
+      if (deleted) {
+        this.invalidateAnalyticsCaches(DEMO_COURSE_ID);
+        this.invalidateSearchIndexCache(DEMO_COURSE_ID);
+      }
+      return { dismissed: true, deleted };
+    });
+  }
+
+  async restoreDemoCourse(): Promise<Course> {
+    this.assertWritable();
+    return this.store.withConfigLock(async () => {
+      // Seed demo course FIRST; only clear `demoDismissed: false` after seeding succeeds
+      const course = await seedDemoCourseIfNeeded(this.store);
+      await this.configStore.saveUnlocked({ demoDismissed: false });
+      this.invalidateAnalyticsCaches(DEMO_COURSE_ID);
+      this.invalidateSearchIndexCache(DEMO_COURSE_ID);
+      return course;
+    });
+  }
+
   listCourses = (): Promise<Course[]> => this.store.listCourses();
   getCourse = (courseId: string): Promise<Course | null> => this.store.loadCourse(courseId);
   deleteCourse = async (courseId: string): Promise<boolean> => {
     this.assertWritable();
+    const existing = await this.store.loadCourse(courseId);
+    if (existing?.isDemo || courseId === DEMO_COURSE_ID) {
+      throw new ReadOnlyCourseError(
+        '内置示例课不可直接删除，请使用专用移除示例课接口（dismissDemoCourse）。',
+      );
+    }
     const deleted = await this.store.deleteCourse(courseId);
     if (deleted) {
       this.invalidateAnalyticsCaches(courseId);
@@ -762,31 +849,81 @@ export class CourseNotesService {
     return deleted;
   };
 
-  async renameCourse(
-    courseId: string,
-    input: { title: string; description?: string },
-  ): Promise<Course> {
+  async updateCourseMeta(courseId: string, input: UpdateCourseMetaInput): Promise<Course> {
     this.assertWritable();
-    const title = String(input.title ?? '').trim();
-    if (!title) throw new ValidationError('课程标题不能为空');
-    if (title.length > 120) throw new ValidationError('课程标题不能超过 120 字');
-    return this.store.withCourseLock(courseId, 'rename_course', async () => {
+    const hasTitle = input.title !== undefined;
+    const hasDesc = input.description !== undefined;
+    const hasPinned = input.pinned !== undefined;
+    const hasArchived = input.archived !== undefined;
+    const hasCategory = input.category !== undefined;
+    if (!hasTitle && !hasDesc && !hasPinned && !hasArchived && !hasCategory) {
+      throw new ValidationError(
+        '请至少提供一项待更新的课程信息（title / pinned / archived / category）',
+      );
+    }
+
+    let nextTitle: string | undefined;
+    if (hasTitle) {
+      if (typeof input.title !== 'string') throw new ValidationError('课程标题必须为字符串');
+      nextTitle = input.title.trim();
+      if (!nextTitle) throw new ValidationError('课程标题不能为空');
+      if (nextTitle.length > 120) throw new ValidationError('课程标题不能超过 120 字');
+    }
+
+    if (hasPinned && typeof input.pinned !== 'boolean') {
+      throw new ValidationError('pinned 必须为布尔值');
+    }
+    if (hasArchived && typeof input.archived !== 'boolean') {
+      throw new ValidationError('archived 必须为布尔值');
+    }
+
+    let nextCategory: string | undefined;
+    if (hasCategory) {
+      if (input.category === null) {
+        nextCategory = undefined;
+      } else if (typeof input.category === 'string') {
+        const trimmedCat = input.category.trim();
+        if (trimmedCat.length > 24) {
+          throw new ValidationError('课程分类标签不能超过 24 字');
+        }
+        nextCategory = trimmedCat || undefined;
+      } else {
+        throw new ValidationError('category 必须为字符串或 null');
+      }
+    }
+
+    return this.store.withCourseLock(courseId, 'update_course_meta', async () => {
       const course = await this.store.loadCourse(courseId);
       if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
-      if (course.isDemo) {
+      if (course.isDemo && (hasTitle || hasDesc)) {
         throw new ReadOnlyCourseError('内置示例课为只读课程，不可重命名。');
       }
+      const nextDesc = !hasDesc
+        ? course.description
+        : input.description === null
+          ? undefined
+          : String(input.description).trim() || undefined;
       const updated: Course = {
         ...course,
-        title,
-        description:
-          input.description !== undefined
-            ? input.description.trim() || undefined
-            : course.description,
+        ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+        description: nextDesc,
+        ...(hasPinned ? { pinned: input.pinned } : {}),
+        ...(hasArchived ? { archived: input.archived } : {}),
+        ...(hasCategory ? { category: nextCategory } : {}),
         updatedAt: new Date().toISOString(),
       };
       await this.store.saveCourse(updated);
       return updated;
+    });
+  }
+
+  async renameCourse(
+    courseId: string,
+    input: { title: string; description?: string },
+  ): Promise<Course> {
+    return this.updateCourseMeta(courseId, {
+      title: String(input.title ?? ''),
+      description: input.description,
     });
   }
 
@@ -832,7 +969,13 @@ export class CourseNotesService {
       });
     }
     if (!files.length) {
-      throw new ValidationError('请至少上传 1 份 PDF、字幕/文本文件，或粘贴逐字稿文本');
+      throw new ValidationError('请至少上传 1 份 PDF、PPTX、字幕/文本文件，或粘贴逐字稿文本');
+    }
+
+    // Pre-validate all source filenames & magic headers before creating course directory
+    for (const f of files) {
+      const header = await readSourceHeaderBytes(f);
+      assertNotLegacyPptFile(f.name, header);
     }
 
     await this.store.ensureBaseDirs();
@@ -842,10 +985,11 @@ export class CourseNotesService {
     for (let i = 0; i < files.length; i++) {
       const f = files[i]!;
       const kind = inferKind(f.name, f.kind);
+      const isSlide = isCoursewareSourceKind(kind);
       const contentMode =
-        kind === 'pdf' && f.contentMode ? SourceContentModeSchema.parse(f.contentMode) : undefined;
+        isSlide && f.contentMode ? SourceContentModeSchema.parse(f.contentMode) : undefined;
       const exercisePageRanges =
-        kind === 'pdf' && f.exercisePageRanges?.length
+        isSlide && f.exercisePageRanges?.length
           ? f.exercisePageRanges.map((r) => PageRangeSchema.parse(r))
           : undefined;
       const stored = await this.persistRawSourceInput(
@@ -854,7 +998,7 @@ export class CourseNotesService {
         f,
       );
       sources.push({
-        id: newId(kind === 'pdf' ? 'src_pdf' : 'src_txt'),
+        id: newId(kind === 'pdf' ? 'src_pdf' : kind === 'pptx' ? 'src_pptx' : 'src_txt'),
         courseId,
         order: i,
         kind,
@@ -906,7 +1050,12 @@ export class CourseNotesService {
       });
     }
     if (!files.length) {
-      throw new ValidationError('请至少上传 1 份 PDF、字幕/文本文件，或粘贴逐字稿文本');
+      throw new ValidationError('请至少上传 1 份 PDF、PPTX、字幕/文本文件，或粘贴逐字稿文本');
+    }
+
+    for (const f of files) {
+      const header = await readSourceHeaderBytes(f);
+      assertNotLegacyPptFile(f.name, header);
     }
 
     return this.store.withCourseLock(courseId, 'append_sources', async () => {
@@ -928,12 +1077,11 @@ export class CourseNotesService {
       for (let i = 0; i < files.length; i++) {
         const f = files[i]!;
         const kind = inferKind(f.name, f.kind);
+        const isSlide = isCoursewareSourceKind(kind);
         const contentMode =
-          kind === 'pdf' && f.contentMode
-            ? SourceContentModeSchema.parse(f.contentMode)
-            : undefined;
+          isSlide && f.contentMode ? SourceContentModeSchema.parse(f.contentMode) : undefined;
         const exercisePageRanges =
-          kind === 'pdf' && f.exercisePageRanges?.length
+          isSlide && f.exercisePageRanges?.length
             ? f.exercisePageRanges.map((r) => PageRangeSchema.parse(r))
             : undefined;
         const stored = await this.persistRawSourceInput(
@@ -942,7 +1090,7 @@ export class CourseNotesService {
           f,
         );
         draftNewSources.push({
-          id: newId(kind === 'pdf' ? 'src_pdf' : 'src_txt'),
+          id: newId(kind === 'pdf' ? 'src_pdf' : kind === 'pptx' ? 'src_pptx' : 'src_txt'),
           courseId,
           order: baseOrder + i,
           kind,
@@ -979,49 +1127,76 @@ export class CourseNotesService {
       const parsedNewSources: Source[] = [];
       const newWarnings: ScanPageWarning[] = [];
       const newSegsBySource = new Map<string, Segment[]>();
-      for (const src of draftNewSources) {
-        const fullPath = this.store.resolveCourseSubpath(courseId, src.relativePath);
-        if (src.kind === 'pdf') {
-          const p = await parsePdfFile(fullPath, src.id, src.name, hasVlm);
-          // Newly appended PDFs ALWAYS enjoy v0.2 exercise classification, even on legacy v0.1 courses
-          const pages = classifySourceExercisePages(
-            {
-              contentMode: src.contentMode,
-              exercisePageRanges: src.exercisePageRanges,
-              outline: p.outline,
+      const createdMediaDirs: string[] = [];
+      const createdParsedSourceIds: string[] = [];
+      try {
+        for (const src of draftNewSources) {
+          const fullPath = this.store.resolveCourseSubpath(courseId, src.relativePath);
+          if (src.kind === 'pdf' || src.kind === 'pptx') {
+            const mediaDir =
+              src.kind === 'pptx' ? this.store.slideMediaDir(courseId, src.id) : undefined;
+            const p =
+              src.kind === 'pptx'
+                ? await parsePptxFile(fullPath, src.id, src.name, hasVlm, {
+                    mediaOutputDir: mediaDir,
+                  })
+                : await parsePdfFile(fullPath, src.id, src.name, hasVlm);
+            if (mediaDir) createdMediaDirs.push(mediaDir);
+            // Newly appended PDF/PPTX sources ALWAYS enjoy v0.2 exercise classification, even on legacy v0.1 courses
+            const pages = classifySourceExercisePages(
+              {
+                contentMode: src.contentMode,
+                exercisePageRanges: src.exercisePageRanges,
+                outline: p.outline,
+                pageCount: p.pageCount,
+                pages: p.pages,
+              },
+              p.segments,
+            ).pages;
+            await this.store.saveParsedSegments(courseId, src.id, p.segments);
+            createdParsedSourceIds.push(src.id);
+            newSegsBySource.set(src.id, p.segments);
+            newWarnings.push(...p.warnings);
+            parsedNewSources.push({
+              ...src,
               pageCount: p.pageCount,
-              pages: p.pages,
-            },
-            p.segments,
-          ).pages;
-          await this.store.saveParsedSegments(courseId, src.id, p.segments);
-          newSegsBySource.set(src.id, p.segments);
-          newWarnings.push(...p.warnings);
-          parsedNewSources.push({
-            ...src,
-            pageCount: p.pageCount,
-            pages,
-            outline: p.outline,
-            charCount: p.charCount,
-          });
-        } else {
-          const p = parseTextContent(await fs.readFile(fullPath, 'utf8'), src.kind, src.id);
-          await this.store.saveParsedSegments(courseId, src.id, p.segments);
-          newSegsBySource.set(src.id, p.segments);
-          parsedNewSources.push({
-            ...src,
-            hasTimestamps: p.hasTimestamps,
-            durationSec: p.durationSec,
-            paragraphCount: p.paragraphCount,
-            charCount: p.charCount,
-          });
+              pages,
+              outline: p.outline,
+              charCount: p.charCount,
+            });
+          } else {
+            const p = parseTextContent(await fs.readFile(fullPath, 'utf8'), src.kind, src.id);
+            await this.store.saveParsedSegments(courseId, src.id, p.segments);
+            createdParsedSourceIds.push(src.id);
+            newSegsBySource.set(src.id, p.segments);
+            parsedNewSources.push({
+              ...src,
+              hasTimestamps: p.hasTimestamps,
+              durationSec: p.durationSec,
+              paragraphCount: p.paragraphCount,
+              charCount: p.charCount,
+            });
+          }
         }
+      } catch (err) {
+        // Clean up any partial slide-media & parsed segments written by earlier appended sources on batch failure
+        for (const dir of createdMediaDirs) {
+          await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+        }
+        for (const sid of createdParsedSourceIds) {
+          await fs
+            .rm(path.join(this.store.courseDir(courseId), 'artifacts', 'parsed', `${sid}.json`), {
+              force: true,
+            })
+            .catch(() => undefined);
+        }
+        throw err;
       }
 
       const combinedSources = [...course.sources, ...parsedNewSources];
       const pdfGroupTitles = buildUniquePdfGroupTitles(combinedSources);
       const totalPdfCount = combinedSources.filter(
-        (s) => s.kind === 'pdf' && s.contentMode !== 'answer_key',
+        (s) => isCoursewareSourceKind(s.kind) && s.contentMode !== 'answer_key',
       ).length;
 
       const maxExistingNum = existingChapters.reduce((max, c) => {
@@ -1032,9 +1207,9 @@ export class CourseNotesService {
       let cursor = maxExistingNum + 1;
 
       const addedPdfs = parsedNewSources.filter(
-        (s) => s.kind === 'pdf' && s.contentMode !== 'answer_key',
+        (s) => isCoursewareSourceKind(s.kind) && s.contentMode !== 'answer_key',
       );
-      const addedTexts = parsedNewSources.filter((s) => s.kind !== 'pdf');
+      const addedTexts = parsedNewSources.filter((s) => !isCoursewareSourceKind(s.kind));
 
       let addedChapters: Chapter[] = [];
       if (addedPdfs.length > 0) {
@@ -1157,7 +1332,7 @@ export class CourseNotesService {
 
     for (const src of course.sources) {
       const segs = await this.store.loadParsedSegments(courseId, src.id);
-      if (src.kind !== 'pdf') {
+      if (!isCoursewareSourceKind(src.kind)) {
         for (const s of segs) segById.set(s.id, s);
         updatedSources.push(src);
         continue;
@@ -1231,6 +1406,7 @@ export class CourseNotesService {
                 page: p.page,
                 isExercisePage: p.isExercisePage,
                 targetModel: effectiveVlmModel,
+                slideImageIds: seg?.slideImageIds,
               })
             ) {
               return {
@@ -1335,8 +1511,13 @@ export class CourseNotesService {
     const segsBySource = new Map<string, Segment[]>();
     for (const src of [...course.sources].sort((a, b) => a.order - b.order)) {
       const fullPath = this.store.resolveCourseSubpath(courseId, src.relativePath);
-      if (src.kind === 'pdf') {
-        const p = await parsePdfFile(fullPath, src.id, src.name, hasVlm);
+      if (src.kind === 'pdf' || src.kind === 'pptx') {
+        const p =
+          src.kind === 'pptx'
+            ? await parsePptxFile(fullPath, src.id, src.name, hasVlm, {
+                mediaOutputDir: this.store.slideMediaDir(courseId, src.id),
+              })
+            : await parsePdfFile(fullPath, src.id, src.name, hasVlm);
         const pages = allowExerciseSplit
           ? classifySourceExercisePages(
               {
@@ -1447,8 +1628,8 @@ export class CourseNotesService {
       for (const u of updates) {
         const src = course.sources.find((s) => s.id === u.sourceId);
         if (!src) throw new NotFoundError(`来源不存在：${u.sourceId}`);
-        if (src.kind !== 'pdf')
-          throw new ValidationError(`来源 ${src.name} 不是 PDF，无法设置习题模式`);
+        if (!isCoursewareSourceKind(src.kind))
+          throw new ValidationError(`来源 ${src.name} 不是 PDF/PPTX 课件，无法设置习题模式`);
         if (u.contentMode) SourceContentModeSchema.parse(u.contentMode);
         if (u.exercisePageRanges) {
           for (const r of u.exercisePageRanges) {
@@ -1794,7 +1975,9 @@ export class CourseNotesService {
     const chapter = chapters.find((c) => c.id === chapterId);
     if (!chapter) return null;
 
-    const textSourceIds = (course?.sources ?? []).filter((s) => s.kind !== 'pdf').map((s) => s.id);
+    const textSourceIds = (course?.sources ?? [])
+      .filter((s) => !isCoursewareSourceKind(s.kind))
+      .map((s) => s.id);
     if (chapter.transcriptSourceId && !textSourceIds.includes(chapter.transcriptSourceId)) {
       textSourceIds.push(chapter.transcriptSourceId);
     }
@@ -1859,14 +2042,47 @@ export class CourseNotesService {
     sourceId: string,
     opts?: { offset?: number; limit?: number },
   ): Promise<{ total: number; segments: Segment[] }> {
-    const all = await this.store.loadParsedSegments(courseId, sourceId);
+    const [course, all, manualOverrides] = await Promise.all([
+      this.store.loadCourse(courseId),
+      this.store.loadParsedSegments(courseId, sourceId),
+      this.store.listManualPageOverrides(courseId),
+    ]);
+    const src = course?.sources.find((s) => s.id === sourceId);
+    const pageMetaByPage = new Map((src?.pages ?? []).map((p) => [p.page, p]));
+    const manualByPage = new Map<number, ManualPageOverride>();
+    for (const mo of manualOverrides) {
+      if (mo.sourceId === sourceId && mo.text.trim().length > 0) {
+        manualByPage.set(mo.page, mo);
+      }
+    }
+
     const offset = Math.max(0, opts?.offset ?? 0);
+    const sliced = all.slice(
+      offset,
+      offset + (opts?.limit && opts.limit > 0 ? opts.limit : all.length),
+    );
+    const hydrated = await Promise.all(
+      sliced.map(async (seg) => {
+        if (seg.kind !== 'pdf_page' || seg.page === undefined) return seg;
+        const pageMeta = pageMetaByPage.get(seg.page);
+        const manual = manualByPage.get(seg.page) ?? null;
+        const vlm =
+          !manual && pageMeta?.ocrStatus === 'vlm_done'
+            ? await this.store.loadVlmPage(courseId, sourceId, seg.page)
+            : null;
+        return hydrateSegmentText({
+          segment: seg,
+          pageMeta,
+          vlmArtifact: vlm,
+          manualOverride: manual,
+          allowVlm: !manual && pageMeta?.ocrStatus === 'vlm_done',
+        }).segment;
+      }),
+    );
+
     return {
       total: all.length,
-      segments: all.slice(
-        offset,
-        offset + (opts?.limit && opts.limit > 0 ? opts.limit : all.length),
-      ),
+      segments: hydrated,
     };
   }
 
@@ -1878,6 +2094,41 @@ export class CourseNotesService {
     return source
       ? { filePath: this.store.resolveCourseSubpath(courseId, source.relativePath), source }
       : null;
+  }
+
+  async getSlideMediaPath(
+    courseId: string,
+    sourceId: string,
+    imageId: string,
+  ): Promise<{ filePath: string; mimeType: string; byteSize: number } | null> {
+    if (this.readOnly && courseId !== DEMO_COURSE_ID) {
+      throw new ReadOnlyDemoError('在线只读演示模式仅允许访问内置示例课课件媒体。');
+    }
+    const filePath = this.store.resolveSlideMediaPath(courseId, sourceId, imageId);
+    const course = await this.store.loadCourse(courseId);
+    if (!course) return null;
+    if (!course.sources.some((s) => s.id === sourceId)) return null;
+    try {
+      const stat = await fs.stat(filePath);
+      if (!stat.isFile()) return null;
+      const fh = await fs.open(filePath, 'r');
+      try {
+        const head = Buffer.allocUnsafe(16);
+        const { bytesRead } = await fh.read(head, 0, 16, 0);
+        const detected = sniffSlideImageFormat(head.subarray(0, bytesRead));
+        if (!detected) return null;
+        const ext = path.extname(imageId).toLowerCase().slice(1);
+        const extMatches =
+          detected.ext === ext || (detected.ext === 'jpg' && (ext === 'jpg' || ext === 'jpeg'));
+        if (!extMatches) return null;
+        return { filePath, mimeType: detected.mimeType, byteSize: stat.size };
+      } finally {
+        await fh.close().catch(() => undefined);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw err;
+    }
   }
 
   async getCourseQuestions(
@@ -1957,25 +2208,57 @@ export class CourseNotesService {
     if (!question) throw new NotFoundError(`题目不存在：${questionId}`);
     const chapter = chapters.find((c) => c.id === question.chapterId);
 
-    // P2-4: Collect all unique cited PDF pages (up to 4) for cross-page figure problems
-    const pdfPageInfos: Array<{ pdfPath: string; sourceId: string; page: number }> = [];
+    const { segMap } = await this.loadHydratedCourseSegments(course);
+
+    // P2-4 + v0.7 PPTX: Collect all unique cited PDF/PPTX stem pages (up to 4, excluding answer_key sources)
+    const pdfPageInfos: PdfPageRenderTarget[] = [];
     const seenPdfPage = new Set<string>();
     const citedSegmentIds: string[] = [];
     for (const c of question.citations) {
       if (c.segmentId) citedSegmentIds.push(c.segmentId);
-      if (c.kind !== 'pdf' || typeof c.page !== 'number') continue;
+      if ((c.kind !== 'pdf' && c.kind !== 'pptx') || typeof c.page !== 'number') continue;
       const sid = c.sourceId ?? chapter?.pdfSourceId;
       if (!sid) continue;
-      const src = course.sources.find((s) => s.id === sid && s.kind === 'pdf');
+      const src = course.sources.find(
+        (s) => s.id === sid && isCoursewareSourceKind(s.kind) && s.contentMode !== 'answer_key',
+      );
       if (!src) continue;
       const key = `${src.id}:${c.page}`;
       if (seenPdfPage.has(key)) continue;
       seenPdfPage.add(key);
-      pdfPageInfos.push({
-        pdfPath: this.store.resolveCourseSubpath(courseId, src.relativePath),
-        sourceId: src.id,
-        page: c.page,
-      });
+
+      if (src.kind === 'pptx') {
+        const seg =
+          (c.segmentId ? segMap.get(c.segmentId) : undefined) ??
+          [...segMap.values()].find(
+            (s) => s.sourceId === src.id && s.kind === 'pdf_page' && s.page === c.page,
+          );
+        const slideImagePaths: string[] = [];
+        for (const imgId of seg?.slideImageIds ?? []) {
+          const imgPath = this.store.resolveSlideMediaPath(courseId, src.id, imgId);
+          const ok = await fs
+            .stat(imgPath)
+            .then((st) => st.isFile() && st.size > 0)
+            .catch(() => false);
+          if (ok) slideImagePaths.push(imgPath);
+        }
+        if (slideImagePaths.length > 0) {
+          pdfPageInfos.push({
+            pdfPath: this.store.resolveCourseSubpath(courseId, src.relativePath),
+            sourceId: src.id,
+            sourceKind: 'pptx',
+            page: c.page,
+            slideImagePaths,
+          });
+        }
+      } else {
+        pdfPageInfos.push({
+          pdfPath: this.store.resolveCourseSubpath(courseId, src.relativePath),
+          sourceId: src.id,
+          sourceKind: 'pdf',
+          page: c.page,
+        });
+      }
       if (pdfPageInfos.length >= 4) break;
     }
     const pdfPageInfo = pdfPageInfos[0];
@@ -1983,7 +2266,6 @@ export class CourseNotesService {
     // Hydrate page text context across all cited pages for better solving accuracy
     let pageTextContext = '';
     if (chapter) {
-      const { segMap } = await this.loadHydratedCourseSegments(course);
       const citedTexts = [...new Set(citedSegmentIds)]
         .map((id) => segMap.get(id)?.text.trim() ?? '')
         .filter(Boolean);
@@ -2103,11 +2385,11 @@ export class CourseNotesService {
     const seenPageKey = new Set<string>();
 
     for (const c of question.citations) {
-      const sid =
-        c.sourceId ?? (c.kind === 'pdf' ? chapter?.pdfSourceId : chapter?.transcriptSourceId);
+      const isSlideCite = c.kind === 'pdf' || c.kind === 'pptx';
+      const sid = c.sourceId ?? (isSlideCite ? chapter?.pdfSourceId : chapter?.transcriptSourceId);
       if (sid) targetSourceIds.add(sid);
       if (c.segmentId) citedSegIds.add(c.segmentId);
-      if (c.kind === 'pdf' && typeof c.page === 'number' && sid) {
+      if (isSlideCite && typeof c.page === 'number' && sid) {
         const key = `${sid}:${c.page}`;
         if (!seenPageKey.has(key)) {
           seenPageKey.add(key);
@@ -2193,7 +2475,7 @@ export class CourseNotesService {
           continue;
         }
       }
-      if (c.kind === 'pdf' && typeof c.page === 'number') {
+      if ((c.kind === 'pdf' || c.kind === 'pptx') && typeof c.page === 'number') {
         const sid = c.sourceId ?? chapter?.pdfSourceId;
         if (!sid) continue;
         const pKey = `${sid}:${c.page}`;
@@ -2231,24 +2513,54 @@ export class CourseNotesService {
     if (!question) throw new NotFoundError(`题目不存在：${questionId}`);
     const chapter = chapters.find((c) => c.id === question.chapterId);
 
-    const pdfPageInfos: Array<{ pdfPath: string; sourceId: string; page: number }> = [];
+    const { segMap } = await this.loadHydratedCourseSegments(course);
+    const pdfPageInfos: PdfPageRenderTarget[] = [];
     const seenPdfPage = new Set<string>();
     for (const c of question.citations) {
-      if (c.kind !== 'pdf' || typeof c.page !== 'number') continue;
+      if ((c.kind !== 'pdf' && c.kind !== 'pptx') || typeof c.page !== 'number') continue;
       const sid = c.sourceId ?? chapter?.pdfSourceId;
       if (!sid) continue;
-      const src = course.sources.find((s) => s.id === sid && s.kind === 'pdf');
+      const src = course.sources.find(
+        (s) => s.id === sid && isCoursewareSourceKind(s.kind) && s.contentMode !== 'answer_key',
+      );
       if (!src) continue;
       const key = `${src.id}:${c.page}`;
       if (seenPdfPage.has(key)) continue;
       seenPdfPage.add(key);
-      const pdfPath = this.store.resolveCourseSubpath(courseId, src.relativePath);
-      const fileExists = await fs.access(pdfPath).then(
-        () => true,
-        () => false,
-      );
-      if (fileExists) {
-        pdfPageInfos.push({ pdfPath, sourceId: src.id, page: c.page });
+
+      if (src.kind === 'pptx') {
+        const seg =
+          (c.segmentId ? segMap.get(c.segmentId) : undefined) ??
+          [...segMap.values()].find(
+            (s) => s.sourceId === src.id && s.kind === 'pdf_page' && s.page === c.page,
+          );
+        const slideImagePaths: string[] = [];
+        for (const imgId of seg?.slideImageIds ?? []) {
+          const imgPath = this.store.resolveSlideMediaPath(courseId, src.id, imgId);
+          const ok = await fs
+            .stat(imgPath)
+            .then((st) => st.isFile() && st.size > 0)
+            .catch(() => false);
+          if (ok) slideImagePaths.push(imgPath);
+        }
+        if (slideImagePaths.length > 0) {
+          pdfPageInfos.push({
+            pdfPath: this.store.resolveCourseSubpath(courseId, src.relativePath),
+            sourceId: src.id,
+            sourceKind: 'pptx',
+            page: c.page,
+            slideImagePaths,
+          });
+        }
+      } else {
+        const pdfPath = this.store.resolveCourseSubpath(courseId, src.relativePath);
+        const fileExists = await fs.access(pdfPath).then(
+          () => true,
+          () => false,
+        );
+        if (fileExists) {
+          pdfPageInfos.push({ pdfPath, sourceId: src.id, sourceKind: 'pdf', page: c.page });
+        }
       }
       if (pdfPageInfos.length >= 4) break;
     }
@@ -2908,7 +3220,8 @@ export class CourseNotesService {
     courseId: string,
     input: {
       questionId: string;
-      status: MasteryStatus | null;
+      status?: MasteryStatus | null;
+      mistakeTag?: MistakeTag | null;
       lastAnswer?: string;
       incrementAttempt?: boolean;
       nowIso?: string;
@@ -2920,6 +3233,18 @@ export class CourseNotesService {
     dueSummary: DueReviewSummary;
   }> {
     this.assertWritable();
+    if (input.status === undefined && input.mistakeTag === undefined) {
+      throw new ValidationError('请提供 status 或 mistakeTag 字段');
+    }
+    if (input.mistakeTag !== undefined && input.mistakeTag !== null) {
+      const checkedTag = MistakeTagSchema.safeParse(input.mistakeTag);
+      if (!checkedTag.success) {
+        throw new ValidationError(
+          `无效的错因标签 mistakeTag：${String(input.mistakeTag)}（允许值：concept | formula | calculation | diagram | approach | null）`,
+        );
+      }
+    }
+
     const idemKey = input.idempotencyKey?.trim()
       ? `${courseId}:${input.questionId}:${input.idempotencyKey.trim()}`
       : null;
@@ -2954,15 +3279,10 @@ export class CourseNotesService {
           parsedNowMs !== null ? new Date(parsedNowMs).toISOString() : new Date().toISOString();
         const nowMs = parsedNowMs ?? Date.parse(now);
 
-        // Backfill any pre-existing legacy mastery history into study-activity.jsonl BEFORE appending new lines
-        // so the newly appended record is never counted twice!
-        if (input.status !== null && input.incrementAttempt !== false) {
-          await this.store.ensureStudyActivityBackfilledFromMastery(courseId);
-        }
-
         let entry: QuestionMasteryEntry | null = null;
         let appended = 0;
         let activityEventToRecord: StudyActivityEvent | null = null;
+
         if (input.status === null) {
           await appendRecord({
             op: 'delete',
@@ -2983,68 +3303,220 @@ export class CourseNotesService {
             delete rawItems[prev.questionId];
           }
         } else {
-          const validStatus = MasteryStatusSchema.parse(input.status);
-          const sm2 = computeNextReviewState(prev, validStatus, now, {
-            incrementAttempt: input.incrementAttempt,
-          });
-          const sameStatusNotDue =
+          // Reject contradictory payload: status omitted (tag-only edit) MUST NOT silently drop lastAnswer / incrementAttempt:true
+          if (
+            input.status === undefined &&
+            (input.lastAnswer !== undefined || input.incrementAttempt === true)
+          ) {
+            throw new ValidationError(
+              '仅更新错因标签时不可同时提交 lastAnswer 或 incrementAttempt=true，请同时传入 status。',
+            );
+          }
+
+          // Resolve effective status (allows status-omitted tag-only updates on existing wrong/review entries)
+          let validStatus: MasteryStatus;
+          if (input.status !== undefined) {
+            validStatus = MasteryStatusSchema.parse(input.status);
+          } else {
+            if (!prev) {
+              // Clearing mistakeTag on an unmarked question is an idempotent no-op
+              if (input.mistakeTag === null) {
+                const nextHashIndex = buildMasteryHashIndex(rawItems);
+                const boundItems: Record<string, QuestionMasteryEntry> = {};
+                for (const q of questions) {
+                  const hit = resolveQuestionMastery(q, rawItems, nextHashIndex);
+                  if (hit) {
+                    boundItems[q.id] = { ...hit, questionId: q.id, chapterId: q.chapterId };
+                  }
+                }
+                return {
+                  entry: null,
+                  summary: summarizeMastery(questions, boundItems),
+                  dueSummary: computeDueReviewSummary(questions, boundItems, nowMs),
+                };
+              }
+              throw new ValidationError('请先将题目标记为「错题」或「再看一遍」后再设置错因标签');
+            }
+            if (prev.status === 'mastered') {
+              if (input.mistakeTag === null) {
+                const cleanedEntry: QuestionMasteryEntry = {
+                  ...prev,
+                  questionId: question.id,
+                  chapterId: question.chapterId,
+                  dedupeHash: question.dedupeHash,
+                };
+                const hadDirtyTag =
+                  cleanedEntry.mistakeTag !== undefined && cleanedEntry.mistakeTag !== null;
+                delete cleanedEntry.mistakeTag;
+                if (hadDirtyTag) {
+                  await appendRecord({
+                    op: 'set',
+                    questionId: question.id,
+                    chapterId: question.chapterId,
+                    metaOnly: true,
+                    entry: cleanedEntry,
+                    at: now,
+                  });
+                  appended++;
+                  rawItems[question.id] = cleanedEntry;
+                  if (prev.questionId !== question.id) {
+                    await appendRecord({
+                      op: 'delete',
+                      questionId: prev.questionId,
+                      chapterId: prev.chapterId,
+                      metaOnly: true,
+                      at: now,
+                    });
+                    appended++;
+                    delete rawItems[prev.questionId];
+                  }
+                }
+                const nextHashIndex = buildMasteryHashIndex(rawItems);
+                const boundItems: Record<string, QuestionMasteryEntry> = {};
+                for (const q of questions) {
+                  const hit = resolveQuestionMastery(q, rawItems, nextHashIndex);
+                  if (hit) {
+                    boundItems[q.id] = { ...hit, questionId: q.id, chapterId: q.chapterId };
+                  }
+                }
+                return {
+                  entry: cleanedEntry,
+                  summary: summarizeMastery(questions, boundItems),
+                  dueSummary: computeDueReviewSummary(questions, boundItems, nowMs),
+                };
+              }
+              throw new ValidationError('已掌握题目无需设置错因标签');
+            }
+            validStatus = prev.status;
+          }
+
+          // Mistake tag rules:
+          // - mastered -> ALWAYS auto-clear mistakeTag
+          // - wrong / review + explicit mistakeTag -> set or clear (when null)
+          // - wrong / review + mistakeTag omitted -> preserve previous mistakeTag
+          const resolvedMistakeTag: MistakeTag | undefined =
+            validStatus === 'mastered'
+              ? undefined
+              : input.mistakeTag === null
+                ? undefined
+                : input.mistakeTag !== undefined
+                  ? input.mistakeTag
+                  : (prev?.mistakeTag ?? undefined);
+
+          // Tag-only edit: NEVER advances SM-2, NEVER increments attempts, NEVER appends study-activity.jsonl!
+          const isTagOnlyEdit =
             Boolean(prev) &&
             prev!.status === validStatus &&
-            prev!.nextReviewAt !== undefined &&
-            !isQuestionDueForReview(prev, nowMs);
-          const prevAnchorIso = prev?.lastReviewedAt ?? prev?.updatedAt;
-          const sm2Preserved =
-            Boolean(prev) &&
-            prev!.status === validStatus &&
-            prevAnchorIso === sm2.lastReviewedAt &&
-            prev!.nextReviewAt === sm2.nextReviewAt &&
-            prev!.easeFactor === sm2.easeFactor &&
-            prev!.repetitions === sm2.repetitions &&
-            prev!.intervalDays === sm2.intervalDays;
-          const nextAttempts =
-            input.incrementAttempt === false || sameStatusNotDue || sm2Preserved
-              ? (prev?.attempts ?? 1)
-              : (prev?.attempts ?? 0) + 1;
-          entry = {
-            questionId: question.id,
-            chapterId: question.chapterId,
-            dedupeHash: question.dedupeHash,
-            status: validStatus,
-            attempts: nextAttempts,
-            lastAnswer:
-              input.lastAnswer !== undefined ? input.lastAnswer.slice(0, 500) : prev?.lastAnswer,
-            updatedAt: sm2.lastReviewedAt,
-            ...sm2,
-          };
-          await appendRecord({
-            op: 'set',
-            questionId: question.id,
-            chapterId: question.chapterId,
-            entry,
-            at: now,
-          });
-          appended++;
-          rawItems[question.id] = entry;
-          if (prev && prev.questionId !== question.id) {
+            input.mistakeTag !== undefined &&
+            input.lastAnswer === undefined &&
+            input.incrementAttempt !== true;
+
+          if (isTagOnlyEdit && prev) {
+            const nextEntry: QuestionMasteryEntry = {
+              ...prev,
+              questionId: question.id,
+              chapterId: question.chapterId,
+              dedupeHash: question.dedupeHash,
+              status: validStatus,
+            };
+            if (resolvedMistakeTag) {
+              nextEntry.mistakeTag = resolvedMistakeTag;
+            } else {
+              delete nextEntry.mistakeTag;
+            }
+            entry = nextEntry;
             await appendRecord({
-              op: 'delete',
-              questionId: prev.questionId,
-              chapterId: prev.chapterId,
+              op: 'set',
+              questionId: question.id,
+              chapterId: question.chapterId,
+              metaOnly: true,
+              entry,
               at: now,
             });
             appended++;
-            delete rawItems[prev.questionId];
-          }
-          if (input.incrementAttempt !== false && !sameStatusNotDue && !sm2Preserved) {
-            activityEventToRecord = {
-              id: newId('act'),
-              kind: 'practice',
-              at: now,
+            rawItems[question.id] = entry;
+            if (prev.questionId !== question.id) {
+              await appendRecord({
+                op: 'delete',
+                questionId: prev.questionId,
+                chapterId: prev.chapterId,
+                metaOnly: true,
+                at: now,
+              });
+              appended++;
+              delete rawItems[prev.questionId];
+            }
+          } else {
+            // Backfill any pre-existing legacy mastery history into study-activity.jsonl BEFORE appending new lines
+            // so the newly appended record is never counted twice!
+            if (input.incrementAttempt !== false) {
+              await this.store.ensureStudyActivityBackfilledFromMastery(courseId);
+            }
+            const sm2 = computeNextReviewState(prev, validStatus, now, {
+              incrementAttempt: input.incrementAttempt,
+            });
+            const sameStatusNotDue =
+              Boolean(prev) &&
+              prev!.status === validStatus &&
+              prev!.nextReviewAt !== undefined &&
+              !isQuestionDueForReview(prev, nowMs);
+            const prevAnchorIso = prev?.lastReviewedAt ?? prev?.updatedAt;
+            const sm2Preserved =
+              Boolean(prev) &&
+              prev!.status === validStatus &&
+              prevAnchorIso === sm2.lastReviewedAt &&
+              prev!.nextReviewAt === sm2.nextReviewAt &&
+              prev!.easeFactor === sm2.easeFactor &&
+              prev!.repetitions === sm2.repetitions &&
+              prev!.intervalDays === sm2.intervalDays;
+            const isMetaOnlyNoAdvance =
+              input.incrementAttempt === false || sameStatusNotDue || sm2Preserved;
+            const nextAttempts = isMetaOnlyNoAdvance
+              ? (prev?.attempts ?? 1)
+              : (prev?.attempts ?? 0) + 1;
+            entry = {
               questionId: question.id,
               chapterId: question.chapterId,
-              count: 1,
+              dedupeHash: question.dedupeHash,
               status: validStatus,
+              ...(resolvedMistakeTag ? { mistakeTag: resolvedMistakeTag } : {}),
+              attempts: nextAttempts,
+              lastAnswer:
+                input.lastAnswer !== undefined ? input.lastAnswer.slice(0, 500) : prev?.lastAnswer,
+              updatedAt: sm2.lastReviewedAt,
+              ...sm2,
             };
+            await appendRecord({
+              op: 'set',
+              questionId: question.id,
+              chapterId: question.chapterId,
+              ...(isMetaOnlyNoAdvance ? { metaOnly: true } : {}),
+              entry,
+              at: now,
+            });
+            appended++;
+            rawItems[question.id] = entry;
+            if (prev && prev.questionId !== question.id) {
+              await appendRecord({
+                op: 'delete',
+                questionId: prev.questionId,
+                chapterId: prev.chapterId,
+                at: now,
+              });
+              appended++;
+              delete rawItems[prev.questionId];
+            }
+            if (!isMetaOnlyNoAdvance) {
+              activityEventToRecord = {
+                id: newId('act'),
+                kind: 'practice',
+                at: now,
+                questionId: question.id,
+                chapterId: question.chapterId,
+                count: 1,
+                status: validStatus,
+              };
+            }
           }
         }
 
@@ -3203,7 +3675,7 @@ export class CourseNotesService {
 
     const list: MissingScanPageInfo[] = [];
     for (const src of course.sources) {
-      if (src.kind !== 'pdf' || !src.pages) continue;
+      if (!isCoursewareSourceKind(src.kind) || !src.pages) continue;
       if (targetChapter && targetChapter.pdfSourceId !== src.id) continue;
       for (const p of src.pages) {
         if (
@@ -3274,7 +3746,8 @@ export class CourseNotesService {
         }
         const src = course.sources.find((s) => s.id === input.sourceId);
         if (!src) throw new NotFoundError(`来源不存在：${input.sourceId}`);
-        if (src.kind !== 'pdf') throw new ValidationError(`来源 ${src.name} 不是 PDF 文件`);
+        if (!isCoursewareSourceKind(src.kind))
+          throw new ValidationError(`来源 ${src.name} 不是 PDF/PPTX 课件文件`);
         const maxPage = src.pageCount ?? src.pages?.length ?? 0;
         if (maxPage > 0 && input.page > maxPage) {
           throw new ValidationError(`页码 ${input.page} 超出 ${src.name} 总页数 ${maxPage}`);
@@ -4049,6 +4522,9 @@ export class CourseNotesService {
                 chapterId: question.chapterId,
                 dedupeHash: question.dedupeHash,
                 status: mappedStatus,
+                ...(mappedStatus !== 'mastered' && prev?.mistakeTag
+                  ? { mistakeTag: prev.mistakeTag }
+                  : {}),
                 attempts: nextAttempts,
                 lastAnswer:
                   item.userAnswer !== undefined ? item.userAnswer.slice(0, 500) : prev?.lastAnswer,
@@ -4150,7 +4626,15 @@ export class CourseNotesService {
                         current!.updatedAt === afterEntry.updatedAt &&
                         current!.lastReviewedAt === afterEntry.lastReviewedAt &&
                         current!.status === afterEntry.status &&
-                        current!.attempts === afterEntry.attempts;
+                        current!.attempts === afterEntry.attempts &&
+                        (current!.mistakeTag ?? undefined) ===
+                          (afterEntry.mistakeTag ?? undefined) &&
+                        (current!.lastAnswer ?? undefined) ===
+                          (afterEntry.lastAnswer ?? undefined) &&
+                        current!.intervalDays === afterEntry.intervalDays &&
+                        current!.easeFactor === afterEntry.easeFactor &&
+                        current!.repetitions === afterEntry.repetitions &&
+                        current!.nextReviewAt === afterEntry.nextReviewAt;
                   if (!stillOurs) continue;
 
                   const beforeEntry = rollbackBefore.get(key);

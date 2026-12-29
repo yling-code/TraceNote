@@ -1,3 +1,4 @@
+import { sniffSlideImageFormat } from '../parsers/pptx-parser.js';
 import { UpstreamProviderError } from '../storage/fs-store.js';
 import { VLM_OCR_DEFAULT_PROMPT } from '../types/constants.js';
 import type { ProviderConfig } from '../types/schemas.js';
@@ -156,10 +157,13 @@ export class OpenAICompatProvider implements LLMProvider, VLMProvider {
           type: 'text',
           text: req.prompt ?? VLM_OCR_DEFAULT_PROMPT,
         },
-        ...allBuffers.map((buf) => ({
-          type: 'image_url',
-          image_url: { url: `data:image/png;base64,${buf.toString('base64')}` },
-        })),
+        ...allBuffers.map((buf) => {
+          const mime = sniffSlideImageFormat(buf)?.mimeType ?? 'image/png';
+          return {
+            type: 'image_url',
+            image_url: { url: `data:${mime};base64,${buf.toString('base64')}` },
+          };
+        }),
       ],
     });
     const data = await this.postChat(

@@ -1,5 +1,6 @@
 import { ALIGNMENT_THRESHOLDS } from '../types/constants.js';
 import type { AlignmentEvidence, Chapter, Segment, Source } from '../types/schemas.js';
+import { isCoursewareSourceKind } from '../utils/chapter-groups.js';
 import { formatTimestamp } from '../utils/citation-format.js';
 import { extractTokens, selectDistinctKeywords } from '../utils/text-utils.js';
 
@@ -33,7 +34,7 @@ const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function buildWindows(sources: Source[], segsBySource: Map<string, Segment[]>): TranscriptWindow[] {
   const out: TranscriptWindow[] = [];
   for (const src of [...sources]
-    .filter((s) => s.kind !== 'pdf')
+    .filter((s) => !isCoursewareSourceKind(s.kind))
     .sort((a, b) => a.order - b.order)) {
     const segs = segsBySource.get(src.id) ?? [];
     let cur: Segment[] = [];
@@ -220,8 +221,8 @@ export function alignChaptersWithTranscripts(params: {
   sources: Source[];
   segmentsBySource: Map<string, Segment[]>;
 }): Chapter[] {
-  const hasPdf = params.sources.some((s) => s.kind === 'pdf');
-  const hasTr = params.sources.some((s) => s.kind !== 'pdf');
+  const hasPdf = params.sources.some((s) => isCoursewareSourceKind(s.kind));
+  const hasTr = params.sources.some((s) => !isCoursewareSourceKind(s.kind));
   if (!hasPdf || !hasTr || !params.chapters.length) {
     return params.chapters.map((c) => ({ ...c, alignment: null }));
   }

@@ -36,6 +36,7 @@ export {
   type StudyAnalyticsQueryOptions,
   type SubmitExamSessionInput,
   type SubmitExamSessionResult,
+  type UpdateCourseMetaInput,
   type UpdateQuestionOverrideInput,
 } from './service.js';
 export {
@@ -48,7 +49,10 @@ export {
   ReadOnlyCourseError,
   ReadOnlyDemoError,
   SAFE_QUESTION_IMAGE_ID_RE,
+  SAFE_SLIDE_IMAGE_ID_RE,
   assertSafeQuestionImageId,
+  assertSafeSlideImageId,
+  compareCoursesForList,
   applyQuestionOverride,
   applyQuestionOverrides,
   buildQuestionOverrideHashIndex,
@@ -59,7 +63,12 @@ export {
   writeFileAtomic,
 } from './storage/fs-store.js';
 export { findWorkspaceRoot, loadRootEnvOnce, resolveDefaultDataDir } from './storage/env.js';
-export { ConfigStore, resolveEffectiveLlm, resolveEffectiveVlm } from './storage/config-store.js';
+export {
+  ConfigStore,
+  normalizeBaseUrlForCompare,
+  resolveEffectiveLlm,
+  resolveEffectiveVlm,
+} from './storage/config-store.js';
 export {
   DEFAULT_MAX_JSON_ENTRY_BYTES,
   exportCourseBundle,
@@ -91,6 +100,30 @@ export {
 } from './utils/zip-archive.js';
 export { parsePdfFile, resolvePdfjsAssetUrls, type ParsedPdfResult } from './parsers/pdf-parser.js';
 export {
+  MAX_XML_ATTRS_PER_ELEMENT,
+  MAX_XML_DEPTH,
+  MAX_XML_NODES,
+  PPTX_MAX_IMAGES_PER_SLIDE,
+  PPTX_MAX_IMAGE_BYTES,
+  PPTX_MAX_IMAGE_DIMENSION,
+  PPTX_MAX_IMAGE_PIXELS,
+  PPTX_MAX_TOTAL_MEDIA_BYTES,
+  PPTX_MAX_XML_ENTRY_BYTES,
+  PPTX_MIN_IMAGE_BYTES,
+  assertNotLegacyPptFile,
+  decodeXmlEntities,
+  getSlideBodyOnlyText,
+  isImageDimensionWithinLimits,
+  isOle2CompoundMagic,
+  parsePptxFile,
+  parseXmlTree,
+  readImageDimensions,
+  resolveOoxmlTarget,
+  sniffSlideImageFormat,
+  type ParsePptxOptions,
+  type ParsedPptxResult,
+} from './parsers/pptx-parser.js';
+export {
   checkPdftoppmAvailable,
   isAllowedPdftoppmBinary,
   renderPdfPageToPng,
@@ -109,6 +142,7 @@ export {
 } from './pipeline/exercise-detector.js';
 export {
   BRIDGE_HASH_MODEL,
+  computePptxSlideImageFingerprint,
   computeVlmPageInputHash,
   evaluateExerciseChapterCache,
   isBridgeProvidedArtifact,

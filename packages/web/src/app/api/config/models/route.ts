@@ -35,9 +35,15 @@ export async function POST(req: Request): Promise<NextResponse> {
         }
       : undefined;
 
+    const profileId =
+      typeof b.profileId === 'string' && b.profileId.trim().length > 0
+        ? b.profileId.trim().slice(0, 80)
+        : undefined;
+
     const result = await getService().listProviderModels({
       target,
       ...(sanitizedDraft ? { draft: sanitizedDraft } : {}),
+      ...(profileId ? { profileId } : {}),
     });
     return NextResponse.json(result, { status: 200 });
   } catch (err) {

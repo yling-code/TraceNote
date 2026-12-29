@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import { PdftoppmMissingError, renderPdfPageToPng } from '../parsers/pdf-vlm.js';
 import type { LLMProvider, VLMProvider } from '../providers/types.js';
 import { ValidationError } from '../storage/fs-store.js';
@@ -10,6 +11,7 @@ import {
   type Diagram,
   type Question,
   type QuestionSolvedBy,
+  type SourceKind,
   type UsageStats,
 } from '../types/schemas.js';
 import {
@@ -24,7 +26,17 @@ export type QuestionSolveMode = 'auto' | 'text' | 'vision' | 'diagram_only';
 export interface PdfPageRenderTarget {
   pdfPath: string;
   sourceId: string;
+  sourceKind?: SourceKind;
   page: number;
+  /** Pre-resolved local slide-media image paths for PPTX slides (zero pdftoppm dependency). */
+  slideImagePaths?: string[];
+}
+
+export interface VisionAttachmentDescriptor {
+  sourceKind: 'pdf' | 'pptx';
+  page: number;
+  subIndex?: number;
+  subTotal?: number;
 }
 
 export interface SolveSingleQuestionParams {
@@ -184,26 +196,60 @@ export function extractExplicitPlainTextAnswer(
   return { answer, explanation };
 }
 
+export function formatVisionAttachmentSummary(
+  visionImages?: VisionAttachmentDescriptor[],
+  visionPages?: number[],
+): { headerDesc: string; mappingLines: string[] } | null {
+  if (visionImages && visionImages.length > 0) {
+    const hasPptx = visionImages.some((v) => v.sourceKind === 'pptx');
+    const hasPdf = visionImages.some((v) => v.sourceKind === 'pdf');
+    const mappingLines = visionImages.map((v, idx) =>
+      v.sourceKind === 'pptx'
+        ? `- 图 ${idx + 1}：PPTX 幻灯片第 ${v.page} 页${v.subTotal && v.subTotal > 1 ? `第 ${v.subIndex ?? 1}/${v.subTotal} 张` : ''}嵌入原图`
+        : `- 图 ${idx + 1}：原书 PDF 第 ${v.page} 页整页截图`,
+    );
+    const headerDesc =
+      visionImages.length === 1
+        ? visionImages[0]!.sourceKind === 'pptx'
+          ? `PPTX 幻灯片第 ${visionImages[0]!.page} 页嵌入原图`
+          : `原书第 ${visionImages[0]!.page} 页`
+        : hasPptx && !hasPdf
+          ? `PPTX 幻灯片嵌入原图（共 ${visionImages.length} 张，按下方编号顺序附后）`
+          : `课件与原书视觉材料（共 ${visionImages.length} 张，按下方编号顺序附后）`;
+    return { headerDesc, mappingLines };
+  }
+  if (visionPages && visionPages.length > 0) {
+    const headerDesc =
+      visionPages.length === 1
+        ? `原书第 ${visionPages[0]} 页`
+        : `原书跨页：第 ${visionPages.join('、')} 页（共 ${visionPages.length} 张页面截图，按页码先后顺序附后）`;
+    return { headerDesc, mappingLines: [] };
+  }
+  return null;
+}
+
 export function buildQuestionPromptBody(params: {
   question: Question;
   chapterTitle?: string;
   pageTextContext?: string;
   includeDiagram: boolean;
   visionPages?: number[];
+  visionImages?: VisionAttachmentDescriptor[];
 }): string {
-  const { question, chapterTitle, pageTextContext, includeDiagram, visionPages } = params;
+  const { question, chapterTitle, pageTextContext, includeDiagram, visionPages, visionImages } =
+    params;
   const lines: string[] = [];
-  if (visionPages && visionPages.length > 0) {
-    const pageDesc =
-      visionPages.length === 1
-        ? `原书第 ${visionPages[0]} 页`
-        : `原书跨页：第 ${visionPages.join('、')} 页（共 ${visionPages.length} 张页面截图，按页码先后顺序附后）`;
+  const visionSummary = formatVisionAttachmentSummary(visionImages, visionPages);
+  if (visionSummary) {
     lines.push(
-      `# 单题看图求解（${pageDesc}）`,
-      '请结合所附原书页面截图中的插图、坐标、标注与公式，精准求解下方指定题目，并仅输出合法 JSON：{"answer":"最终答案","explanation":"完整推导步骤","diagram":可选}。',
+      `# 单题看图求解（${visionSummary.headerDesc}）`,
+      '请结合所附原页截图/幻灯片嵌入原图中的插图、坐标、标注与公式，精准求解下方指定题目，并仅输出合法 JSON：{"answer":"最终答案","explanation":"完整推导步骤","diagram":可选}。',
+      ...(visionSummary.mappingLines.length > 0
+        ? ['【附图顺序与来源映射】', ...visionSummary.mappingLines]
+        : []),
       question.sourceNumber
-        ? `【严格聚焦】整页截图可能包含多道相邻题目或无关插图。你必须**只求解题号「${question.sourceNumber}」且与下方题干完全匹配的这一道题**，忽略同页上的其他题目与图形。`
-        : '【严格聚焦】整页截图可能包含多道相邻题目或无关插图。你必须**只求解与下方题干完全匹配的这一道题**，忽略同页上的其他题目与图形。',
+        ? `【严格聚焦】整页截图或幻灯片插图可能包含多道相邻题目或无关图形。你必须**只求解题号「${question.sourceNumber}」且与下方题干完全匹配的这一道题**，忽略同页上的其他题目与图形。`
+        : '【严格聚焦】整页截图或幻灯片插图可能包含多道相邻题目或无关图形。你必须**只求解与下方题干完全匹配的这一道题**，忽略同页上的其他题目与图形。',
       '正文公式使用标准 LaTeX（$...$ / $$...$$），JSON 字符串反斜杠双写；严禁输出 ASCII 字符画。',
       includeDiagram ? DIAGRAM_PROMPT_GUIDANCE : '本次不要输出 diagram 字段（忽略 diagram）。',
     );
@@ -338,16 +384,19 @@ export async function solveSingleQuestion(
       : params.pdfPageInfo
         ? [params.pdfPageInfo]
         : [];
+  const needsPdftoppm = resolvedPdfPages.some((t) => t.sourceKind !== 'pptx');
 
   let solvedBy: QuestionSolvedBy;
   if (requestedMode === 'vision') {
     if (resolvedPdfPages.length === 0) {
-      throw new ValidationError('本题缺少原书 PDF 页码出处，无法使用看图重解。');
+      throw new ValidationError(
+        '本题缺少可用的原书 PDF / PPTX 课件页码或插图出处，无法使用看图重解。',
+      );
     }
     if (!params.vlm) {
       throw new ValidationError('尚未配置视觉模型（VLM），请先在设置页配置 VLM 后再启用看图重解。');
     }
-    if (!params.hasPdftoppm && !params.renderPdfPage) {
+    if (needsPdftoppm && !params.hasPdftoppm && !params.renderPdfPage) {
       throw new PdftoppmMissingError(params.pdftoppmPath || 'pdftoppm');
     }
     solvedBy = 'vision';
@@ -356,24 +405,46 @@ export async function solveSingleQuestion(
       figInfo.hasFigure &&
       resolvedPdfPages.length > 0 &&
       Boolean(params.vlm) &&
-      (params.hasPdftoppm || Boolean(params.renderPdfPage));
+      (!needsPdftoppm || params.hasPdftoppm || Boolean(params.renderPdfPage));
     solvedBy = canVision ? 'vision' : 'text';
   } else {
     solvedBy = 'text';
   }
 
   if (solvedBy === 'vision') {
-    const renderOne = async (target: PdfPageRenderTarget): Promise<Buffer> =>
-      params.renderPdfPage
-        ? params.renderPdfPage(target.pdfPath, target.page)
-        : renderPdfPageToPng(target.pdfPath, target.page, {
-            binaryPath: params.pdftoppmPath,
-            signal: params.signal,
-          });
-
     const pngBuffers: Buffer[] = [];
+    const visionImages: VisionAttachmentDescriptor[] = [];
     for (const target of resolvedPdfPages) {
-      pngBuffers.push(await renderOne(target));
+      if (target.sourceKind === 'pptx') {
+        const imgPaths = target.slideImagePaths ?? [];
+        if (imgPaths.length === 0) {
+          throw new ValidationError(
+            `PPTX 第 ${target.page} 页未包含可读取的嵌入原图，无法执行看图求解。`,
+          );
+        }
+        for (let i = 0; i < imgPaths.length; i++) {
+          const buf = await fs.readFile(imgPaths[i]!);
+          if (buf.length === 0) {
+            throw new ValidationError(`PPTX 第 ${target.page} 页嵌入原图为空，无法执行看图求解。`);
+          }
+          pngBuffers.push(buf);
+          visionImages.push({
+            sourceKind: 'pptx',
+            page: target.page,
+            subIndex: i + 1,
+            subTotal: imgPaths.length,
+          });
+        }
+      } else {
+        const buf = params.renderPdfPage
+          ? await params.renderPdfPage(target.pdfPath, target.page)
+          : await renderPdfPageToPng(target.pdfPath, target.page, {
+              binaryPath: params.pdftoppmPath,
+              signal: params.signal,
+            });
+        pngBuffers.push(buf);
+        visionImages.push({ sourceKind: 'pdf', page: target.page });
+      }
     }
 
     const primaryPage = resolvedPdfPages[0]!;
@@ -384,6 +455,7 @@ export async function solveSingleQuestion(
       pageTextContext: params.pageTextContext,
       includeDiagram,
       visionPages: allPageNums,
+      visionImages,
     });
 
     let totalIn = 0;

@@ -20,7 +20,12 @@ export async function GET(req: Request, ctx: Ctx): Promise<Response> {
     const found = await svc.getSourceFilePath(id, sourceId);
     if (!found) return NextResponse.json({ error: `原文文件不存在：${sourceId}` }, { status: 404 });
     const total = (await fs.stat(found.filePath)).size;
-    const ct = found.source.kind === 'pdf' ? 'application/pdf' : 'text/plain; charset=utf-8';
+    const ct =
+      found.source.kind === 'pdf'
+        ? 'application/pdf'
+        : found.source.kind === 'pptx'
+          ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+          : 'text/plain; charset=utf-8';
     const range = req.headers.get('range');
     if (range) {
       const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());

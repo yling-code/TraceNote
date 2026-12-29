@@ -71,16 +71,17 @@ export function formatCourseDetail(
   }
   lines.push(`来源文件（${course.sources.length}）：`);
   for (const s of course.sources) {
+    const isSlide = s.kind === 'pdf' || s.kind === 'pptx';
     const modeTag =
-      s.kind === 'pdf' && s.contentMode && s.contentMode !== 'auto'
-        ? `, 模式=${s.contentMode}`
-        : '';
+      isSlide && s.contentMode && s.contentMode !== 'auto' ? `, 模式=${s.contentMode}` : '';
     const extra =
-      s.kind === 'pdf'
-        ? `${s.pageCount ?? 0} 页${modeTag}`
-        : s.hasTimestamps
-          ? `${s.paragraphCount ?? 0} 句字幕`
-          : `${s.paragraphCount ?? 0} 段落`;
+      s.kind === 'pptx'
+        ? `${s.pageCount ?? 0} 页幻灯片${modeTag}`
+        : s.kind === 'pdf'
+          ? `${s.pageCount ?? 0} 页${modeTag}`
+          : s.hasTimestamps
+            ? `${s.paragraphCount ?? 0} 句字幕`
+            : `${s.paragraphCount ?? 0} 段落`;
     lines.push(`  - [${s.kind}] ${s.name} (${extra}, ${s.charCount} 字)`);
   }
   if (extras?.chapters?.length) {

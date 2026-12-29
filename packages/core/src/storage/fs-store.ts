@@ -148,10 +148,27 @@ export async function sha256File(filePath: string): Promise<{ sha256: string; by
 export const SAFE_QUESTION_IMAGE_ID_RE =
   /^[a-zA-Z0-9][a-zA-Z0-9_-]{2,80}\.(?:png|jpg|jpeg|webp|gif)$/;
 
+export const SAFE_SLIDE_IMAGE_ID_RE = SAFE_QUESTION_IMAGE_ID_RE;
+
 export function assertSafeQuestionImageId(imageId: string): void {
   if (!SAFE_QUESTION_IMAGE_ID_RE.test(imageId)) {
     throw new ValidationError(`非法图片 ID：${imageId}`);
   }
+}
+
+export function assertSafeSlideImageId(imageId: string): void {
+  if (!SAFE_SLIDE_IMAGE_ID_RE.test(imageId)) {
+    throw new ValidationError(`非法课件图片 ID：${imageId}`);
+  }
+}
+
+/** Deterministic course list comparator: active before archived, pinned before unpinned, newest first. */
+export function compareCoursesForList(a: Course, b: Course): number {
+  const archDiff = (a.archived ? 1 : 0) - (b.archived ? 1 : 0);
+  if (archDiff !== 0) return archDiff;
+  const pinDiff = (a.pinned ? 0 : 1) - (b.pinned ? 0 : 1);
+  if (pinDiff !== 0) return pinDiff;
+  return b.updatedAt.localeCompare(a.updatedAt);
 }
 
 export function buildQuestionOverrideHashIndex(
@@ -564,6 +581,14 @@ export class FSStore {
     return run;
   }
 
+  /**
+   * Serialize all config & demo-course lifecycle mutations across both in-process async tasks
+   * (`enqueueWrite('config')`) and cross-process writers (`config.json.lock`).
+   */
+  withConfigLock<T>(fn: () => Promise<T>): Promise<T> {
+    return this.enqueueWrite('config', () => withFileLock(`${this.configPath()}.lock`, fn));
+  }
+
   /** Exposed for tests verifying writeQueues cleans up idle keys without unbounded growth (P3-2). */
   getActiveWriteQueueSize(): number {
     return this.writeQueues.size;
@@ -632,7 +657,7 @@ export class FSStore {
     );
     if (!hasIndex) return this.rebuildCoursesIndex();
     const indexed = await readJsonl(this.coursesIndexPath(), CourseSchema);
-    return indexed.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return indexed.sort(compareCoursesForList);
   }
 
   rebuildCoursesIndex(): Promise<Course[]> {
@@ -649,7 +674,7 @@ export class FSStore {
         ).catch(() => null);
         if (c) courses.push(c);
       }
-      courses.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      courses.sort(compareCoursesForList);
       await writeFileAtomic(
         this.coursesIndexPath(),
         courses.map((c) => JSON.stringify(c)).join('\n') + (courses.length ? '\n' : ''),
@@ -1012,6 +1037,20 @@ export class FSStore {
     return this.resolveCourseSubpath(cid, path.posix.join('artifacts', 'question-images', imageId));
   }
 
+  slideMediaDir(cid: string, sourceId: string): string {
+    assertSafeId(sourceId, 'sourceId');
+    return this.resolveCourseSubpath(cid, path.posix.join('artifacts', 'slide-media', sourceId));
+  }
+
+  resolveSlideMediaPath(cid: string, sourceId: string, imageId: string): string {
+    assertSafeId(sourceId, 'sourceId');
+    assertSafeSlideImageId(imageId);
+    return this.resolveCourseSubpath(
+      cid,
+      path.posix.join('artifacts', 'slide-media', sourceId, imageId),
+    );
+  }
+
   async saveQuestionImage(cid: string, imageId: string, bytes: Buffer): Promise<string> {
     const fullPath = this.resolveQuestionImagePath(cid, imageId);
     await writeFileAtomic(fullPath, bytes);
@@ -1156,6 +1195,7 @@ export class FSStore {
     let idx = 0;
     for (const rec of rawMastery) {
       if (rec.op !== 'set' && rec.op !== undefined) continue;
+      if (rec.metaOnly) continue;
       let atIso: string | null = null;
       for (const cand of [rec.at, rec.entry?.lastReviewedAt, rec.entry?.updatedAt]) {
         atIso = normalizeLegacyActivityIso(cand);

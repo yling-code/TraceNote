@@ -85,6 +85,8 @@ export function hydrateSegmentText(params: {
       segment: {
         ...segment,
         text: mergedText,
+        originalText: baseText,
+        vlmOcrText: vlmArtifact.text,
         isManualOverride: false,
         warning: undefined,
       },

@@ -1,3 +1,4 @@
+import { getSlideBodyOnlyText } from '../parsers/pptx-parser.js';
 import type { PdfOutlineItem, PdfPageMeta, Segment, Source } from '../types/schemas.js';
 import { isPageInRanges } from '../utils/quiz-utils.js';
 
@@ -200,10 +201,29 @@ export function classifySourceExercisePages(
   for (const s of segments) {
     if (s.page !== undefined) segByPage.set(s.page, s);
   }
-  const readSegText = (seg?: Segment) =>
-    options?.useHydratedText
-      ? seg?.text || seg?.originalText || ''
-      : (seg?.originalText ?? seg?.text ?? '');
+  const readSegText = (seg?: Segment) => {
+    if (!seg) return '';
+    // Exclude PPTX speaker notes from structural exercise-page heuristics so oral notes never flip lecture decks to exercise mode!
+    if (!options?.useHydratedText) {
+      if (seg.slideBodyText !== undefined || seg.speakerNotes) {
+        return getSlideBodyOnlyText(seg);
+      }
+      return seg.originalText ?? seg.text ?? '';
+    }
+    const baseBody =
+      seg.slideBodyText !== undefined || seg.speakerNotes
+        ? getSlideBodyOnlyText(seg)
+        : (seg.originalText ?? seg.text ?? '');
+    if (seg.vlmOcrText?.trim()) {
+      return baseBody ? `${baseBody}\n${seg.vlmOcrText}` : seg.vlmOcrText;
+    }
+    const hydrated = seg.text || seg.originalText || '';
+    if (seg.speakerNotes) {
+      const notesMarker = `\n\n[演讲者备注]\n${seg.speakerNotes.trim()}`;
+      return hydrated.replace(notesMarker, '').trim();
+    }
+    return hydrated;
+  };
 
   const pageCount = source.pageCount ?? basePages.length;
   const outlineExPages = outlineExercisePages(source.outline ?? [], pageCount);

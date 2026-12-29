@@ -1,3 +1,4 @@
+import { getSlideBodyOnlyText } from '../parsers/pptx-parser.js';
 import { CHAPTER_LIMITS } from '../types/constants.js';
 import type {
   Chapter,
@@ -8,7 +9,11 @@ import type {
   Segment,
   Source,
 } from '../types/schemas.js';
-import { buildUniquePdfGroupTitles, stripPdfExtension } from '../utils/chapter-groups.js';
+import {
+  buildUniquePdfGroupTitles,
+  isCoursewareSourceKind,
+  stripPdfExtension,
+} from '../utils/chapter-groups.js';
 import { extractTokens, jaccardSimilarity, selectDistinctKeywords } from '../utils/text-utils.js';
 import { classifySourceExercisePages, type PageExerciseSignal } from './exercise-detector.js';
 
@@ -506,6 +511,256 @@ function chapterizePdf(
   return drafts;
 }
 
+const PPTX_STRONG_SECTION_RE =
+  /^(?:第[一二三四五六七八九十百0-9]+[章讲节回篇部分]|Part\s+\d+|Chapter\s+\d+|Section\s+\d+|Lecture\s+\d+|Unit\s+\d+)/i;
+const PPTX_TRAILING_META_RE =
+  /^(?:谢谢(?:观看|聆听|大家)?|感谢(?:观看|聆听|大家)?|致谢|结束|完|参考文献|参考资料|主要参考文献|thanks?(?:\s+you)?|q\s*&\s*a|references|bibliography|acknowledgments?)[!！.。?？\s]*$/i;
+const PPTX_COVER_TITLE_RE =
+  /^(?:目\s*录|提纲|大纲|课程大纲|课程简介|内容提要|教学安排|授课计划|\bcontents\b|\btable\s+of\s+contents\b|\boutline\b|\bagenda\b|\bsyllabus\b)(?:[\s:：·—-].*)?$/i;
+const PPTX_COVER_META_LINE_RE =
+  /^(?:(?:主讲|授课教师|任课教师|讲师|报告人|汇报人|指导教师|学院|学校|单位|专业|班级)\s*[:：]|(?:目\s*录|提纲|大纲|课程简介|\bcontents\b|\btable\s+of\s+contents\b|\boutline\b|\bagenda\b|\bsyllabus\b)$)/i;
+const PPTX_AFFILIATION_LINE_RE =
+  /^[\u4e00-\u9fffA-Za-z0-9\s·]{2,22}(?:大学|学院|系|研究所|实验室)$/;
+
+function isPptxLeadingMetaSlide(seg: Segment, slideIndexFromOne: number): boolean {
+  const title = seg.slideTitle?.trim() ?? '';
+  if (title && (isNonContentMetaBookmarkTitle(title) || PPTX_COVER_TITLE_RE.test(title))) {
+    return true;
+  }
+  if (seg.pageKind === 'scanned') return false;
+  // Strictly inspect slide body ONLY (excluding `[演讲者备注]` speaker notes)
+  const body = getSlideBodyOnlyText(seg).trim();
+  const compactChars = body.replace(/\s+/g, '').length;
+  if (compactChars === 0) return true;
+  if (MATH_DERIVATION_RE.test(body) && compactChars >= 80) return false;
+  const lines = body
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (compactChars < 240 && lines.length <= 10) {
+    const hasAnchoredCoverMeta = lines.some((ln) => PPTX_COVER_META_LINE_RE.test(ln));
+    if (hasAnchoredCoverMeta) return true;
+    // Only treat standalone university/school affiliation line as cover metadata on the first slide (slide 1)
+    if (
+      slideIndexFromOne === 1 &&
+      compactChars < 140 &&
+      lines.some((ln) => PPTX_AFFILIATION_LINE_RE.test(ln))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPptxTrailingMetaSlide(seg: Segment): boolean {
+  if (seg.pageKind === 'scanned') return false;
+  const title = seg.slideTitle?.trim() ?? '';
+  if (title && (isNonContentMetaBookmarkTitle(title) || PPTX_TRAILING_META_RE.test(title))) {
+    return true;
+  }
+  const body = getSlideBodyOnlyText(seg).trim();
+  const compactChars = body.replace(/\s+/g, '').length;
+  if (compactChars > 0 && compactChars < 80 && PPTX_TRAILING_META_RE.test(body)) return true;
+  return false;
+}
+
+function buildBalancedPptxChunks(
+  startPage: number,
+  endPage: number,
+  targetSize: number,
+): Array<{ start: number; end: number }> {
+  const total = endPage - startPage + 1;
+  if (total <= 0) return [];
+  if (total <= targetSize + 1) {
+    return [{ start: startPage, end: endPage }];
+  }
+  const ranges: Array<{ start: number; end: number }> = [];
+  let p = startPage;
+  while (p <= endPage) {
+    const remaining = endPage - p + 1;
+    if (remaining <= targetSize + 1) {
+      ranges.push({ start: p, end: endPage });
+      break;
+    }
+    if (remaining < targetSize + 3) {
+      // Split evenly (e.g. 9 -> 5 + 4) to avoid a tiny 1-2 slide orphan chunk
+      const firstLen = Math.ceil(remaining / 2);
+      ranges.push({ start: p, end: p + firstLen - 1 });
+      p += firstLen;
+    } else {
+      ranges.push({ start: p, end: p + targetSize - 1 });
+      p += targetSize;
+    }
+  }
+  return ranges;
+}
+
+function chapterizePptx(
+  source: Source,
+  segments: Segment[],
+  maxChars: number,
+  allowExerciseSplit: boolean,
+): DraftPdfChapter[] {
+  const pageMap = new Map(segments.filter((s) => s.page !== undefined).map((s) => [s.page!, s]));
+  const maxMappedPage = pageMap.size > 0 ? Math.max(...pageMap.keys()) : 0;
+  const pageCount = Math.max(source.pageCount ?? 0, segments.length, maxMappedPage);
+  if (!pageCount) return [];
+
+  // If PowerPoint explicit sections (<p14:sectionLst>) exist in outline, reuse outline chapterizer
+  if (source.outline && source.outline.length >= 1) {
+    return chapterizePdf(source, segments, maxChars, allowExerciseSplit);
+  }
+
+  const { pages: classifiedPages, signalsByPage } = allowExerciseSplit
+    ? classifySourceExercisePages(source, segments)
+    : { pages: source.pages ?? [], signalsByPage: new Map<number, PageExerciseSignal>() };
+  const pageMetaMap = new Map(classifiedPages.map((p) => [p.page, p]));
+  const totalExPages = classifiedPages.filter((p) => p.isExercisePage).length;
+  const isWholeExerciseDoc = allowExerciseSplit
+    ? source.contentMode === 'exercise' && !source.exercisePageRanges?.length
+      ? true
+      : classifiedPages.length > 0 && totalExPages / classifiedPages.length >= 0.7
+    : false;
+
+  // Apply v0.6.2 non-content cover/TOC/trailing-meta filtering (only when substantive slides remain)
+  let effectiveStart = 1;
+  let effectiveEnd = pageCount;
+  if (pageCount >= 3) {
+    let leadSkipped = 0;
+    while (effectiveStart < effectiveEnd && leadSkipped < 3) {
+      const seg = pageMap.get(effectiveStart);
+      if (seg && isPptxLeadingMetaSlide(seg, effectiveStart)) {
+        effectiveStart++;
+        leadSkipped++;
+      } else {
+        break;
+      }
+    }
+    let trailSkipped = 0;
+    while (effectiveEnd > effectiveStart && trailSkipped < 2) {
+      const seg = pageMap.get(effectiveEnd);
+      if (seg && isPptxTrailingMetaSlide(seg)) {
+        effectiveEnd--;
+        trailSkipped++;
+      } else {
+        break;
+      }
+    }
+  }
+
+  // Detect section transition slides / chapter headings within [effectiveStart..effectiveEnd]
+  // Strictly use slide body text (excluding speaker notes) so verbose oral notes never mask a divider slide!
+  const sectionStarts: Array<{ page: number; title: string; strong: boolean }> = [];
+  for (let p = effectiveStart; p <= effectiveEnd; p++) {
+    const seg = pageMap.get(p);
+    if (!seg) continue;
+    const title = seg.slideTitle?.trim() || seg.headingCandidates?.[0]?.trim() || '';
+    if (!title || isNonContentMetaBookmarkTitle(title)) continue;
+    const titleCompactLen = title.replace(/\s+/g, '').length;
+    const bodyChars = getSlideBodyOnlyText(seg).replace(/\s+/g, '').length;
+    const isStrongHeading = PPTX_STRONG_SECTION_RE.test(title) && title.length <= 64;
+    const isTransitionDivider =
+      Boolean(seg.slideTitle?.trim()) &&
+      seg.pageKind !== 'scanned' &&
+      bodyChars > 0 &&
+      bodyChars <= titleCompactLen + 24 &&
+      p < effectiveEnd;
+    if (isStrongHeading || isTransitionDivider) {
+      const prev = sectionStarts[sectionStarts.length - 1];
+      if (!prev || p - prev.page >= 2) {
+        sectionStarts.push({ page: p, title, strong: isStrongHeading });
+      } else if (isStrongHeading && !prev.strong) {
+        sectionStarts[sectionStarts.length - 1] = { page: p, title, strong: true };
+      }
+    }
+  }
+
+  const effectiveSpan = effectiveEnd - effectiveStart + 1;
+  const strongCount = sectionStarts.filter((s) => s.strong).length;
+  const useSectionStarts =
+    sectionStarts.length >= 2 && (strongCount >= 2 || effectiveSpan / sectionStarts.length >= 2.2);
+
+  let drafts: DraftPdfChapter[] = [];
+  if (useSectionStarts) {
+    let firstSectionStart = sectionStarts[0]!.page;
+    if (firstSectionStart > effectiveStart) {
+      const leadEnd = firstSectionStart - 1;
+      const leadSegs = Array.from({ length: leadEnd - effectiveStart + 1 }, (_, k) =>
+        pageMap.get(effectiveStart + k),
+      ).filter((s): s is Segment => Boolean(s));
+      const leadBodyChars = leadSegs.reduce(
+        (acc, s) => acc + getSlideBodyOnlyText(s).replace(/\s+/g, '').length,
+        0,
+      );
+      const leadHasScan = leadSegs.some((s) => s.pageKind === 'scanned');
+      // NEVER drop substantive pre-first-section slides! Emit an intro chapter or merge tiny 1-page lead into first section.
+      if (leadSegs.length === 1 && !leadHasScan && leadBodyChars < 60) {
+        firstSectionStart = effectiveStart;
+      } else {
+        const firstTitle = leadSegs[0]?.slideTitle?.trim();
+        drafts.push({
+          sourceId: source.id,
+          title: firstTitle && firstTitle.length >= 2 ? firstTitle : '导言与预备知识',
+          level: 0,
+          kind: 'lecture',
+          origin: 'pdf_heading',
+          pageStart: effectiveStart,
+          pageEnd: leadEnd,
+        });
+      }
+    }
+    for (let i = 0; i < sectionStarts.length; i++) {
+      const start = i === 0 ? firstSectionStart : sectionStarts[i]!.page;
+      const end = i + 1 < sectionStarts.length ? sectionStarts[i + 1]!.page - 1 : effectiveEnd;
+      if (start <= end) {
+        drafts.push({
+          sourceId: source.id,
+          title: sectionStarts[i]!.title,
+          level: 0,
+          kind: 'lecture',
+          origin: 'pdf_heading',
+          pageStart: start,
+          pageEnd: end,
+        });
+      }
+    }
+  } else {
+    const chunkSize = isWholeExerciseDoc
+      ? CHAPTER_LIMITS.targetExerciseChapterPages
+      : CHAPTER_LIMITS.targetPptxSlidesPerChunk;
+    const chunks = buildBalancedPptxChunks(effectiveStart, effectiveEnd, chunkSize);
+    chunks.forEach((ch, idx) => {
+      const firstSeg = pageMap.get(ch.start);
+      const slideTitle = firstSeg?.slideTitle?.trim();
+      const firstLine = getSlideBodyOnlyText(firstSeg).split('\n')[0]?.trim().slice(0, 28);
+      const fallbackLabel = isWholeExerciseDoc
+        ? `习题组 ${idx + 1}（p${ch.start}-p${ch.end}）`
+        : `第 ${idx + 1} 节（p${ch.start}-p${ch.end}）`;
+      const pickedTitle =
+        slideTitle && slideTitle.length >= 2
+          ? slideTitle.slice(0, 48)
+          : firstLine && firstLine.length >= 4
+            ? firstLine
+            : fallbackLabel;
+      drafts.push({
+        sourceId: source.id,
+        title: pickedTitle,
+        level: 0,
+        kind: isWholeExerciseDoc ? 'exercise' : 'lecture',
+        origin: 'semantic_chunk',
+        pageStart: ch.start,
+        pageEnd: ch.end,
+      });
+    });
+  }
+
+  drafts = drafts.flatMap((d) =>
+    splitMixedExerciseRuns(d, pageMetaMap, signalsByPage, allowExerciseSplit),
+  );
+  drafts = drafts.flatMap((d) => splitOversized(d, pageMap, [], maxChars));
+  return drafts;
+}
+
 function splitTranscriptGroupByMaxChars(
   group: { title?: string; segs: Segment[] },
   maxChars: number,
@@ -665,7 +920,7 @@ export function chapterizeCourse(params: {
   const sorted = [...params.sources]
     .filter((s) => s.contentMode !== 'answer_key')
     .sort((a, b) => a.order - b.order);
-  const pdfs = sorted.filter((s) => s.kind === 'pdf');
+  const pdfs = sorted.filter((s) => isCoursewareSourceKind(s.kind));
   if (!pdfs.length) {
     if (!sorted.length) return [];
     return chapterizeTranscriptOnly(
@@ -682,12 +937,11 @@ export function chapterizeCourse(params: {
   const multiPdf = Boolean(params.forcePdfParentGroup) || pdfs.length >= 2;
 
   const drafts = pdfs.flatMap((pdf) => {
-    const pdfDrafts = chapterizePdf(
-      pdf,
-      params.segmentsBySource.get(pdf.id) ?? [],
-      maxChars,
-      allowExerciseSplit,
-    );
+    const segs = params.segmentsBySource.get(pdf.id) ?? [];
+    const pdfDrafts =
+      pdf.kind === 'pptx'
+        ? chapterizePptx(pdf, segs, maxChars, allowExerciseSplit)
+        : chapterizePdf(pdf, segs, maxChars, allowExerciseSplit);
     const groupName = pdfTitles.get(pdf.id) ?? stripPdfExtension(pdf.name);
     if (multiPdf) {
       return pdfDrafts.map((d) => ({

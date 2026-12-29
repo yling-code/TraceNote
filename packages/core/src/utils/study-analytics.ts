@@ -155,6 +155,7 @@ export interface LenientMasteryLogRecord {
   parentTitle?: string;
   chapterIds?: string[];
   sourceExamId?: string;
+  metaOnly?: boolean;
   entry?: {
     questionId?: string;
     chapterId?: string;
@@ -457,6 +458,7 @@ export function extractCourseActivityEvents(
   if (isMasteryLogRecordArray(masteryRecords)) {
     for (const rec of masteryRecords) {
       if (rec.op !== 'set' && rec.op !== undefined) continue;
+      if (rec.metaOnly) continue;
       const parsed =
         parseTimestampOrBareDate(rec.at) ??
         parseTimestampOrBareDate(rec.entry?.lastReviewedAt) ??

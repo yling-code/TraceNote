@@ -1,4 +1,5 @@
 import {
+  MistakeTagSchema,
   StudyActivityEventSchema,
   buildMasteryHashIndex,
   clampEaseFactor,
@@ -7,6 +8,7 @@ import {
   parseStrictIsoTimestampMs,
   resolveQuestionMastery,
   type MasteryStatus,
+  type MistakeTag,
   type Question,
   type QuestionMasteryEntry,
   type StudyActivityEvent,
@@ -83,6 +85,8 @@ export function loadLocalMasteryMap(courseId: string): Record<string, QuestionMa
         const validUpdatedAtMs = parseStrictIsoTimestampMs(entry.updatedAt);
         const validNextReviewMs = parseStrictIsoTimestampMs(entry.nextReviewAt);
         const validLastReviewedMs = parseStrictIsoTimestampMs(entry.lastReviewedAt);
+        const parsedTag =
+          entry.status !== 'mastered' ? MistakeTagSchema.safeParse(entry.mistakeTag) : null;
         result[k] = {
           questionId:
             typeof entry.questionId === 'string' && isSafeKey(entry.questionId)
@@ -91,6 +95,7 @@ export function loadLocalMasteryMap(courseId: string): Record<string, QuestionMa
           chapterId: typeof entry.chapterId === 'string' ? entry.chapterId : '',
           dedupeHash: typeof entry.dedupeHash === 'string' ? entry.dedupeHash : undefined,
           status: entry.status,
+          ...(parsedTag?.success ? { mistakeTag: parsedTag.data } : {}),
           attempts: typeof entry.attempts === 'number' && entry.attempts >= 0 ? entry.attempts : 1,
           lastAnswer: typeof entry.lastAnswer === 'string' ? entry.lastAnswer : undefined,
           updatedAt:
@@ -145,11 +150,24 @@ export function updateLocalQuestionMasteryWithStatus(
   lastAnswer?: string,
   baseMap?: Record<string, QuestionMasteryEntry>,
   nowIso: string = new Date().toISOString(),
-  options?: { incrementAttempt?: boolean; skipActivityLog?: boolean },
+  options?: {
+    incrementAttempt?: boolean;
+    skipActivityLog?: boolean;
+    mistakeTag?: MistakeTag | null;
+  },
 ): { items: Record<string, QuestionMasteryEntry>; persisted: boolean } {
-  const prevMap = baseMap
-    ? Object.assign(createSafeRecord(), baseMap)
-    : loadLocalMasteryMap(courseId);
+  // Always read latest localStorage first so cross-tab concurrent writes are NEVER overwritten by a stale React snapshot;
+  // only fall back to baseMap for keys absent in storage (e.g. restricted incognito browsers).
+  const latestStored = loadLocalMasteryMap(courseId);
+  const prevMap = createSafeRecord();
+  if (baseMap) {
+    for (const [k, v] of Object.entries(baseMap)) {
+      if (isSafeKey(k)) prevMap[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(latestStored)) {
+    if (isSafeKey(k)) prevMap[k] = v;
+  }
   const hashIndex = buildMasteryHashIndex(prevMap);
   const prev = resolveQuestionMastery(question, prevMap, hashIndex);
   const nextMap = Object.assign(createSafeRecord(), prevMap);
@@ -164,46 +182,76 @@ export function updateLocalQuestionMasteryWithStatus(
       delete nextMap[prev.questionId];
     }
   } else if (isSafeKey(question.id)) {
-    const nowMs = parsedNowMs ?? Date.now();
-    const sm2 = computeNextReviewState(prev, status, safeNowIso, options);
-    const sameStatusNotDue =
+    const resolvedTag: MistakeTag | undefined =
+      status === 'mastered'
+        ? undefined
+        : options?.mistakeTag === null
+          ? undefined
+          : options?.mistakeTag !== undefined
+            ? options.mistakeTag
+            : (prev?.mistakeTag ?? undefined);
+    const isTagOnlyEdit =
       Boolean(prev) &&
       prev!.status === status &&
-      prev!.nextReviewAt !== undefined &&
-      !isQuestionDueForReview(prev, nowMs);
-    const prevAnchorIso = prev?.lastReviewedAt ?? prev?.updatedAt;
-    const sm2Preserved =
-      Boolean(prev) &&
-      prev!.status === status &&
-      prevAnchorIso === sm2.lastReviewedAt &&
-      prev!.nextReviewAt === sm2.nextReviewAt &&
-      prev!.easeFactor === sm2.easeFactor &&
-      prev!.repetitions === sm2.repetitions &&
-      prev!.intervalDays === sm2.intervalDays;
-    const nextAttempts =
-      options?.incrementAttempt === false || sameStatusNotDue || sm2Preserved
-        ? (prev?.attempts ?? 1)
-        : (prev?.attempts ?? 0) + 1;
+      options?.mistakeTag !== undefined &&
+      lastAnswer === undefined &&
+      options?.incrementAttempt !== true;
+
     if (prev && prev.questionId !== question.id && isSafeKey(prev.questionId)) {
       delete nextMap[prev.questionId];
     }
-    nextMap[question.id] = {
-      questionId: question.id,
-      chapterId: question.chapterId,
-      dedupeHash: question.dedupeHash,
-      status,
-      attempts: nextAttempts,
-      lastAnswer: lastAnswer !== undefined ? lastAnswer.slice(0, 500) : prev?.lastAnswer,
-      updatedAt: sm2.lastReviewedAt,
-      ...sm2,
-    };
-    if (
-      !options?.skipActivityLog &&
-      options?.incrementAttempt !== false &&
-      !sameStatusNotDue &&
-      !sm2Preserved
-    ) {
-      shouldLogActivity = true;
+
+    if (isTagOnlyEdit && prev) {
+      const nextEntry: QuestionMasteryEntry = {
+        ...prev,
+        questionId: question.id,
+        chapterId: question.chapterId,
+        dedupeHash: question.dedupeHash,
+        status,
+      };
+      if (resolvedTag) nextEntry.mistakeTag = resolvedTag;
+      else delete nextEntry.mistakeTag;
+      nextMap[question.id] = nextEntry;
+    } else {
+      const nowMs = parsedNowMs ?? Date.now();
+      const sm2 = computeNextReviewState(prev, status, safeNowIso, options);
+      const sameStatusNotDue =
+        Boolean(prev) &&
+        prev!.status === status &&
+        prev!.nextReviewAt !== undefined &&
+        !isQuestionDueForReview(prev, nowMs);
+      const prevAnchorIso = prev?.lastReviewedAt ?? prev?.updatedAt;
+      const sm2Preserved =
+        Boolean(prev) &&
+        prev!.status === status &&
+        prevAnchorIso === sm2.lastReviewedAt &&
+        prev!.nextReviewAt === sm2.nextReviewAt &&
+        prev!.easeFactor === sm2.easeFactor &&
+        prev!.repetitions === sm2.repetitions &&
+        prev!.intervalDays === sm2.intervalDays;
+      const nextAttempts =
+        options?.incrementAttempt === false || sameStatusNotDue || sm2Preserved
+          ? (prev?.attempts ?? 1)
+          : (prev?.attempts ?? 0) + 1;
+      nextMap[question.id] = {
+        questionId: question.id,
+        chapterId: question.chapterId,
+        dedupeHash: question.dedupeHash,
+        status,
+        ...(resolvedTag ? { mistakeTag: resolvedTag } : {}),
+        attempts: nextAttempts,
+        lastAnswer: lastAnswer !== undefined ? lastAnswer.slice(0, 500) : prev?.lastAnswer,
+        updatedAt: sm2.lastReviewedAt,
+        ...sm2,
+      };
+      if (
+        !options?.skipActivityLog &&
+        options?.incrementAttempt !== false &&
+        !sameStatusNotDue &&
+        !sm2Preserved
+      ) {
+        shouldLogActivity = true;
+      }
     }
   }
   const persisted = saveLocalMasteryMap(courseId, nextMap);
@@ -227,6 +275,7 @@ export function updateLocalQuestionMastery(
   status: MasteryStatus | null,
   lastAnswer?: string,
   nowIso?: string,
+  mistakeTag?: MistakeTag | null,
 ): Record<string, QuestionMasteryEntry> {
   return updateLocalQuestionMasteryWithStatus(
     courseId,
@@ -235,7 +284,41 @@ export function updateLocalQuestionMastery(
     lastAnswer,
     undefined,
     nowIso,
+    mistakeTag !== undefined ? { mistakeTag } : undefined,
   ).items;
+}
+
+export function updateLocalQuestionMistakeTag(
+  courseId: string,
+  question: Pick<Question, 'id' | 'chapterId' | 'dedupeHash'>,
+  mistakeTag: MistakeTag | null,
+  baseMap?: Record<string, QuestionMasteryEntry>,
+  nowIso?: string,
+): { items: Record<string, QuestionMasteryEntry>; persisted: boolean } {
+  const latestStored = loadLocalMasteryMap(courseId);
+  const prevMap = createSafeRecord();
+  if (baseMap) {
+    for (const [k, v] of Object.entries(baseMap)) {
+      if (isSafeKey(k)) prevMap[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(latestStored)) {
+    if (isSafeKey(k)) prevMap[k] = v;
+  }
+  const hashIndex = buildMasteryHashIndex(prevMap);
+  const prev = resolveQuestionMastery(question, prevMap, hashIndex);
+  if (!prev || prev.status === 'mastered') {
+    return { items: prevMap, persisted: true };
+  }
+  return updateLocalQuestionMasteryWithStatus(
+    courseId,
+    question,
+    prev.status,
+    undefined,
+    prevMap,
+    nowIso,
+    { mistakeTag },
+  );
 }
 
 export function clearLocalMasteryScopeWithStatus(

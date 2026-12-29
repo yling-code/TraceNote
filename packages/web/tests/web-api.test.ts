@@ -3,13 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   APP_VERSION,
   buildSyntheticPdf,
+  crc32Buffer,
   MINIMAL_1X1_PNG_BASE64,
   openZipArchive,
   sha256Hex,
+  writeZipArchiveToFile,
 } from '@course-notes/core';
 import {
   DEMO_COURSE_ID,
@@ -43,6 +46,8 @@ import {
 } from '@/app/api/courses/[id]/route';
 import { POST as appendCourseSources } from '@/app/api/courses/[id]/sources/route';
 import { GET as getCourseFile } from '@/app/api/courses/[id]/files/[sourceId]/route';
+import { GET as getSlideMedia } from '@/app/api/courses/[id]/slide-media/[sourceId]/[imageId]/route';
+import { POST as postCourseDemo } from '@/app/api/courses/demo/route';
 import { GET as getAnkiExport } from '@/app/api/courses/[id]/export/route';
 import {
   GET as getMastery,
@@ -3629,6 +3634,516 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
         }),
       );
       if (cid) await svc.deleteCourse(cid).catch(() => undefined);
+    }
+  });
+
+  it('covers v0.7.0 Phase 1A Web APIs: .pptx upload & .ppt rejection, slide-media security, POST /api/courses/demo dismiss/restore, PATCH pin/archive/category, model profiles masking/switching/anti-leak, mistakeTag mastery & READONLY_DEMO/CSRF guards', async () => {
+    const outerPrevReadonly = process.env.COURSE_NOTES_READONLY_DEMO;
+    const svc = getService();
+    let pptxCid = '';
+    let extraCid = '';
+
+    // Helper: create valid > 2 KiB PNG for embedded PPTX slide media
+    const buildBigPng = (): Buffer => {
+      const width = 40;
+      const height = 40;
+      const rows: Buffer[] = [];
+      for (let y = 0; y < height; y++) {
+        const row = Buffer.allocUnsafe(1 + width * 4);
+        row[0] = 0;
+        for (let x = 0; x < width; x++) {
+          const o = 1 + x * 4;
+          row[o] = (x * 41 + y * 13) & 0xff;
+          row[o + 1] = (x * 29 + y * 59) & 0xff;
+          row[o + 2] = (x * 17 + y * 83) & 0xff;
+          row[o + 3] = 255;
+        }
+        rows.push(row);
+      }
+      const idat = zlib.deflateSync(Buffer.concat(rows), { level: 0 });
+      const chunk = (type: string, data: Buffer) => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const tb = Buffer.from(type, 'ascii');
+        const cb = Buffer.alloc(4);
+        cb.writeUInt32BE(crc32Buffer(Buffer.concat([tb, data])), 0);
+        return Buffer.concat([len, tb, data, cb]);
+      };
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(width, 0);
+      ihdr.writeUInt32BE(height, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 6;
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk('IHDR', ihdr),
+        chunk('IDAT', idat),
+        chunk('IEND', Buffer.alloc(0)),
+      ]);
+    };
+
+    try {
+      // 1. Upload .ppt -> 400 friendly message (both suffix & OLE2 magic)
+      const badPptRes = await createCourse(
+        new Request('http://localhost/api/courses', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: '老版PPT拦截',
+            files: [{ name: 'legacy.ppt', base64: Buffer.from('abc').toString('base64') }],
+          }),
+        }),
+      );
+      expect(badPptRes.status).toBe(400);
+      expect(((await badPptRes.json()) as { error: string }).error).toContain('2003 老版 .ppt');
+
+      const ole2PptRes = await createCourse(
+        new Request('http://localhost/api/courses', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: '伪装后缀拦截',
+            files: [
+              {
+                name: 'fake.pptx',
+                base64: Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).toString(
+                  'base64',
+                ),
+              },
+            ],
+          }),
+        }),
+      );
+      expect(ole2PptRes.status).toBe(400);
+      expect(((await ole2PptRes.json()) as { error: string }).error).toContain('2003 老版 .ppt');
+
+      // 2. Upload real synthetic .pptx with embedded PNG + speaker notes
+      const bigPng = buildBigPng();
+      const tmpPptx = path.join(tmpDir, 'web-v07.pptx');
+      await writeZipArchiveToFile(tmpPptx, [
+        {
+          name: 'ppt/presentation.xml',
+          data: `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>`,
+        },
+        {
+          name: 'ppt/_rels/presentation.xml.rels',
+          data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>`,
+        },
+        {
+          name: 'ppt/slides/slide1.xml',
+          data: `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>第一章 矩阵特征值</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>特征多项式 det(λI-A)=0 决定矩阵的特征值与相似对角化条件。</a:t></a:r></a:p></p:txBody></p:sp><p:pic><p:blipFill><a:blip r:embed="rId1"/></p:blipFill></p:pic></p:spTree></p:cSld></p:sld>`,
+        },
+        {
+          name: 'ppt/slides/_rels/slide1.xml.rels',
+          data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/fig1.png"/></Relationships>`,
+        },
+        { name: 'ppt/media/fig1.png', data: bigPng, compress: false },
+      ]);
+      const pptxBuf = await fs.readFile(tmpPptx);
+      const createPptxRes = await createCourse(
+        new Request('http://localhost/api/courses', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'Web PPTX 课件课',
+            files: [{ name: 'web-v07.pptx', base64: pptxBuf.toString('base64') }],
+          }),
+        }),
+      );
+      expect(createPptxRes.status).toBe(201);
+      const createdPptx = (await createPptxRes.json()) as {
+        course: { id: string; sources: Array<{ id: string; kind: string }> };
+      };
+      pptxCid = createdPptx.course.id;
+      const pptxSid = createdPptx.course.sources[0]!.id;
+      expect(createdPptx.course.sources[0]!.kind).toBe('pptx');
+
+      const { segments } = await svc.getSourceSegments(pptxCid, pptxSid);
+      const imgId = segments[0]!.slideImageIds![0]!;
+
+      // 3. GET /api/courses/[id]/slide-media/[sourceId]/[imageId]
+      const mediaOk = await getSlideMedia(
+        new Request(`http://localhost/api/courses/${pptxCid}/slide-media/${pptxSid}/${imgId}`),
+        { params: Promise.resolve({ id: pptxCid, sourceId: pptxSid, imageId: imgId }) },
+      );
+      expect(mediaOk.status).toBe(200);
+      expect(mediaOk.headers.get('content-type')).toBe('image/png');
+      expect(mediaOk.headers.get('content-disposition')).toBe('inline');
+      expect(mediaOk.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(Buffer.from(await mediaOk.arrayBuffer()).equals(bigPng)).toBe(true);
+
+      // Traversal / invalid IDs -> 400
+      const mediaBadId = await getSlideMedia(
+        new Request(`http://localhost/api/courses/${pptxCid}/slide-media/${pptxSid}/..%2Fevil.png`),
+        { params: Promise.resolve({ id: pptxCid, sourceId: pptxSid, imageId: '../evil.png' }) },
+      );
+      expect(mediaBadId.status).toBe(400);
+
+      // Cross-origin read blocked by assertSafeReadRequest -> 403
+      const mediaCrossOrigin = await getSlideMedia(
+        new Request(`http://localhost/api/courses/${pptxCid}/slide-media/${pptxSid}/${imgId}`, {
+          headers: { Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' },
+        }),
+        { params: Promise.resolve({ id: pptxCid, sourceId: pptxSid, imageId: imgId }) },
+      );
+      expect(mediaCrossOrigin.status).toBe(403);
+
+      // 4. PATCH /api/courses/[id] pinning / archiving / category
+      const extraRes = await createCourse(
+        new Request('http://localhost/api/courses', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: 'Web 普通课', pastedText: '测试内容文本' }),
+        }),
+      );
+      expect(extraRes.status).toBe(201);
+      extraCid = ((await extraRes.json()) as { course: { id: string } }).course.id;
+
+      const pinRes = await patchCourse(
+        new Request(`http://localhost/api/courses/${pptxCid}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pinned: true, category: '线代课件' }),
+        }),
+        { params: Promise.resolve({ id: pptxCid }) },
+      );
+      expect(pinRes.status).toBe(200);
+      const pinBody = (await pinRes.json()) as {
+        course: { pinned?: boolean; category?: string };
+      };
+      expect(pinBody.course.pinned).toBe(true);
+      expect(pinBody.course.category).toBe('线代课件');
+
+      const archRes = await patchCourse(
+        new Request(`http://localhost/api/courses/${extraCid}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ archived: true }),
+        }),
+        { params: Promise.resolve({ id: extraCid }) },
+      );
+      expect(archRes.status).toBe(200);
+
+      const listedAfter = (await (await listCourses()).json()) as {
+        courses: Array<{ id: string }>;
+      };
+      expect(listedAfter.courses[0]!.id).toBe(pptxCid);
+      expect(listedAfter.courses.findIndex((c) => c.id === extraCid)).toBeGreaterThan(0);
+
+      // 5. POST /api/courses/demo dismiss & restore + CSRF guard
+      const demoCsrf = await postCourseDemo(
+        new Request('http://localhost/api/courses/demo', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'https://evil.example',
+          },
+          body: JSON.stringify({ action: 'dismiss' }),
+        }),
+      );
+      expect(demoCsrf.status).toBe(403);
+
+      const dismissRes = await postCourseDemo(
+        new Request('http://localhost/api/courses/demo', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'dismiss' }),
+        }),
+      );
+      expect(dismissRes.status).toBe(200);
+      expect(((await dismissRes.json()) as { dismissed: boolean }).dismissed).toBe(true);
+      const listNoDemo = (await (await listCourses()).json()) as {
+        courses: Array<{ id: string }>;
+      };
+      expect(listNoDemo.courses.some((c) => c.id === DEMO_COURSE_ID)).toBe(false);
+
+      // In READONLY_DEMO=1, demoDismissed is ignored, non-demo slide-media returns 403, demo/config/patch/mastery writes return 403
+      process.env.COURSE_NOTES_READONLY_DEMO = '1';
+      try {
+        const roMedia = await getSlideMedia(
+          new Request(`http://localhost/api/courses/${pptxCid}/slide-media/${pptxSid}/${imgId}`),
+          { params: Promise.resolve({ id: pptxCid, sourceId: pptxSid, imageId: imgId }) },
+        );
+        expect(roMedia.status).toBe(403);
+        expect(((await roMedia.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+
+        const roDemoMedia = await getSlideMedia(
+          new Request(
+            `http://localhost/api/courses/${DEMO_COURSE_ID}/slide-media/src_demo_pdf/simg_0000000000000000.png`,
+          ),
+          {
+            params: Promise.resolve({
+              id: DEMO_COURSE_ID,
+              sourceId: 'src_demo_pdf',
+              imageId: 'simg_0000000000000000.png',
+            }),
+          },
+        );
+        expect(roDemoMedia.status).toBe(404);
+
+        const roDismiss = await postCourseDemo(
+          new Request('http://localhost/api/courses/demo', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'dismiss' }),
+          }),
+        );
+        expect(roDismiss.status).toBe(403);
+        expect(((await roDismiss.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+
+        const roCfgBody = (await (await getConfig()).json()) as {
+          config: { demoDismissed?: boolean };
+        };
+        expect(roCfgBody.config.demoDismissed).toBe(false);
+      } finally {
+        if (outerPrevReadonly === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
+        else process.env.COURSE_NOTES_READONLY_DEMO = outerPrevReadonly;
+      }
+
+      const restoreRes = await postCourseDemo(
+        new Request('http://localhost/api/courses/demo', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'restore' }),
+        }),
+      );
+      expect(restoreRes.status).toBe(200);
+      expect(((await restoreRes.json()) as { restored: boolean }).restored).toBe(true);
+
+      // 6. PUT /api/config multi-model profiles: masking, switching & cross-baseUrl anti-leak
+      const profPutRes = await putConfig(
+        new Request('http://localhost/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            profiles: [
+              {
+                id: 'web_p1',
+                name: '方案一',
+                llm: {
+                  preset: 'deepseek',
+                  baseUrl: 'https://api.deepseek.com/v1',
+                  apiKey: 'sk-web-profile-one-secret',
+                  model: 'deepseek-chat',
+                },
+                vlm: null,
+                updatedAt: new Date().toISOString(),
+              },
+              {
+                id: 'web_p2',
+                name: '方案二',
+                llm: {
+                  preset: 'openai',
+                  baseUrl: 'https://api.openai.com/v1',
+                  apiKey: 'sk-web-profile-two-secret',
+                  model: 'gpt-4o-mini',
+                },
+                vlm: 'same',
+                updatedAt: new Date().toISOString(),
+              },
+            ],
+            activeProfileId: 'web_p1',
+          }),
+        }),
+      );
+      expect(profPutRes.status).toBe(200);
+      const profPutBody = (await profPutRes.json()) as {
+        config: {
+          activeProfileId?: string;
+          llm: { apiKey: string; model: string } | null;
+          profiles: Array<{ id: string; llm: { apiKey: string } | null }>;
+        };
+      };
+      expect(profPutBody.config.activeProfileId).toBe('web_p1');
+      expect(profPutBody.config.llm?.apiKey).toContain('****');
+      expect(profPutBody.config.llm?.apiKey).not.toContain('one-secret');
+      expect(profPutBody.config.profiles[1]!.llm?.apiKey).toContain('****');
+      expect(profPutBody.config.profiles[1]!.llm?.apiKey).not.toContain('two-secret');
+
+      // Switch to web_p2 and verify real key activated
+      const switchRes = await putConfig(
+        new Request('http://localhost/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ activeProfileId: 'web_p2' }),
+        }),
+      );
+      expect(switchRes.status).toBe(200);
+      expect((await svc.getConfig()).llm?.apiKey).toBe('sk-web-profile-two-secret');
+
+      // Tampering web_p1 baseUrl with masked key clears key instead of exfiltrating!
+      const p1Masked = profPutBody.config.profiles[0]!;
+      const p2Masked = profPutBody.config.profiles[1]!;
+      await putConfig(
+        new Request('http://localhost/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            profiles: [
+              {
+                ...p1Masked,
+                llm: {
+                  preset: 'custom',
+                  baseUrl: 'https://evil-web.example/v1',
+                  apiKey: p1Masked.llm!.apiKey,
+                  model: 'x',
+                },
+              },
+              p2Masked,
+            ],
+          }),
+        }),
+      );
+      expect((await svc.getConfig()).profiles!.find((p) => p.id === 'web_p1')?.llm?.apiKey).toBe(
+        '',
+      );
+
+      // 7. PUT /api/courses/[id]/mastery mistakeTag persistence & non-inflation
+      const demoQs = await svc.getCourseQuestions(DEMO_COURSE_ID);
+      const targetQ = demoQs[0]!;
+      const mWrong = await putMastery(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/mastery`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            questionId: targetQ.id,
+            status: 'wrong',
+            mistakeTag: 'calculation',
+          }),
+        }),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+      );
+      expect(mWrong.status).toBe(200);
+      const mWrongBody = (await mWrong.json()) as {
+        entry: { mistakeTag?: string; attempts: number; lastReviewedAt?: string };
+      };
+      expect(mWrongBody.entry.mistakeTag).toBe('calculation');
+      const baseAttempts = mWrongBody.entry.attempts;
+
+      // Tag-only update without status -> updates mistakeTag without incrementing attempts
+      const mTagOnly = await putMastery(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/mastery`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ questionId: targetQ.id, mistakeTag: 'diagram' }),
+        }),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+      );
+      expect(mTagOnly.status).toBe(200);
+      const mTagOnlyBody = (await mTagOnly.json()) as {
+        entry: { mistakeTag?: string; attempts: number };
+      };
+      expect(mTagOnlyBody.entry.mistakeTag).toBe('diagram');
+      expect(mTagOnlyBody.entry.attempts).toBe(baseAttempts);
+
+      // Invalid mistakeTag -> 400
+      const mBadTag = await putMastery(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/mastery`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ questionId: targetQ.id, mistakeTag: 'not_a_tag' }),
+        }),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+      );
+      expect(mBadTag.status).toBe(400);
+
+      // Marking mastered clears mistakeTag
+      const mMastered = await putMastery(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/mastery`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ questionId: targetQ.id, status: 'mastered' }),
+        }),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+      );
+      expect(mMastered.status).toBe(200);
+      expect(
+        ((await mMastered.json()) as { entry: { mistakeTag?: string } }).entry.mistakeTag,
+      ).toBeUndefined();
+
+      // 8. Dual-model audit regressions: slide-media CSP & no-cache headers, status-omitted lastAnswer 400, unmarked mistakeTag:null 200
+      const mediaHeadersRes = await getSlideMedia(
+        new Request(`http://localhost/api/courses/${pptxCid}/slide-media/${pptxSid}/${imgId}`),
+        { params: Promise.resolve({ id: pptxCid, sourceId: pptxSid, imageId: imgId }) },
+      );
+      expect(mediaHeadersRes.status).toBe(200);
+      expect(mediaHeadersRes.headers.get('content-security-policy')).toBe("default-src 'none'");
+      expect(mediaHeadersRes.headers.get('cache-control')).toBe('private, no-cache');
+      const mediaBuf = Buffer.from(await mediaHeadersRes.arrayBuffer());
+      expect(Number(mediaHeadersRes.headers.get('content-length'))).toBe(mediaBuf.byteLength);
+
+      // Status omitted + lastAnswer -> 400 (never silently dropped!)
+      const mContradictory = await putMastery(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/mastery`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            questionId: targetQ.id,
+            mistakeTag: 'concept',
+            lastAnswer: 'A',
+          }),
+        }),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+      );
+      expect(mContradictory.status).toBe(400);
+
+      // Unmarked question + mistakeTag: null -> 200 idempotent no-op
+      const unmarkedQ = demoQs[1] ?? targetQ;
+      await deleteMastery(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/mastery`, {
+          method: 'DELETE',
+        }),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+      );
+      const mNoopClear = await putMastery(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}/mastery`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ questionId: unmarkedQ.id, mistakeTag: null }),
+        }),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+      );
+      expect(mNoopClear.status).toBe(200);
+      expect(((await mNoopClear.json()) as { entry: unknown }).entry).toBeNull();
+
+      // Profile-scoped POST /api/config/test & POST /api/config/models with profileId
+      const pTestRes = await postConfigTest(
+        new Request('http://localhost/api/config/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            target: 'llm',
+            profileId: 'nonexistent_profile',
+            draft: {
+              baseUrl: 'https://api.deepseek.com/v1',
+              apiKey: 'sk-****1111',
+              model: 'deepseek-chat',
+            },
+          }),
+        }),
+      );
+      expect(pTestRes.status).toBe(200);
+      expect(((await pTestRes.json()) as { ok: boolean }).ok).toBe(false);
+    } finally {
+      if (outerPrevReadonly === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
+      else process.env.COURSE_NOTES_READONLY_DEMO = outerPrevReadonly;
+      await putConfig(
+        new Request('http://localhost/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            llm: null,
+            vlm: null,
+            profiles: [],
+            activeProfileId: null,
+            demoDismissed: false,
+          }),
+        }),
+      );
+      await svc.restoreDemoCourse().catch(() => undefined);
+      await svc.resetCourseMastery(DEMO_COURSE_ID).catch(() => undefined);
+      if (pptxCid) await svc.deleteCourse(pptxCid).catch(() => undefined);
+      if (extraCid) await svc.deleteCourse(extraCid).catch(() => undefined);
     }
   });
 });

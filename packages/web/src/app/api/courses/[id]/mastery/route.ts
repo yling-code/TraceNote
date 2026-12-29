@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import type { MasteryStatus } from '@course-notes/core/shared';
+import { MistakeTagSchema, type MasteryStatus, type MistakeTag } from '@course-notes/core/shared';
 import {
   ensureBootstrapped,
   getService,
@@ -39,6 +39,7 @@ export async function PUT(req: Request, ctx: Ctx): Promise<NextResponse> {
     const b = (await req.json()) as {
       questionId?: string;
       status?: MasteryStatus | null;
+      mistakeTag?: MistakeTag | null;
       lastAnswer?: string;
       incrementAttempt?: boolean;
       idempotencyKey?: string;
@@ -47,13 +48,16 @@ export async function PUT(req: Request, ctx: Ctx): Promise<NextResponse> {
     if (!questionId) {
       return NextResponse.json({ error: '缺少 questionId' }, { status: 400 });
     }
-    if (!('status' in b) || b.status === undefined) {
+    const hasStatus = 'status' in b && b.status !== undefined;
+    const hasMistakeTag = 'mistakeTag' in b && b.mistakeTag !== undefined;
+    if (!hasStatus && !hasMistakeTag) {
       return NextResponse.json(
-        { error: '缺少 status 字段（允许值：mastered | review | wrong | null）' },
+        { error: '缺少 status 字段（允许值：mastered | review | wrong | null）或 mistakeTag 字段' },
         { status: 400 },
       );
     }
     if (
+      hasStatus &&
       b.status !== null &&
       b.status !== 'mastered' &&
       b.status !== 'review' &&
@@ -66,13 +70,36 @@ export async function PUT(req: Request, ctx: Ctx): Promise<NextResponse> {
         { status: 400 },
       );
     }
+    if (
+      hasMistakeTag &&
+      b.mistakeTag !== null &&
+      !MistakeTagSchema.safeParse(b.mistakeTag).success
+    ) {
+      return NextResponse.json(
+        {
+          error: `无效的 mistakeTag 值：${String(b.mistakeTag)}（允许值：concept | formula | calculation | diagram | approach | null）`,
+        },
+        { status: 400 },
+      );
+    }
+    if (!hasStatus && (b.lastAnswer !== undefined || b.incrementAttempt === true)) {
+      return NextResponse.json(
+        {
+          error:
+            '仅更新错因标签时不可同时提交 lastAnswer 或 incrementAttempt=true，请同时传入 status',
+          code: 'VALIDATION_ERROR',
+        },
+        { status: 400 },
+      );
+    }
     const idempotencyKey =
       typeof b.idempotencyKey === 'string' && b.idempotencyKey.trim().length > 0
         ? b.idempotencyKey.trim().slice(0, 128)
         : undefined;
     const res = await svc.setQuestionMastery(id, {
       questionId,
-      status: b.status,
+      ...(hasStatus ? { status: b.status } : {}),
+      ...(hasMistakeTag ? { mistakeTag: b.mistakeTag } : {}),
       lastAnswer: b.lastAnswer,
       incrementAttempt: b.incrementAttempt,
       idempotencyKey,

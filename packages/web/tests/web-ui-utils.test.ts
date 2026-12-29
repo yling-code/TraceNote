@@ -9,9 +9,11 @@ import {
   computeDueReviewSummary,
   computeStudyAnalytics,
   filterAndSortFlashcardsForReview,
+  filterQuestionsByMistakeTag,
   formatAnkiDeckName,
   generateMockExamPaper,
   gradeExamSubmission,
+  summarizeMistakeTags,
   type AnkiCard,
   type Question,
   type Source,
@@ -39,6 +41,7 @@ import {
 } from '@/lib/local-exams';
 import { computeCanvasCropSelection } from '@/components/PdfPageInlinePreview';
 import {
+  QUIZ_MISTAKE_TAG_LABELS,
   answerMentionsFigure,
   buildTutorHistoryPayload,
   detectFigureQuestion,
@@ -49,6 +52,8 @@ import {
   parseInitialMasteryFilter,
   resolveQuestionPdfTargets,
 } from '@/components/QuizPanel';
+import { clampPageNumber, isKeyboardShortcutBlocked } from '@/components/ReaderNavControls';
+import { parseSlideSegmentForView } from '@/components/SlidePane';
 import { extractFormulaIndexFromAnkiCards, filterTocGroups } from '@/lib/toc-search';
 import {
   clearLocalMasteryScope,
@@ -57,6 +62,7 @@ import {
   loadLocalStudyActivity,
   updateLocalQuestionMastery,
   updateLocalQuestionMasteryWithStatus,
+  updateLocalQuestionMistakeTag,
 } from '@/lib/local-mastery';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -1154,9 +1160,350 @@ describe('TraceNote UI math & flashcard presentation utilities', () => {
       expect(localAn.streak.activeDays).toBe(2);
       expect(localAn.heatmap.find((d) => d.date === '2026-05-04')?.count).toBe(1);
       expect(localAn.heatmap.find((d) => d.date === '2026-05-06')?.count).toBe(1);
+
+      // Readonly localStorage mistakeTag persistence without inflating SM-2 or local activity log
+      const cidTag = 'crs_demo_mistake_tags';
+      const qT1 = sampleQs[0]!;
+      const qT2: Question = {
+        ...qT1,
+        id: 'q_ro_2',
+        stem: '求 $\\sin x$ 导数',
+        dedupeHash: 'h_ro_2',
+      };
+      const tagQs: Question[] = [qT1, qT2];
+      updateLocalQuestionMasteryWithStatus(
+        cidTag,
+        qT1,
+        'wrong',
+        undefined,
+        undefined,
+        '2026-05-04T08:00:00.000Z',
+        { mistakeTag: 'concept' },
+      );
+      const beforeLocalTag = loadLocalMasteryMap(cidTag)[qT1.id]!;
+      expect(beforeLocalTag.mistakeTag).toBe('concept');
+      expect(loadLocalStudyActivity(cidTag)).toHaveLength(1);
+
+      updateLocalQuestionMasteryWithStatus(
+        cidTag,
+        qT1,
+        'wrong',
+        undefined,
+        undefined,
+        '2026-05-06T08:00:00.000Z',
+        { mistakeTag: 'formula' },
+      );
+      const afterLocalTag = loadLocalMasteryMap(cidTag)[qT1.id]!;
+      expect(afterLocalTag.mistakeTag).toBe('formula');
+      expect(afterLocalTag.attempts).toBe(beforeLocalTag.attempts);
+      expect(afterLocalTag.easeFactor).toBe(beforeLocalTag.easeFactor);
+      expect(loadLocalStudyActivity(cidTag)).toHaveLength(1);
+
+      updateLocalQuestionMasteryWithStatus(
+        cidTag,
+        qT2,
+        'review',
+        undefined,
+        undefined,
+        '2026-05-06T08:00:00.000Z',
+      );
+      const localMap = loadLocalMasteryMap(cidTag);
+      const localSummary = summarizeMistakeTags(tagQs, localMap);
+      expect(localSummary.totalTagged).toBe(1);
+      expect(localSummary.untagged).toBe(1);
+      expect(localSummary.byTag.formula).toBe(1);
+      expect(filterQuestionsByMistakeTag(tagQs, localMap, 'formula').map((q) => q.id)).toEqual([
+        qT1.id,
+      ]);
+      expect(filterQuestionsByMistakeTag(tagQs, localMap, 'untagged').map((q) => q.id)).toEqual([
+        qT2.id,
+      ]);
     } finally {
       if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
       else (globalThis as { window?: unknown }).window = prevWindow;
     }
+  });
+
+  it('v0.7.0: parses PPTX SlidePane segments cleanly, enforces keyboard shortcut input/modal guards, clamps page jump numbers, and filters quiz by 5 mistake tags', () => {
+    // 1. SlidePane segment parsing: strips duplicate leading title & trailing [演讲者备注], parses Markdown tables & indented bullets
+    const slideView = parseSlideSegmentForView(
+      {
+        id: 'seg_ppt_p2',
+        sourceId: 'src_ppt',
+        kind: 'pdf_page',
+        index: 1,
+        page: 2,
+        slideTitle: '第一章 傅里叶变换性质',
+        speakerNotes: '口头强调：注意频移方向的正负号。',
+        slideImageIds: ['simg_1234567890abcdef.png'],
+        text: [
+          '第一章 傅里叶变换性质',
+          '',
+          '- 线性性质：$af_1(t)+bf_2(t)$',
+          '  - 频移性质：$e^{j\\omega_0 t}f(t) \\leftrightarrow F(\\omega-\\omega_0)$',
+          '',
+          '| 时域信号 | 频域变换 |',
+          '| --- | --- |',
+          '| $\\delta(t)$ | $1$ |',
+          '',
+          '[演讲者备注]',
+          '口头强调：注意频移方向的正负号。',
+        ].join('\n'),
+      },
+      2,
+    );
+    expect(slideView.title).toBe('第一章 傅里叶变换性质');
+    expect(slideView.speakerNotes).toBe('口头强调：注意频移方向的正负号。');
+    expect(slideView.imageIds).toEqual(['simg_1234567890abcdef.png']);
+    expect(slideView.blocks).toHaveLength(2);
+    expect(slideView.blocks[0]).toEqual({
+      kind: 'list',
+      items: [
+        { level: 0, text: '线性性质：$af_1(t)+bf_2(t)$' },
+        {
+          level: 1,
+          text: '频移性质：$e^{j\\omega_0 t}f(t) \\leftrightarrow F(\\omega-\\omega_0)$',
+        },
+      ],
+    });
+    expect(slideView.blocks[1]).toEqual({
+      kind: 'table',
+      headers: ['时域信号', '频域变换'],
+      rows: [['$\\delta(t)$', '$1$']],
+    });
+
+    // 2. Page jump clamping & strict keyboard shortcut input/modal guards
+    expect(clampPageNumber(4, 10)).toBe(4);
+    expect(clampPageNumber(0, 10)).toBe(1);
+    expect(clampPageNumber(-3, 10)).toBe(1);
+    expect(clampPageNumber(999, 10)).toBe(10);
+
+    expect(isKeyboardShortcutBlocked({ tagName: 'INPUT' } as unknown as EventTarget)).toBe(true);
+    expect(isKeyboardShortcutBlocked({ tagName: 'TEXTAREA' } as unknown as EventTarget)).toBe(true);
+    expect(isKeyboardShortcutBlocked({ tagName: 'SELECT' } as unknown as EventTarget)).toBe(true);
+    expect(
+      isKeyboardShortcutBlocked({
+        tagName: 'DIV',
+        isContentEditable: true,
+      } as unknown as EventTarget),
+    ).toBe(true);
+    expect(
+      isKeyboardShortcutBlocked({ tagName: 'DIV' } as unknown as EventTarget, {
+        hasLocalModalOpen: true,
+      }),
+    ).toBe(true);
+    expect(isKeyboardShortcutBlocked({ tagName: 'DIV' } as unknown as EventTarget)).toBe(false);
+
+    // 3. Five mistake reason capsule labels & quiz view filtering + standalone local mistakeTag helper
+    expect(QUIZ_MISTAKE_TAG_LABELS).toEqual({
+      concept: '概念不清',
+      formula: '公式记错',
+      calculation: '计算粗心',
+      diagram: '不会画图',
+      approach: '思路卡壳',
+    });
+
+    const q1: Question = {
+      id: 'q_tag_1',
+      courseId: 'crs_1',
+      chapterId: 'ch_01',
+      type: 'choice',
+      difficulty: 'easy',
+      stem: '题目 1',
+      options: ['A. 1', 'B. 2'],
+      answer: 'B',
+      explanation: '解析 1',
+      citations: [],
+      inferred: false,
+      confidence: 'high',
+      dedupeHash: 'ht_1',
+    };
+    const q2: Question = {
+      ...q1,
+      id: 'q_tag_2',
+      stem: '题目 2',
+      dedupeHash: 'ht_2',
+    };
+
+    const mem = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          mem.set(k, v);
+        },
+      },
+    };
+    try {
+      updateLocalQuestionMastery('crs_v07_tags', q1, 'wrong', 'A', '2026-06-01T08:00:00.000Z');
+      updateLocalQuestionMastery(
+        'crs_v07_tags',
+        q2,
+        'review',
+        undefined,
+        '2026-06-01T08:00:00.000Z',
+      );
+      const tagged = updateLocalQuestionMistakeTag('crs_v07_tags', q1, 'formula');
+      expect(tagged.items[q1.id]?.mistakeTag).toBe('formula');
+      expect(tagged.items[q1.id]?.attempts).toBe(1);
+      expect(loadLocalStudyActivity('crs_v07_tags')).toHaveLength(2);
+
+      expect(
+        filterQuestionsForQuizView({
+          questions: [q1, q2],
+          masteryMap: tagged.items,
+          masteryFilter: 'all',
+          mistakeTagFilter: 'formula',
+          sourceFilter: 'all',
+          searchQuery: '',
+        }).map((q) => q.id),
+      ).toEqual(['q_tag_1']);
+
+      expect(
+        filterQuestionsForQuizView({
+          questions: [q1, q2],
+          masteryMap: tagged.items,
+          masteryFilter: 'all',
+          mistakeTagFilter: 'untagged',
+          sourceFilter: 'all',
+          searchQuery: '',
+        }).map((q) => q.id),
+      ).toEqual(['q_tag_2']);
+
+      // Toggling same tag to null clears mistakeTag without inflating attempts
+      const cleared = updateLocalQuestionMistakeTag('crs_v07_tags', q1, null);
+      expect(cleared.items[q1.id]?.mistakeTag).toBeUndefined();
+      expect(cleared.items[q1.id]?.attempts).toBe(1);
+
+      // Cross-tab concurrency (Model B P2-11): Tab A tags q1 in localStorage; Tab B with stale snapshot tags q2 -> MUST NOT clobber Tab A's q1 tag!
+      const staleSnapshot = { ...cleared.items };
+      updateLocalQuestionMistakeTag('crs_v07_tags', q1, 'concept'); // Tab A writes to localStorage
+      const tabBRes = updateLocalQuestionMistakeTag('crs_v07_tags', q2, 'diagram', staleSnapshot); // Tab B passes stale snapshot
+      expect(tabBRes.items[q1.id]?.mistakeTag).toBe('concept');
+      expect(tabBRes.items[q2.id]?.mistakeTag).toBe('diagram');
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
+    }
+
+    // 4. Dual-model audit regressions (P1-4 / P3-14 / P2-9 / P1-3 / P1-4B):
+    // isKeyboardShortcutBlocked: blocks isComposing, repeat, tutor drawer / data-shortcut-block, Space on BUTTON/A/SUMMARY,
+    // while allowing non-Space keys on BUTTON (e.g. clicking a tag chip then pressing ArrowRight)
+    expect(
+      isKeyboardShortcutBlocked({ tagName: 'DIV' } as unknown as EventTarget, {
+        isComposing: true,
+      }),
+    ).toBe(true);
+    expect(
+      isKeyboardShortcutBlocked({ tagName: 'DIV' } as unknown as EventTarget, {
+        repeat: true,
+      }),
+    ).toBe(true);
+    expect(
+      isKeyboardShortcutBlocked({
+        tagName: 'DIV',
+        closest: (sel: string) => (sel.includes('data-shortcut-block') ? {} : null),
+      } as unknown as EventTarget),
+    ).toBe(true);
+    expect(
+      isKeyboardShortcutBlocked({ tagName: 'BUTTON' } as unknown as EventTarget, {
+        isSpaceKey: true,
+      }),
+    ).toBe(true);
+    expect(
+      isKeyboardShortcutBlocked({ tagName: 'BUTTON' } as unknown as EventTarget, {
+        isSpaceKey: false,
+      }),
+    ).toBe(false);
+
+    // parseSlideSegmentForView preserves literal `[演讲者备注]` inside `slideBodyText` and extracts `vlmOcrText` cleanly
+    const hydratedSlide = parseSlideSegmentForView(
+      {
+        id: 'seg_ppt_vlm',
+        sourceId: 'src_ppt',
+        kind: 'pdf_page',
+        index: 0,
+        page: 1,
+        slideTitle: '识图幻灯片',
+        slideBodyText: '识图幻灯片\n\n正文中提及字面 [演讲者备注] 不会被误截断。',
+        speakerNotes: '真实老师备注内容',
+        vlmOcrText: '黑板公式：$x^2+y^2=1$',
+        text: '识图幻灯片\n\n正文中提及字面 [演讲者备注] 不会被误截断。\n\n[演讲者备注]\n真实老师备注内容\n\n[VLM 识图]\n黑板公式：$x^2+y^2=1$',
+      },
+      1,
+    );
+    expect(hydratedSlide.blocks).toEqual([
+      { kind: 'paragraph', text: '正文中提及字面 [演讲者备注] 不会被误截断。' },
+    ]);
+    expect(hydratedSlide.speakerNotes).toBe('真实老师备注内容');
+    expect(hydratedSlide.vlmOcrText).toBe('黑板公式：$x^2+y^2=1$');
+
+    // resolveQuestionPdfTargets supports BOTH PPTX stem and PPTX answer_key sources cleanly
+    const pptTargets = resolveQuestionPdfTargets(
+      {
+        chapterId: 'ch_ppt',
+        citations: [
+          { kind: 'pptx', label: 'ppt:p4', sourceId: 'src_ppt_body', page: 4, confidence: 'high' },
+          {
+            kind: 'pptx',
+            label: 'ppt:答案册·p2',
+            sourceId: 'src_ppt_ak',
+            page: 2,
+            confidence: 'high',
+          },
+        ],
+      },
+      [
+        {
+          id: 'ch_ppt',
+          courseId: 'crs_1',
+          index: 1,
+          title: '第一章',
+          level: 0,
+          kind: 'lecture',
+          origin: 'pdf_heading',
+          pdfSourceId: 'src_ppt_body',
+          pdfSegmentIds: [],
+          transcriptSegmentIds: [],
+          charCount: 100,
+          warnings: [],
+        },
+      ],
+      [
+        {
+          id: 'src_ppt_body',
+          courseId: 'crs_1',
+          order: 0,
+          kind: 'pptx',
+          name: 'lecture.pptx',
+          relativePath: 'raw/01_lecture.pptx',
+          byteSize: 100,
+          sha256: 'a'.repeat(64),
+          charCount: 100,
+          createdAt: '2026-06-01T00:00:00.000Z',
+        },
+        {
+          id: 'src_ppt_ak',
+          courseId: 'crs_1',
+          order: 1,
+          kind: 'pptx',
+          name: 'solutions.pptx',
+          relativePath: 'raw/02_solutions.pptx',
+          byteSize: 100,
+          sha256: 'b'.repeat(64),
+          contentMode: 'answer_key',
+          charCount: 100,
+          createdAt: '2026-06-01T00:00:00.000Z',
+        },
+      ],
+    );
+    expect(pptTargets.questionPdf?.sourceKind).toBe('pptx');
+    expect(pptTargets.questionPdf?.sourceId).toBe('src_ppt_body');
+    expect(pptTargets.questionPdf?.page).toBe(4);
+    expect(pptTargets.answerKeyPdfs).toHaveLength(1);
+    expect(pptTargets.answerKeyPdfs[0]!.sourceKind).toBe('pptx');
+    expect(pptTargets.answerKeyPdfs[0]!.sourceId).toBe('src_ppt_ak');
+    expect(pptTargets.answerKeyPdfs[0]!.page).toBe(2);
   });
 });

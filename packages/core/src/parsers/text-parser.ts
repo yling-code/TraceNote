@@ -202,7 +202,7 @@ function parsePlainOrMarkdown(raw: string, sourceId: string): ParsedTextResult {
 
 export function parseTextContent(
   raw: string,
-  kind: Exclude<SourceKind, 'pdf'>,
+  kind: Exclude<SourceKind, 'pdf' | 'pptx'>,
   sourceId: string,
 ): ParsedTextResult {
   if (kind === 'srt' || kind === 'vtt') {

@@ -10,6 +10,7 @@ import {
   buildSyntheticPdf,
   parseAnkiCsv,
   parseExcelCsv,
+  writeZipArchiveToFile,
 } from '@course-notes/core';
 
 const execFileAsync = promisify(execFile);
@@ -301,9 +302,9 @@ describe('course-notes CLI (status / build / export / questions / mastery / manu
     expect(manualRes.stdout).toContain('已保存');
     expect(manualRes.stdout).toContain('已重生成章节');
 
-    // Verify CLI --help banner reports current v0.6.2 version and documents ingest & bridge subcommands
+    // Verify CLI --help banner reports current v0.7.0 version and documents ingest & bridge subcommands
     const helpRes = await execFileAsync(process.execPath, [cliBin, '--help']);
-    expect(helpRes.stdout).toContain('CLI v0.6.2');
+    expect(helpRes.stdout).toContain('CLI v0.7.0');
     expect(helpRes.stdout).toContain('course-notes ingest');
     expect(helpRes.stdout).toContain('course-notes bridge');
   });
@@ -774,5 +775,58 @@ describe('course-notes CLI (status / build / export / questions / mastery / manu
     expect(noPopplerParsed.imagePaths).toEqual([]);
     expect(noPopplerParsed.meta.hasPdftoppm).toBe(false);
     expect(noPopplerParsed.warnings.some((w) => w.includes('poppler-utils'))).toBe(true);
+  });
+
+  it('builds a native .pptx deck end-to-end via CLI `build --pptx ... --mock`', async () => {
+    const dir = await makeTmpDir();
+    const dataDir = path.join(dir, 'data');
+    const pptxPath = path.join(dir, 'cli-lecture.pptx');
+
+    await writeZipArchiveToFile(pptxPath, [
+      {
+        name: 'ppt/presentation.xml',
+        data: `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>`,
+      },
+      {
+        name: 'ppt/_rels/presentation.xml.rels',
+        data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>`,
+      },
+      {
+        name: 'ppt/slides/slide1.xml',
+        data: `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>第一讲 梯度下降法</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>沿负梯度方向迭代更新参数以最小化目标函数，步长过大可能发散。</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
+      },
+      {
+        name: 'ppt/slides/slide2.xml',
+        data: `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>学习率衰减与动量加速</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>加入动量项可平滑震荡并加速收敛至局部极小值。</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
+      },
+    ]);
+
+    const buildRes = await execFileAsync(process.execPath, [
+      cliBin,
+      'build',
+      '--title',
+      'CLI原生PPTX构建测试',
+      '--pptx',
+      pptxPath,
+      '--mock',
+      '--json',
+      '--data-dir',
+      dataDir,
+    ]);
+    const built = JSON.parse(buildRes.stdout) as {
+      course: {
+        id: string;
+        status: string;
+        sources: Array<{ kind: string; pageCount?: number }>;
+        stats: { chapterCount: number; questionCount: number };
+      };
+      job: { status: string };
+    };
+    expect(built.job.status).toBe('completed');
+    expect(built.course.status).toBe('ready');
+    expect(built.course.sources[0]!.kind).toBe('pptx');
+    expect(built.course.sources[0]!.pageCount).toBe(2);
+    expect(built.course.stats.chapterCount).toBeGreaterThanOrEqual(1);
+    expect(built.course.stats.questionCount).toBeGreaterThanOrEqual(4);
   });
 });

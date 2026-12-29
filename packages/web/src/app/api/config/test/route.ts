@@ -10,6 +10,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   try {
     const b = (await req.json()) as {
       target?: 'llm' | 'vlm';
+      profileId?: unknown;
       draft?: Partial<ProviderConfig> & Record<string, unknown>;
     };
     if (b.target !== 'llm' && b.target !== 'vlm') {
@@ -18,6 +19,10 @@ export async function POST(req: Request): Promise<NextResponse> {
         { status: 400 },
       );
     }
+    const profileId =
+      typeof b.profileId === 'string' && b.profileId.trim().length > 0
+        ? b.profileId.trim().slice(0, 80)
+        : undefined;
     // Never accept caller-supplied binary paths (pdftoppmPath is read strictly from saved config)
     const sanitizedDraft: Partial<ProviderConfig> | undefined = b.draft
       ? {
@@ -36,6 +41,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     const result = await getService().testConnection({
       target: b.target,
       draft: sanitizedDraft,
+      ...(profileId ? { profileId } : {}),
     });
     return NextResponse.json(result, { status: 200 });
   } catch (err) {

@@ -207,7 +207,16 @@ export function buildLectureChapterUserPrompt(
     '\n## 出题防废题铁律\n- 严禁围绕图书目录、章节编排（如“第几章讲什么”）、前言/序言、内容简介、作者/出版社/版次/页码/ISBN 等元信息出题。\n- 若本章文本仅包含目录、导言说明、参考文献等无实质学科知识点的内容，允许且必须返回 questions: []（summary.overview 简要客观说明该部分性质、其余无内容数组保持 [] 即可），绝不为了凑题量编造水题。',
   ];
   if (ctx.pdfRefs.length) {
-    lines.push('\n## PDF 原文（短号 P*）');
+    const refKinds = new Set(
+      ctx.pdfRefs.map((ref) => ctx.refMap.get(ref.toUpperCase())?.source.kind).filter(Boolean),
+    );
+    const sectionHeader =
+      refKinds.size === 1 && refKinds.has('pptx')
+        ? '\n## PPTX 课件原文（短号 P*，含演讲者备注）'
+        : refKinds.has('pptx')
+          ? '\n## PDF / PPTX 课件原文（短号 P*）'
+          : '\n## PDF 原文（短号 P*）';
+    lines.push(sectionHeader);
     for (const ref of ctx.pdfRefs) {
       const seg = ctx.refMap.get(ref.toUpperCase())!.segment;
       lines.push(

@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   formatCourseUnitSummary,
   groupChaptersByParent,
+  isCoursewareSourceKind,
   type AnkiCard,
   type Capabilities,
   type Citation,
@@ -38,6 +39,7 @@ import { JobMonitor } from './JobMonitor';
 import { NotesLayerView } from './NotesLayerView';
 import { PdfPane } from './PdfPane';
 import { QuizPanel, type QuizExternalFocusRequest } from './QuizPanel';
+import { SlidePane } from './SlidePane';
 import { TranscriptPane } from './TranscriptPane';
 
 type MainTab = 'reader' | 'quiz' | 'exam' | 'anki' | 'build';
@@ -99,9 +101,9 @@ export function CourseWorkspace({
   } | null>(null);
 
   const { course, chapters } = overview;
-  const pdfSources = course.sources.filter((s) => s.kind === 'pdf');
-  const textSources = course.sources.filter((s) => s.kind !== 'pdf');
-  const hasBothModalities = pdfSources.length > 0 && textSources.length > 0;
+  const coursewareSources = course.sources.filter((s) => isCoursewareSourceKind(s.kind));
+  const textSources = course.sources.filter((s) => !isCoursewareSourceKind(s.kind));
+  const hasBothModalities = coursewareSources.length > 0 && textSources.length > 0;
 
   const [chapterId, setChapterId] = useState(chapters[0]?.id ?? '');
   const activeChapterIdRef = useRef(chapterId);
@@ -117,10 +119,13 @@ export function CourseWorkspace({
   const prevChapterRef = useRef(chapterId);
   const [detail, setDetail] = useState<WebChapterDetail | null>(initialDetail);
   const [sourceTab, setSourceTab] = useState<'pdf' | 'transcript'>(
-    pdfSources.length ? 'pdf' : 'transcript',
+    coursewareSources.length ? 'pdf' : 'transcript',
   );
-  const [pdfSourceId, setPdfSourceId] = useState(pdfSources[0]?.id ?? '');
+  const [pdfSourceId, setPdfSourceId] = useState(
+    chapters[0]?.pdfSourceId ?? coursewareSources[0]?.id ?? '',
+  );
   const [pdfPage, setPdfPage] = useState(chapters[0]?.pageStart ?? 1);
+  const [slideHighlightNonce, setSlideHighlightNonce] = useState(0);
   const [trSourceId, setTrSourceId] = useState(textSources[0]?.id ?? '');
   const [hitSegId, setHitSegId] = useState<string | null>(null);
   const [jumpNotice, setJumpNotice] = useState<string | null>(null);
@@ -278,13 +283,18 @@ export function CourseWorkspace({
         const pendingCite = pendingSearchJumpCiteRef.current;
         if (pendingCite) {
           pendingSearchJumpCiteRef.current = null;
-          if (pendingCite.kind === 'pdf' && pendingCite.page) {
+          if ((pendingCite.kind === 'pdf' || pendingCite.kind === 'pptx') && pendingCite.page) {
+            const targetSid = resolveTargetCoursewareSourceId(pendingCite, d.chapter.pdfSourceId);
+            const targetSrc = coursewareSources.find((s) => s.id === targetSid);
             setSourceTab('pdf');
-            setPdfSourceId(
-              pendingCite.sourceId ?? d.chapter.pdfSourceId ?? pdfSources[0]?.id ?? '',
-            );
+            setPdfSourceId(targetSid);
             setPdfPage(pendingCite.page);
-            setJumpNotice(`已定位至讲义第 ${pendingCite.page} 页（${pendingCite.label}）`);
+            setSlideHighlightNonce((n) => n + 1);
+            setJumpNotice(
+              targetSrc?.kind === 'pptx' || pendingCite.kind === 'pptx'
+                ? `已定位至幻灯片第 ${pendingCite.page} 页（${pendingCite.label}）`
+                : `已定位至讲义第 ${pendingCite.page} 页（${pendingCite.label}）`,
+            );
           } else if (
             (pendingCite.kind === 'transcript' || pendingCite.kind === 'text') &&
             pendingCite.segmentId
@@ -306,6 +316,39 @@ export function CourseWorkspace({
     };
   }, [course.id, chapterId, overview.course.stats.completedChapterCount, detailVersion]);
 
+  const resolveTargetCoursewareSourceId = useCallback(
+    (cite: Pick<Citation, 'kind' | 'sourceId'>, chapterSourceId?: string): string => {
+      if (cite.sourceId && coursewareSources.some((s) => s.id === cite.sourceId)) {
+        return cite.sourceId;
+      }
+      if (
+        chapterSourceId &&
+        coursewareSources.some(
+          (s) =>
+            s.id === chapterSourceId &&
+            (cite.kind !== 'pdf' && cite.kind !== 'pptx' ? true : s.kind === cite.kind),
+        )
+      ) {
+        return chapterSourceId;
+      }
+      if (
+        pdfSourceId &&
+        coursewareSources.some(
+          (s) =>
+            s.id === pdfSourceId &&
+            (cite.kind !== 'pdf' && cite.kind !== 'pptx' ? true : s.kind === cite.kind),
+        )
+      ) {
+        return pdfSourceId;
+      }
+      if (cite.kind === 'pptx' || cite.kind === 'pdf') {
+        const byKind = coursewareSources.find((s) => s.kind === cite.kind);
+        if (byKind) return byKind.id;
+      }
+      return chapterSourceId ?? pdfSourceId ?? coursewareSources[0]?.id ?? '';
+    },
+    [coursewareSources, pdfSourceId],
+  );
   const syncQuestionCount = useCallback((total: number) => {
     setOverview((prev) =>
       prev.questionCount === total ? prev : { ...prev, questionCount: total },
@@ -321,11 +364,18 @@ export function CourseWorkspace({
   const jump = (cite: Citation) => {
     if (cite.kind === 'inferred') return;
     setTab('reader');
-    if (cite.kind === 'pdf' && cite.page) {
+    if ((cite.kind === 'pdf' || cite.kind === 'pptx') && cite.page) {
+      const targetSid = resolveTargetCoursewareSourceId(cite, detail?.chapter.pdfSourceId);
+      const targetSrc = coursewareSources.find((s) => s.id === targetSid);
       setSourceTab('pdf');
-      if (cite.sourceId) setPdfSourceId(cite.sourceId);
+      if (targetSid) setPdfSourceId(targetSid);
       setPdfPage(cite.page);
-      setJumpNotice(`已定位至讲义第 ${cite.page} 页（${cite.label}）`);
+      setSlideHighlightNonce((n) => n + 1);
+      setJumpNotice(
+        targetSrc?.kind === 'pptx' || cite.kind === 'pptx'
+          ? `已定位至幻灯片第 ${cite.page} 页（${cite.label}）`
+          : `已定位至讲义第 ${cite.page} 页（${cite.label}）`,
+      );
     } else if ((cite.kind === 'transcript' || cite.kind === 'text') && cite.segmentId) {
       setSourceTab('transcript');
       if (cite.sourceId) setTrSourceId(cite.sourceId);
@@ -542,10 +592,17 @@ export function CourseWorkspace({
     setSearchModalOpen(false);
     const primaryCite =
       explicitCite ??
-      hit.citations.find((c) => c.kind === 'pdf' && typeof c.page === 'number') ??
+      hit.citations.find(
+        (c) => (c.kind === 'pdf' || c.kind === 'pptx') && typeof c.page === 'number',
+      ) ??
       hit.citations.find((c) => c.kind !== 'inferred');
 
-    if (mode === 'pdf' && primaryCite && primaryCite.kind === 'pdf' && primaryCite.page) {
+    if (
+      mode === 'pdf' &&
+      primaryCite &&
+      (primaryCite.kind === 'pdf' || primaryCite.kind === 'pptx') &&
+      primaryCite.page
+    ) {
       if (hit.chapterId && hit.chapterId !== chapterId) {
         pendingSearchJumpCiteRef.current = primaryCite;
         setChapterId(hit.chapterId);
@@ -1003,29 +1060,13 @@ export function CourseWorkspace({
           )}
 
           <section className="source-pane no-print" aria-label="原文对照视图">
-            {sourceTab === 'pdf' && pdfSources.length > 0 ? (
-              <PdfPane
-                courseId={course.id}
-                pdfSources={pdfSources}
-                hasTranscriptTab={hasBothModalities}
-                onSwitchToTranscript={() => setSourceTab('transcript')}
-                tocCollapsed={tocCollapsed}
-                onToggleToc={tocCollapsed ? () => setTocCollapsed(false) : undefined}
-                activeSourceId={pdfSourceId}
-                page={pdfPage}
-                jumpNotice={jumpNotice}
-                hasVlm={capabilities.hasVLM}
-                onChangeSource={(sid) => {
-                  setPdfSourceId(sid);
-                  setPdfPage(1);
-                }}
-                onChangePage={(p) => {
-                  setPdfPage(p);
-                  setJumpNotice(null);
-                }}
-                onRequestManualOverride={
+            {sourceTab === 'pdf' && coursewareSources.length > 0 ? (
+              (() => {
+                const activeCourseware =
+                  coursewareSources.find((s) => s.id === pdfSourceId) ?? coursewareSources[0]!;
+                const manualOverrideHandler =
                   !readOnlyDemo && !course.isDemo
-                    ? (sid, p) => {
+                    ? (sid: string, p: number) => {
                         const owner = chapters.find(
                           (c) =>
                             c.pdfSourceId === sid &&
@@ -1039,9 +1080,60 @@ export function CourseWorkspace({
                         }
                         setExternalEditTarget({ sourceId: sid, page: p, nonce: Date.now() });
                       }
-                    : undefined
+                    : undefined;
+
+                if (activeCourseware.kind === 'pptx') {
+                  return (
+                    <SlidePane
+                      courseId={course.id}
+                      coursewareSources={coursewareSources}
+                      hasTranscriptTab={hasBothModalities}
+                      onSwitchToTranscript={() => setSourceTab('transcript')}
+                      tocCollapsed={tocCollapsed}
+                      onToggleToc={tocCollapsed ? () => setTocCollapsed(false) : undefined}
+                      activeSourceId={activeCourseware.id}
+                      page={pdfPage}
+                      jumpNotice={jumpNotice}
+                      highlightNonce={slideHighlightNonce}
+                      refreshVersion={detailVersion}
+                      hasVlm={capabilities.hasVLM}
+                      onChangeSource={(sid) => {
+                        setPdfSourceId(sid);
+                        setPdfPage(1);
+                      }}
+                      onChangePage={(p) => {
+                        setPdfPage(p);
+                        setJumpNotice(null);
+                      }}
+                      onRequestManualOverride={manualOverrideHandler}
+                    />
+                  );
                 }
-              />
+
+                return (
+                  <PdfPane
+                    courseId={course.id}
+                    pdfSources={coursewareSources}
+                    hasTranscriptTab={hasBothModalities}
+                    onSwitchToTranscript={() => setSourceTab('transcript')}
+                    tocCollapsed={tocCollapsed}
+                    onToggleToc={tocCollapsed ? () => setTocCollapsed(false) : undefined}
+                    activeSourceId={activeCourseware.id}
+                    page={pdfPage}
+                    jumpNotice={jumpNotice}
+                    hasVlm={capabilities.hasVLM}
+                    onChangeSource={(sid) => {
+                      setPdfSourceId(sid);
+                      setPdfPage(1);
+                    }}
+                    onChangePage={(p) => {
+                      setPdfPage(p);
+                      setJumpNotice(null);
+                    }}
+                    onRequestManualOverride={manualOverrideHandler}
+                  />
+                );
+              })()
             ) : (
               <TranscriptPane
                 courseId={course.id}
@@ -1081,10 +1173,14 @@ export function CourseWorkspace({
                   setTab('quiz');
                 }}
                 onSelectPdfPage={(sid, p) => {
+                  const targetSrc = coursewareSources.find((s) => s.id === sid);
                   setSourceTab('pdf');
                   setPdfSourceId(sid);
                   setPdfPage(p);
-                  setJumpNotice(`已定位至第 ${p} 页`);
+                  setSlideHighlightNonce((n) => n + 1);
+                  setJumpNotice(
+                    targetSrc?.kind === 'pptx' ? `已定位至幻灯片第 ${p} 页` : `已定位至第 ${p} 页`,
+                  );
                 }}
                 onManualOverrideSaved={({ job }) => {
                   if (job) {

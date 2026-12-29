@@ -8,6 +8,11 @@ import {
   type PdfRenderTask,
 } from '@/lib/pdf-doc-cache';
 import { IconSidebar } from './BrandIcons';
+import {
+  EdgePageTurnButtons,
+  PageJumpIndicator,
+  useReaderViewportNavigation,
+} from './ReaderNavControls';
 
 type PdfDocProxy = {
   numPages: number;
@@ -52,8 +57,21 @@ export function PdfPane({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const source = pdfSources.find((s) => s.id === activeSourceId) ?? pdfSources[0];
-  const pageMeta = source?.pages?.find((p) => p.page === page);
+  const source =
+    pdfSources.find((s) => s.id === activeSourceId && s.kind === 'pdf') ??
+    pdfSources.find((s) => s.kind === 'pdf') ??
+    pdfSources[0];
+  const effectiveNumPages = numPages || source?.pageCount || 0;
+  const safePage =
+    effectiveNumPages > 0 ? Math.min(Math.max(1, page), effectiveNumPages) : Math.max(1, page);
+  const pageMeta = source?.pages?.find((p) => p.page === safePage);
+
+  const { viewportRef, handleViewportWheel, handleViewportKeyDown } = useReaderViewportNavigation({
+    page: safePage,
+    numPages: effectiveNumPages,
+    sourceId: source?.id,
+    onChangePage,
+  });
 
   useEffect(() => {
     if (!source) return;
@@ -185,9 +203,11 @@ export function PdfPane({
           {pdfSources.length > 1 ? (
             <select
               className="select mono"
-              style={{ width: 'auto', height: 28, padding: '2px 8px', fontSize: 12 }}
+              style={{ width: 'auto', maxWidth: 190, height: 28, padding: '2px 8px', fontSize: 12 }}
               value={source.id}
+              aria-label="切换课件或讲义文件"
               onChange={(e) => onChangeSource(e.target.value)}
+              data-testid="courseware-source-select"
             >
               {pdfSources.map((s) => (
                 <option key={s.id} value={s.id}>
@@ -217,26 +237,25 @@ export function PdfPane({
             type="button"
             className="btn btn-sm btn-ghost"
             style={{ padding: '0 7px' }}
-            disabled={page <= 1}
-            onClick={() => onChangePage(page - 1)}
+            disabled={safePage <= 1}
+            onClick={() => onChangePage(safePage - 1)}
             aria-label="上一页"
             title="上一页"
           >
             ‹
           </button>
-          <span
-            className="mono num"
-            style={{ fontSize: 12.5, minWidth: 58, textAlign: 'center' }}
-            data-testid="pdf-page-indicator"
-          >
-            p.{page} / {totalPages}
-          </span>
+          <PageJumpIndicator
+            page={safePage}
+            numPages={effectiveNumPages}
+            totalDisplay={totalPages}
+            onChangePage={onChangePage}
+          />
           <button
             type="button"
             className="btn btn-sm btn-ghost"
             style={{ padding: '0 7px' }}
-            disabled={numPages > 0 && page >= numPages}
-            onClick={() => onChangePage(page + 1)}
+            disabled={effectiveNumPages > 0 && safePage >= effectiveNumPages}
+            onClick={() => onChangePage(safePage + 1)}
             aria-label="下一页"
             title="下一页"
           >
@@ -313,14 +332,29 @@ export function PdfPane({
         </div>
       )}
 
-      <div className="pdf-viewport">
-        {loading ? (
-          <div className="muted" style={{ textAlign: 'center', paddingTop: 48 }}>
-            正在离线渲染讲义…
-          </div>
-        ) : (
-          <canvas ref={canvasRef} className="pdf-canvas" />
-        )}
+      <div className="reader-stage-shell">
+        <EdgePageTurnButtons
+          page={safePage}
+          numPages={effectiveNumPages}
+          onChangePage={onChangePage}
+        />
+        <div
+          ref={viewportRef}
+          className="pdf-viewport"
+          tabIndex={0}
+          aria-label={`PDF 讲义阅读区，当前第 ${safePage} 页`}
+          onWheel={handleViewportWheel}
+          onKeyDown={handleViewportKeyDown}
+          data-testid="pdf-reader-viewport"
+        >
+          {loading ? (
+            <div className="muted" style={{ textAlign: 'center', paddingTop: 48 }}>
+              正在离线渲染讲义…
+            </div>
+          ) : (
+            <canvas ref={canvasRef} className="pdf-canvas" />
+          )}
+        </div>
       </div>
     </>
   );

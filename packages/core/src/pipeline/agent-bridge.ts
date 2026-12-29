@@ -27,6 +27,7 @@ import {
   VLM_OCR_ANSWER_KEY_PROMPT,
   VLM_OCR_DEFAULT_PROMPT,
   VLM_OCR_EXERCISE_PROMPT,
+  VLM_OCR_PROMPT_VERSION,
 } from '../types/constants.js';
 import {
   BridgeQuestionSolveModeSchema,
@@ -58,6 +59,7 @@ import {
   type Source,
   type VlmPageArtifact,
 } from '../types/schemas.js';
+import { isCoursewareSourceKind } from '../utils/chapter-groups.js';
 import {
   detectFigureQuestion,
   resolveQuestionAnswerStatus,
@@ -83,6 +85,7 @@ import {
 } from './answer-key-extractor.js';
 import {
   BRIDGE_HASH_MODEL,
+  computePptxSlideImageFingerprint,
   computeVlmPageInputHash,
   evaluateExerciseChapterCache,
   isLectureChapterCacheValid,
@@ -95,7 +98,7 @@ import {
   computeChapterInputHash,
   materializeChapterOutput,
 } from './chapter-generator.js';
-import { buildChapterRefContext, type ChapterRefContext } from './citation-validator.js';
+import { buildChapterRefContext, normRef, type ChapterRefContext } from './citation-validator.js';
 import { estimateCourseCost } from './estimator.js';
 import { classifySourceExercisePages } from './exercise-detector.js';
 import {
@@ -118,6 +121,7 @@ import {
   buildDiagramOnlyPrompt,
   buildQuestionPromptBody,
   extractValidatedDiagram,
+  type VisionAttachmentDescriptor,
 } from './question-solver.js';
 import {
   QUESTION_VARIANT_SYSTEM_PROMPT,
@@ -349,6 +353,8 @@ export interface ImportBridgeResultInput {
   expectedSnapshotHash?: string;
   /** Explicitly allow overwriting an existing `official` or `user_edited` question answer in `question_solve` solve mode. */
   force?: boolean;
+  /** Explicitly confirms the importing agent/user actually inspected visual page/slide images (marks `solvedBy: 'vision'`). */
+  usedVision?: boolean;
 }
 
 export interface BridgeImportResult {
@@ -828,14 +834,6 @@ function buildFieldIssuesError(taskId: string, issues: string[]): ValidationErro
     `任务 ${taskId} 的 JSON 字段校验失败（共 ${issues.length} 处错误，请按字段路径修正后重新导入）：\n${issues.join('\n')}`,
   );
 }
-
-const normRef = (raw: string) =>
-  raw
-    .trim()
-    .replace(/^\[|\]$/g, '')
-    .replace(/^(?:pdf|transcript|text):/i, '')
-    .trim()
-    .toUpperCase();
 
 function extractRawRefTokens(val: unknown): string[] | null {
   if (Array.isArray(val)) {
@@ -2076,6 +2074,7 @@ async function loadHydratedBridgeContext(
             page: s.page,
             isExercisePage: meta?.isExercisePage,
             targetModel: configuredVlmModel,
+            slideImageIds: s.slideImageIds,
           })
             ? vlmRaw
             : null;
@@ -2132,51 +2131,131 @@ async function loadMergedCourseQuestions(
   );
 }
 
+interface RenderedBridgeImage extends VisionAttachmentDescriptor {
+  sourceId: string;
+  imagePath: string;
+}
+
+async function collectExistingPptxSlideImages(
+  store: FSStore,
+  courseId: string,
+  sourceId: string,
+  slideImageIds?: string[],
+): Promise<{ imagePaths: string[]; missingIds: string[] }> {
+  if (!slideImageIds?.length) return { imagePaths: [], missingIds: [] };
+  const imagePaths: string[] = [];
+  const missingIds: string[] = [];
+  for (const imgId of slideImageIds) {
+    const imgPath = store.resolveSlideMediaPath(courseId, sourceId, imgId);
+    const exists = await fs
+      .stat(imgPath)
+      .then((st) => st.isFile() && st.size > 0)
+      .catch(() => false);
+    if (exists) imagePaths.push(imgPath);
+    else missingIds.push(imgId);
+  }
+  return { imagePaths, missingIds };
+}
+
 async function renderBridgePdfPages(params: {
   store: FSStore;
   courseId: string;
-  targets: Array<{ sourceId: string; pdfPath: string; page: number }>;
+  targets: Array<{
+    sourceId: string;
+    sourceKind?: Source['kind'];
+    pdfPath: string;
+    page: number;
+    slideImageIds?: string[];
+  }>;
   outDir?: string;
   pdftoppmPath?: string;
   renderPdfPage?: (pdfPath: string, page: number) => Promise<Buffer>;
-}): Promise<{ imagePaths: string[]; warnings: string[]; hasPdftoppm: boolean }> {
+}): Promise<{
+  imagePaths: string[];
+  renderedImages: RenderedBridgeImage[];
+  warnings: string[];
+  hasPdftoppm: boolean;
+}> {
   const { store, courseId, targets, outDir, pdftoppmPath, renderPdfPage } = params;
   if (!targets.length) {
-    return { imagePaths: [], warnings: [], hasPdftoppm: true };
+    return { imagePaths: [], renderedImages: [], warnings: [], hasPdftoppm: true };
   }
 
-  let resolvedDir: string;
-  if (outDir !== undefined) {
-    // C-P2-4: Enforce dataDir whitelist guard directly inside Core!
-    resolvedDir = await assertSafeBridgeTargetPath({
-      rawPath: outDir,
-      dataDir: store.dataDir,
-      mode: 'dir',
-      label: 'outDir',
-    });
-  } else {
-    resolvedDir = store.resolveCourseSubpath(
-      courseId,
-      path.posix.join('artifacts', 'bridge-renders'),
-    );
-  }
+  const hasPdfTargets = targets.some((t) => t.sourceKind !== 'pptx');
+  let resolvedDir: string | null = null;
+  let hasPdftoppm = true;
+  const warnings: string[] = [];
+  let canRenderPdf = false;
 
-  if (!renderPdfPage) {
-    const available = await checkPdftoppmAvailable(pdftoppmPath || 'pdftoppm');
-    if (!available) {
-      return {
-        imagePaths: [],
-        warnings: [PDFTOPPM_MISSING_HINT],
-        hasPdftoppm: false,
-      };
+  if (hasPdfTargets) {
+    if (outDir !== undefined) {
+      // C-P2-4: Enforce dataDir whitelist guard directly inside Core!
+      resolvedDir = await assertSafeBridgeTargetPath({
+        rawPath: outDir,
+        dataDir: store.dataDir,
+        mode: 'dir',
+        label: 'outDir',
+      });
+    } else {
+      resolvedDir = store.resolveCourseSubpath(
+        courseId,
+        path.posix.join('artifacts', 'bridge-renders'),
+      );
+    }
+
+    if (!renderPdfPage) {
+      hasPdftoppm = await checkPdftoppmAvailable(pdftoppmPath || 'pdftoppm');
+      if (!hasPdftoppm) {
+        warnings.push(PDFTOPPM_MISSING_HINT);
+      } else {
+        canRenderPdf = true;
+      }
+    } else {
+      canRenderPdf = true;
+    }
+
+    if (canRenderPdf && resolvedDir) {
+      await fs.mkdir(resolvedDir, { recursive: true });
     }
   }
 
-  await fs.mkdir(resolvedDir, { recursive: true });
-
   const imagePaths: string[] = [];
-  const warnings: string[] = [];
+  const renderedImages: RenderedBridgeImage[] = [];
+
+  // Iterate strictly in `targets` order so PDF & PPTX attachments NEVER reverse relative to citations!
   for (const target of targets) {
+    if (target.sourceKind === 'pptx') {
+      const { imagePaths: foundPaths, missingIds } = await collectExistingPptxSlideImages(
+        store,
+        courseId,
+        target.sourceId,
+        target.slideImageIds,
+      );
+      if (missingIds.length > 0) {
+        warnings.push(
+          `PPTX 第 ${target.page} 页缺失 ${missingIds.length} 张已声明的嵌入原图（${missingIds.join(', ')}）。`,
+        );
+      }
+      if (!target.slideImageIds?.length) {
+        warnings.push(`PPTX 第 ${target.page} 页未包含可导出的嵌入位图。`);
+      }
+      for (let i = 0; i < foundPaths.length; i++) {
+        const imgPath = foundPaths[i]!;
+        imagePaths.push(imgPath);
+        renderedImages.push({
+          sourceId: target.sourceId,
+          sourceKind: 'pptx',
+          page: target.page,
+          imagePath: imgPath,
+          subIndex: i + 1,
+          subTotal: foundPaths.length,
+        });
+      }
+      continue;
+    }
+
+    if (!canRenderPdf || !resolvedDir) continue;
+
     assertSafeSegmentId(target.sourceId, 'sourceId');
     const filename = `${target.sourceId}_p${target.page}.png`;
     const destPath = path.resolve(resolvedDir, filename);
@@ -2191,17 +2270,25 @@ async function renderBridgePdfPages(params: {
         : await renderPdfPageToPng(target.pdfPath, target.page, { binaryPath: pdftoppmPath });
       await writeFileAtomic(destPath, png);
       imagePaths.push(destPath);
+      renderedImages.push({
+        sourceId: target.sourceId,
+        sourceKind: 'pdf',
+        page: target.page,
+        imagePath: destPath,
+      });
     } catch (err) {
       if (err instanceof PdftoppmMissingError) {
-        warnings.push(PDFTOPPM_MISSING_HINT);
-        return { imagePaths, warnings, hasPdftoppm: false };
+        if (hasPdftoppm) warnings.push(PDFTOPPM_MISSING_HINT);
+        hasPdftoppm = false;
+        canRenderPdf = false;
+        continue;
       }
       warnings.push(
         `渲染第 ${target.page} 页 PNG 失败：${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
-  return { imagePaths, warnings, hasPdftoppm: true };
+  return { imagePaths, renderedImages, warnings, hasPdftoppm };
 }
 
 function buildCombinedPrompt(params: {
@@ -2362,14 +2449,19 @@ function computeVlmSnapshotHash(params: {
   page: number;
   promptTag: 'ak' | 'ex' | 'lec';
   manualText?: string;
+  slideImageIds?: string[];
 }): string {
+  const imageFingerprint =
+    params.source.kind === 'pptx' ? computePptxSlideImageFingerprint(params.slideImageIds) : '';
   return sha256Hex(
     JSON.stringify({
       kind: 'vlm_page',
       sourceId: params.source.id,
       page: params.page,
       sha256: params.source.sha256,
+      promptVersion: VLM_OCR_PROMPT_VERSION,
       promptTag: params.promptTag,
+      imageFingerprint,
       manualHash: params.manualText ? sha256Hex(params.manualText, 12) : '',
     }),
     16,
@@ -2560,7 +2652,7 @@ export async function listBridgeTasks(
   const orderedSources = [...course.sources].sort((a, b) => a.order - b.order);
 
   for (const src of orderedSources) {
-    if (src.kind !== 'pdf' || !src.pages?.length) continue;
+    if (!isCoursewareSourceKind(src.kind) || !src.pages?.length) continue;
     for (const p of src.pages) {
       if (p.kind !== 'scanned' && p.kind !== 'formula_dense') continue;
       const ownerChapter = orderedChapters.find(
@@ -2574,6 +2666,9 @@ export async function listBridgeTasks(
       if (chapterIdSet && (!ownerChapter || !chapterIdSet.has(ownerChapter.id))) {
         continue;
       }
+      const seg = [...segMap.values()].find(
+        (s) => s.sourceId === src.id && s.kind === 'pdf_page' && s.page === p.page,
+      );
       const key = `${src.id}:${p.page}`;
       const manual = manualByKey.has(key);
       const vlmArt =
@@ -2590,15 +2685,13 @@ export async function listBridgeTasks(
             page: p.page,
             isExercisePage: p.isExercisePage,
             targetModel: configuredVlmModel,
+            slideImageIds: seg?.slideImageIds,
           }));
       const taskId = `vlm_page:${src.id}:${p.page}`;
       if (!completed) {
         vlmPendingByPageKey.set(key, taskId);
       }
 
-      const seg = [...segMap.values()].find(
-        (s) => s.sourceId === src.id && s.kind === 'pdf_page' && s.page === p.page,
-      );
       const roleTag =
         src.contentMode === 'answer_key' ? ' · 答案册' : p.isExercisePage ? ' · 习题页' : '';
       const kindTag = p.kind === 'scanned' ? '扫描页' : '公式密集页';
@@ -2830,7 +2923,9 @@ export async function listBridgeTasks(
       const ansStatus = resolveQuestionAnswerStatus(q);
       const completed =
         qModeFilter === 'diagram_only' ? Boolean(q.diagram) : ansStatus !== 'pending';
-      const hasPdfCite = q.citations.some((c) => c.kind === 'pdf' && typeof c.page === 'number');
+      const hasPdfCite = q.citations.some(
+        (c) => (c.kind === 'pdf' || c.kind === 'pptx') && typeof c.page === 'number',
+      );
       const requiresVision = detectFigureQuestion(q).hasFigure && hasPdfCite;
       const estimatedChars =
         q.stem.length +
@@ -2950,13 +3045,16 @@ export async function exportBridgeTask(
   if (parsed.kind === 'vlm_page') {
     const src = course.sources.find((s) => s.id === parsed.sourceId);
     if (!src) throw new NotFoundError(`来源不存在：${parsed.sourceId}`);
-    if (src.kind !== 'pdf') {
-      throw new ValidationError(`来源 ${src.name} 不是 PDF 文件，无法执行 vlm_page 识图任务`);
+    if (!isCoursewareSourceKind(src.kind)) {
+      throw new ValidationError(`来源 ${src.name} 不是 PDF/PPTX 课件，无法执行 vlm_page 识图任务`);
     }
     const maxPage = src.pageCount ?? src.pages?.length ?? 0;
     if (maxPage > 0 && parsed.page > maxPage) {
       throw new ValidationError(`页码 ${parsed.page} 超出 ${src.name} 总页数 ${maxPage}`);
     }
+    const rawSeg = [...segMap.values()].find(
+      (s) => s.sourceId === src.id && s.kind === 'pdf_page' && s.page === parsed.page,
+    );
     const pageMeta = src.pages?.find((p) => p.page === parsed.page);
     const key = `${src.id}:${parsed.page}`;
     const manual = manualByKey.get(key);
@@ -2973,6 +3071,7 @@ export async function exportBridgeTask(
           page: parsed.page,
           isExercisePage: pageMeta?.isExercisePage,
           targetModel: configuredVlmModel,
+          slideImageIds: rawSeg?.slideImageIds,
         }))
         ? 'completed'
         : 'pending';
@@ -2987,38 +3086,87 @@ export async function exportBridgeTask(
           : VLM_OCR_DEFAULT_PROMPT;
 
     const pdfPath = deps.store.resolveCourseSubpath(courseId, src.relativePath);
-    const renderRes = options.renderPng
-      ? await renderBridgePdfPages({
-          store: deps.store,
-          courseId,
-          targets: [{ sourceId: src.id, pdfPath, page: parsed.page }],
-          outDir: options.outDir,
-          pdftoppmPath,
-          renderPdfPage: options.renderPdfPage,
-        })
-      : { imagePaths: [], warnings: [], hasPdftoppm: undefined };
+    const isPptx = src.kind === 'pptx';
+    const exportWarnings: string[] = [];
+    let imagePaths: string[] = [];
+    let hasPdftoppmMeta: boolean | undefined;
 
-    const rawSeg = [...segMap.values()].find(
-      (s) => s.sourceId === src.id && s.kind === 'pdf_page' && s.page === parsed.page,
-    );
+    if (isPptx) {
+      const checked = await collectExistingPptxSlideImages(
+        deps.store,
+        courseId,
+        src.id,
+        rawSeg?.slideImageIds,
+      );
+      if (!rawSeg?.slideImageIds?.length) {
+        exportWarnings.push(
+          `PPTX 第 ${parsed.page} 页未提取到可用嵌入位图（可能为矢量/SVG/超限插图），建议在阅读器核对原课件后使用手动补录功能。`,
+        );
+      } else if (checked.missingIds.length > 0) {
+        exportWarnings.push(
+          `PPTX 第 ${parsed.page} 页缺失 ${checked.missingIds.length} 张已声明的嵌入原图（${checked.missingIds.join(', ')}），请重新解析课件后再执行识图。`,
+        );
+      }
+      // Strictly respect `options.renderPng` so Web/remote bridge exports NEVER leak host filesystem paths!
+      if (options.renderPng) {
+        imagePaths = checked.imagePaths;
+      }
+    } else if (options.renderPng) {
+      const pdfRes = await renderBridgePdfPages({
+        store: deps.store,
+        courseId,
+        targets: [{ sourceId: src.id, sourceKind: src.kind, pdfPath, page: parsed.page }],
+        outDir: options.outDir,
+        pdftoppmPath,
+        renderPdfPage: options.renderPdfPage,
+      });
+      imagePaths = pdfRes.imagePaths;
+      exportWarnings.push(...pdfRes.warnings);
+      hasPdftoppmMeta = pdfRes.hasPdftoppm;
+    }
+
     const rawTextSnippet = (rawSeg?.originalText ?? rawSeg?.text ?? '').trim();
     const pageKindLabel =
       pageMeta?.kind === 'scanned'
-        ? '扫描页'
+        ? isPptx
+          ? '纯图幻灯片'
+          : '扫描页'
         : pageMeta?.kind === 'formula_dense'
           ? '公式密集页'
-          : 'PDF 页面';
+          : isPptx
+            ? 'PPTX 幻灯片'
+            : 'PDF 页面';
 
-    const userLines = [
-      `# PDF 页面 OCR 转录：${src.name} 第 ${parsed.page} 页（${pageKindLabel}）`,
+    const userLines: string[] = [
+      `# ${isPptx ? 'PPTX 幻灯片' : 'PDF 页面'} OCR 转录：${src.name} 第 ${parsed.page} 页（${pageKindLabel}）`,
       `来源 ID：${src.id}；内容模式：${src.contentMode ?? 'auto'}；页码：p.${parsed.page}`,
-      renderRes.imagePaths.length > 0
-        ? `请直接查看渲染图片文件：${renderRes.imagePaths[0]}`
-        : '请结合原 PDF 对应页面图像进行严格逐字 OCR 转录（支持直接输出纯文本，或输出 JSON {"text":"..."}）。',
     ];
+    if (isPptx) {
+      const declaredCount = rawSeg?.slideImageIds?.length ?? 0;
+      if (imagePaths.length > 0) {
+        userLines.push(
+          `本页共 ${imagePaths.length} 张幻灯片嵌入原图素材（同一页的不同插图，并非连续多页），请全部逐张查看后合并转录：`,
+          ...imagePaths.map((p, idx) => `${idx + 1}. ${p}`),
+        );
+      } else if (declaredCount > 0) {
+        userLines.push(
+          `本页包含 ${declaredCount} 张幻灯片嵌入原图，请在左侧幻灯片阅读器中查看或附上全部原图后逐字转录（支持直接输出纯文本，或输出 JSON {"text":"..."}）。`,
+        );
+      } else {
+        userLines.push(
+          '警告：本页未提取到可用嵌入位图（可能为矢量/SVG/超限图），请对照原 PPTX 幻灯片页面完成转录或改用手动补录。',
+        );
+      }
+    } else if (imagePaths.length > 0) {
+      userLines.push(`请直接查看渲染图片文件：${imagePaths[0]}`);
+    } else {
+      userLines.push(
+        '请结合原 PDF 对应页面图像进行严格逐字 OCR 转录（支持直接输出纯文本，或输出 JSON {"text":"..."}）。',
+      );
+    }
     if (rawTextSnippet) {
       userLines.push(
-        `\n## 原 PDF 文本层参考（可能残缺或乱码，一切以原页视觉图像为准）\n${rawTextSnippet.slice(0, 2000)}`,
+        `\n## 原${isPptx ? '幻灯片' : ' PDF '}文本层参考（可能残缺，一切以视觉图像为准）\n${rawTextSnippet.slice(0, 2000)}`,
       );
     }
     const userPrompt = userLines.join('\n');
@@ -3034,13 +3182,14 @@ export async function exportBridgeTask(
       userPrompt,
       allowedRefs: [],
       expectedFormatHint,
-      imagePaths: renderRes.imagePaths,
+      imagePaths,
     });
     const snapshotHash = computeVlmSnapshotHash({
       source: src,
       page: parsed.page,
       promptTag,
       manualText: manual?.text,
+      slideImageIds: rawSeg?.slideImageIds,
     });
 
     return {
@@ -3057,8 +3206,8 @@ export async function exportBridgeTask(
       allowedRefs: [],
       estimatedChars: rawTextSnippet.length,
       requiresVision: true,
-      imagePaths: renderRes.imagePaths,
-      warnings: renderRes.warnings,
+      imagePaths,
+      warnings: exportWarnings,
       budget: {
         estimatedChars: rawTextSnippet.length,
         estimatedTokens: Math.ceil(rawTextSnippet.length / 1.6),
@@ -3069,7 +3218,7 @@ export async function exportBridgeTask(
         sourceId: src.id,
         sourceName: src.name,
         page: parsed.page,
-        hasPdftoppm: renderRes.hasPdftoppm,
+        hasPdftoppm: hasPdftoppmMeta,
       },
     };
   }
@@ -3132,13 +3281,21 @@ export async function exportBridgeTask(
     );
 
     const warnings: string[] = [];
-    const pdfTargets: Array<{ sourceId: string; pdfPath: string; page: number }> = [];
+    const pdfTargets: Array<{
+      sourceId: string;
+      sourceKind?: Source['kind'];
+      pdfPath: string;
+      page: number;
+      slideImageIds?: string[];
+    }> = [];
     const seenPages = new Set<string>();
     const unresolvedScanPages: number[] = [];
     for (const segId of activeChapter.pdfSegmentIds) {
       const seg = activeSegMap.get(segId);
       if (!seg || seg.kind !== 'pdf_page' || seg.page === undefined) continue;
-      const src = course.sources.find((s) => s.id === seg.sourceId && s.kind === 'pdf');
+      const src = course.sources.find(
+        (s) => s.id === seg.sourceId && isCoursewareSourceKind(s.kind),
+      );
       if (!src) continue;
       const key = `${src.id}:${seg.page}`;
       const pMeta = src.pages?.find((p) => p.page === seg.page);
@@ -3149,8 +3306,10 @@ export async function exportBridgeTask(
         seenPages.add(key);
         pdfTargets.push({
           sourceId: src.id,
+          sourceKind: src.kind,
           pdfPath: deps.store.resolveCourseSubpath(courseId, src.relativePath),
           page: seg.page,
+          slideImageIds: seg.slideImageIds,
         });
       }
     }
@@ -3364,12 +3523,20 @@ export async function exportBridgeTask(
     );
 
     const warnings: string[] = [];
-    const pdfTargets: Array<{ sourceId: string; pdfPath: string; page: number }> = [];
+    const pdfTargets: Array<{
+      sourceId: string;
+      sourceKind?: Source['kind'];
+      pdfPath: string;
+      page: number;
+      slideImageIds?: string[];
+    }> = [];
     const unresolvedScanPages: number[] = [];
     const seenPages = new Set<string>();
     for (const seg of activeBatch.segments) {
       if (seg.page === undefined) continue;
-      const src = course.sources.find((s) => s.id === seg.sourceId && s.kind === 'pdf');
+      const src = course.sources.find(
+        (s) => s.id === seg.sourceId && isCoursewareSourceKind(s.kind),
+      );
       if (!src) continue;
       const key = `${src.id}:${seg.page}`;
       const pMeta = src.pages?.find((p) => p.page === seg.page);
@@ -3380,8 +3547,10 @@ export async function exportBridgeTask(
         seenPages.add(key);
         pdfTargets.push({
           sourceId: src.id,
+          sourceKind: src.kind,
           pdfPath: deps.store.resolveCourseSubpath(courseId, src.relativePath),
           page: seg.page,
+          slideImageIds: seg.slideImageIds,
         });
       }
     }
@@ -3624,23 +3793,34 @@ export async function exportBridgeTask(
   if (!question) throw new NotFoundError(`题目不存在：${parsed.questionId}`);
   const chapter = chapters.find((c) => c.id === question.chapterId);
 
-  const pdfTargets: Array<{ sourceId: string; pdfPath: string; page: number }> = [];
+  const pdfTargets: Array<{
+    sourceId: string;
+    sourceKind?: Source['kind'];
+    pdfPath: string;
+    page: number;
+    slideImageIds?: string[];
+  }> = [];
   const seenPdfPage = new Set<string>();
   const citedSegmentIds: string[] = [];
   for (const c of question.citations) {
     if (c.segmentId) citedSegmentIds.push(c.segmentId);
-    if (c.kind !== 'pdf' || typeof c.page !== 'number') continue;
+    if ((c.kind !== 'pdf' && c.kind !== 'pptx') || typeof c.page !== 'number') continue;
     const sid = c.sourceId ?? chapter?.pdfSourceId;
     if (!sid) continue;
-    const src = course.sources.find((s) => s.id === sid && s.kind === 'pdf');
+    const src = course.sources.find((s) => s.id === sid && isCoursewareSourceKind(s.kind));
     if (!src) continue;
     const key = `${src.id}:${c.page}`;
     if (seenPdfPage.has(key)) continue;
     seenPdfPage.add(key);
+    const matchingSeg = [...segMap.values()].find(
+      (s) => s.sourceId === src.id && s.kind === 'pdf_page' && s.page === c.page,
+    );
     pdfTargets.push({
       sourceId: src.id,
+      sourceKind: src.kind,
       pdfPath: deps.store.resolveCourseSubpath(courseId, src.relativePath),
       page: c.page,
+      slideImageIds: matchingSeg?.slideImageIds,
     });
     if (pdfTargets.length >= 4) break;
   }
@@ -3668,9 +3848,21 @@ export async function exportBridgeTask(
         pdftoppmPath,
         renderPdfPage: options.renderPdfPage,
       })
-    : { imagePaths: [], warnings: [], hasPdftoppm: undefined };
+    : { imagePaths: [], renderedImages: [], warnings: [], hasPdftoppm: undefined };
 
-  const renderedPages = renderRes.imagePaths.length > 0 ? pdfTargets.map((t) => t.page) : undefined;
+  const renderedVisionImages: VisionAttachmentDescriptor[] | undefined =
+    renderRes.renderedImages.length > 0
+      ? renderRes.renderedImages.map((img) => ({
+          sourceKind: img.sourceKind,
+          page: img.page,
+          ...(img.subIndex !== undefined ? { subIndex: img.subIndex } : {}),
+          ...(img.subTotal !== undefined ? { subTotal: img.subTotal } : {}),
+        }))
+      : undefined;
+  const renderedPages =
+    renderRes.renderedImages.length > 0
+      ? [...new Set(renderRes.renderedImages.map((img) => img.page))]
+      : undefined;
   const systemPrompt =
     questionMode === 'diagram_only' ? DIAGRAM_ONLY_SYSTEM_PROMPT : TEXT_SOLVE_SYSTEM_PROMPT;
   const userPrompt =
@@ -3682,6 +3874,7 @@ export async function exportBridgeTask(
           pageTextContext,
           includeDiagram: true,
           visionPages: renderedPages,
+          visionImages: renderedVisionImages,
         });
   const expectedFormatHint =
     questionMode === 'diagram_only'
@@ -3922,12 +4115,35 @@ export async function importBridgeResult(
     if (parsed.kind === 'vlm_page') {
       const src = course.sources.find((s) => s.id === parsed.sourceId);
       if (!src) throw new NotFoundError(`来源不存在：${parsed.sourceId}`);
-      if (src.kind !== 'pdf') {
-        throw new ValidationError(`来源 ${src.name} 不是 PDF 文件，无法导入 vlm_page 结果`);
+      if (!isCoursewareSourceKind(src.kind)) {
+        throw new ValidationError(`来源 ${src.name} 不是 PDF/PPTX 课件，无法导入 vlm_page 结果`);
       }
       const maxPage = src.pageCount ?? src.pages?.length ?? 0;
       if (maxPage > 0 && parsed.page > maxPage) {
         throw new ValidationError(`页码 ${parsed.page} 超出 ${src.name} 总页数 ${maxPage}`);
+      }
+
+      const rawSeg = [...segMap.values()].find(
+        (s) => s.sourceId === src.id && s.kind === 'pdf_page' && s.page === parsed.page,
+      );
+      if (src.kind === 'pptx') {
+        const declaredImgIds = rawSeg?.slideImageIds ?? [];
+        if (declaredImgIds.length === 0) {
+          throw new ValidationError(
+            `PPTX 第 ${parsed.page} 页未包含已提取的嵌入位图，禁止写入 vlm_done 缓存（如需补充本页文字，请使用手动补录功能）。`,
+          );
+        }
+        const checked = await collectExistingPptxSlideImages(
+          deps.store,
+          courseId,
+          src.id,
+          declaredImgIds,
+        );
+        if (checked.missingIds.length > 0) {
+          throw new ValidationError(
+            `PPTX 第 ${parsed.page} 页缺失嵌入原图（${checked.missingIds.join(', ')}），禁止写入残缺的 vlm_done 缓存，请先重新解析课件。`,
+          );
+        }
       }
 
       const pageMeta = src.pages?.find((p) => p.page === parsed.page);
@@ -3940,6 +4156,7 @@ export async function importBridgeResult(
         page: parsed.page,
         promptTag,
         manualText: manual?.text,
+        slideImageIds: rawSeg?.slideImageIds,
       });
       assertExpectedSnapshotMatch(input.expectedSnapshotHash, currentSnapshot, parsed.canonicalId);
 
@@ -3954,6 +4171,8 @@ export async function importBridgeResult(
         page: parsed.page,
         hashModel: BRIDGE_HASH_MODEL,
         promptTag,
+        imageFingerprint:
+          src.kind === 'pptx' ? computePptxSlideImageFingerprint(rawSeg?.slideImageIds) : undefined,
       });
 
       const art: VlmPageArtifact = VlmPageArtifactSchema.parse({
@@ -4087,7 +4306,9 @@ export async function importBridgeResult(
       for (const segId of activeChapter.pdfSegmentIds) {
         const seg = activeSegMap.get(segId);
         if (!seg || seg.kind !== 'pdf_page' || seg.page === undefined) continue;
-        const src = course.sources.find((s) => s.id === seg.sourceId && s.kind === 'pdf');
+        const src = course.sources.find(
+          (s) => s.id === seg.sourceId && isCoursewareSourceKind(s.kind),
+        );
         const pMeta = src?.pages?.find((p) => p.page === seg.page);
         const key = `${seg.sourceId}:${seg.page}`;
         if (pMeta && pMeta.kind !== 'text' && !verifiedPages.has(key) && !manualByKey.has(key)) {
@@ -4375,7 +4596,9 @@ export async function importBridgeResult(
       const unresolvedScanPages: number[] = [];
       for (const seg of activeBatch.segments) {
         if (seg.page === undefined) continue;
-        const src = course.sources.find((s) => s.id === seg.sourceId && s.kind === 'pdf');
+        const src = course.sources.find(
+          (s) => s.id === seg.sourceId && isCoursewareSourceKind(s.kind),
+        );
         const pMeta = src?.pages?.find((p) => p.page === seg.page);
         const key = `${seg.sourceId}:${seg.page}`;
         if (pMeta && pMeta.kind !== 'text' && !verifiedPages.has(key) && !manualByKey.has(key)) {
@@ -4823,9 +5046,10 @@ export async function importBridgeResult(
       solvePayload = parsedSolve.data;
       warnings.push(...parsedSolve.warnings);
       const hasPdfCite = question.citations.some(
-        (c) => c.kind === 'pdf' && typeof c.page === 'number',
+        (c) => (c.kind === 'pdf' || c.kind === 'pptx') && typeof c.page === 'number',
       );
-      solvedBy = detectFigureQuestion(question).hasFigure && hasPdfCite ? 'vision' : 'text';
+      // Only mark `solvedBy: 'vision'` when caller explicitly confirms visual images were inspected!
+      solvedBy = input.usedVision === true && hasPdfCite ? 'vision' : 'text';
       hasDiagram = Boolean(solvePayload.diagram);
     }
 
@@ -4936,7 +5160,7 @@ export async function finalizeBridgeCourse(
 
     for (const src of sourcesClone) {
       if (
-        src.kind !== 'pdf' ||
+        !isCoursewareSourceKind(src.kind) ||
         src.contentMode === 'lecture' ||
         src.contentMode === 'answer_key' ||
         !src.pages?.length
@@ -4995,7 +5219,7 @@ export async function finalizeBridgeCourse(
 
     // Prepare zero-LLM deterministic answer-key backfill payloads in memory
     const answerKeySources = sourcesClone.filter(
-      (s) => s.kind === 'pdf' && s.contentMode === 'answer_key',
+      (s) => isCoursewareSourceKind(s.kind) && s.contentMode === 'answer_key',
     );
     const backfill = {
       ran: false,
@@ -5031,6 +5255,7 @@ export async function finalizeBridgeCourse(
           akPages.push({
             sourceId: src.id,
             sourceName: src.name,
+            sourceKind: src.kind,
             page: seg.page!,
             segmentId: seg.id,
             text: seg.text,

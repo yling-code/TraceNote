@@ -309,7 +309,7 @@ export function GlobalSearchModal({
                     const itemIdx = runningIndex;
                     const isActive = itemIdx === activeIndex;
                     const pdfCite = hit.citations.find(
-                      (c) => c.kind === 'pdf' && typeof c.page === 'number',
+                      (c) => (c.kind === 'pdf' || c.kind === 'pptx') && typeof c.page === 'number',
                     );
                     const safeSnippet = sanitizeTruncatedMathSnippet(hit.snippet);
                     const cleanTex = hit.latex ? stripMathDelimiters(hit.latex) : '';
@@ -367,7 +367,7 @@ export function GlobalSearchModal({
                               <button
                                 type="button"
                                 className="cite-chip cite-pdf"
-                                title={`直达左侧 PDF 第 ${pdfCite.page} 页`}
+                                title={`直达左侧原文第 ${pdfCite.page} 页`}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   onSelectHit(hit, 'pdf', pdfCite);

@@ -6,6 +6,7 @@ import {
   formatCourseUnitSummary,
   formatPageRanges,
   groupChaptersByParent,
+  isCoursewareSourceKind,
   parsePageRanges,
   type Chapter,
   type CostEstimate,
@@ -61,7 +62,8 @@ export function summarizeExerciseDetection(
   }> = [];
 
   for (const src of sources) {
-    if (src.kind !== 'pdf' || src.contentMode === 'answer_key' || !src.pages?.length) continue;
+    if (!isCoursewareSourceKind(src.kind) || src.contentMode === 'answer_key' || !src.pages?.length)
+      continue;
     const exPages = src.pages.filter((p) => p.isExercisePage).map((p) => p.page);
     const ansPages = src.pages.filter((p) => p.isAnswerPage).map((p) => p.page);
     if (exPages.length > 0 || ansPages.length > 0) {
@@ -86,7 +88,7 @@ export function summarizeExerciseDetection(
 
 export function resolveDefaultExerciseSolveMode(sources?: Source[]): 'extract_only' | 'solve_all' {
   const hasAnswerKey = (sources ?? []).some(
-    (s) => s.kind === 'pdf' && s.contentMode === 'answer_key',
+    (s) => isCoursewareSourceKind(s.kind) && s.contentMode === 'answer_key',
   );
   return hasAnswerKey ? 'extract_only' : 'solve_all';
 }
@@ -137,7 +139,7 @@ export function EstimateCard({
   showOpenLink?: boolean;
 }) {
   const pdfSources = useMemo(
-    () => (course?.sources ?? []).filter((s) => s.kind === 'pdf'),
+    () => (course?.sources ?? []).filter((s) => isCoursewareSourceKind(s.kind)),
     [course?.sources],
   );
   const answerKeySources = useMemo(
@@ -448,7 +450,7 @@ export function EstimateCard({
         >
           <div className="row-between">
             <div className="row" style={{ gap: 8 }}>
-              <strong style={{ fontSize: 13.5 }}>PDF 解析模式配置</strong>
+              <strong style={{ fontSize: 13.5 }}>课件解析模式配置（PDF / PPTX）</strong>
               <span className="muted" style={{ fontSize: 12 }}>
                 可指定讲义、习题册区间或独立配套答案册
               </span>

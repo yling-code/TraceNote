@@ -2,6 +2,7 @@ import { checkPdftoppmAvailable } from '../parsers/pdf-vlm.js';
 import { resolveEffectiveVlm } from '../storage/config-store.js';
 import { PDFTOPPM_MISSING_HINT } from '../types/constants.js';
 import type { AppConfig, ProviderConfig } from '../types/schemas.js';
+import { isMaskedApiKey } from '../utils/text-utils.js';
 
 /** Minimal valid 1x1 white PNG (68 bytes) retained for backward-compatible exports/tests. */
 export const MINIMAL_1X1_PNG_BASE64 =
@@ -14,6 +15,8 @@ export const MINIMAL_VLM_PING_PNG_BASE64 =
 export interface ModelConnectionTestInput {
   target: 'llm' | 'vlm';
   draft?: Partial<ProviderConfig>;
+  /** Optional profile ID whose stored key should be used as the security-gate owner when testing a profile. */
+  profileId?: string;
   savedConfig: AppConfig;
   timeoutMs?: number;
 }
@@ -98,13 +101,37 @@ interface RejectedProviderTarget {
  * Never falls back to a saved API key when `draft.baseUrl` changes unless a fresh plaintext key is given.
  */
 function resolveProviderTargetWithSecurityGate(
-  input: { target: 'llm' | 'vlm'; draft?: Partial<ProviderConfig>; savedConfig: AppConfig },
+  input: {
+    target: 'llm' | 'vlm';
+    draft?: Partial<ProviderConfig>;
+    profileId?: string;
+    savedConfig: AppConfig;
+  },
   opts: { requireModel: boolean; retryActionLabel: string; missingActionLabel: string },
 ): ResolvedProviderTarget | RejectedProviderTarget {
-  const { target, draft, savedConfig } = input;
+  const { target, draft, profileId, savedConfig } = input;
   let baseCfg: ProviderConfig | null = null;
   let savedOwner: ProviderConfig | null = null;
-  if (target === 'llm') {
+
+  const trimmedProfileId = profileId?.trim();
+  if (trimmedProfileId) {
+    // Strictly scope key ownership to the requested profile (NEVER fall back to top-level saved keys!)
+    const prof = (savedConfig.profiles ?? []).find((p) => p.id === trimmedProfileId);
+    if (prof) {
+      if (target === 'llm') {
+        baseCfg = prof.llm;
+        savedOwner = prof.llm;
+      } else {
+        baseCfg =
+          prof.vlm === 'same'
+            ? prof.llm
+              ? { ...prof.llm, supportsVision: true }
+              : null
+            : prof.vlm;
+        savedOwner = prof.vlm && prof.vlm !== 'same' ? prof.vlm : prof.llm;
+      }
+    }
+  } else if (target === 'llm') {
     baseCfg = savedConfig.llm;
     savedOwner = savedConfig.llm;
   } else {
@@ -121,7 +148,7 @@ function resolveProviderTargetWithSecurityGate(
   const model = (draft?.model ?? baseCfg?.model ?? '').trim();
 
   const draftKeyTrimmed = draft?.apiKey?.trim() ?? '';
-  const wantsSavedKeyFallback = !draftKeyTrimmed || draftKeyTrimmed.includes('****');
+  const wantsSavedKeyFallback = !draftKeyTrimmed || isMaskedApiKey(draftKeyTrimmed);
   const savedBaseNorm = normalizeBaseUrlForCompare(savedBaseUrl);
   const requestedBaseNorm = normalizeBaseUrlForCompare(baseUrl);
   const baseUrlChanged =
@@ -179,7 +206,7 @@ export async function testModelConnection(
     target === 'vlm' ? await checkPdftoppmAvailable(pdftoppmBinary) : undefined;
 
   const resolved = resolveProviderTargetWithSecurityGate(
-    { target, draft, savedConfig },
+    { target, draft, profileId: input.profileId, savedConfig },
     { requireModel: true, retryActionLabel: '测试', missingActionLabel: '再测试连接' },
   );
   if (!resolved.ok) {
@@ -290,6 +317,8 @@ export interface ProviderModelItem {
 export interface FetchProviderModelsInput {
   target: 'llm' | 'vlm';
   draft?: Partial<ProviderConfig>;
+  /** Optional profile ID whose stored key should be used as the security-gate owner when listing models for a profile. */
+  profileId?: string;
   savedConfig: AppConfig;
   timeoutMs?: number;
 }

@@ -3,6 +3,23 @@
  * Extracts Chinese 2-4 char n-grams (stopword/particle filtered), English words (>=3 chars), and LaTeX macros.
  */
 
+const MASKED_API_KEY_RE = /^(?:\*{4}|.{3}\*{4}.{4})$/;
+
+/** Mask a plaintext API key deterministically for safe display/transport (`****` or `abc****wxyz`). */
+export function maskApiKey(key: string): string {
+  const s = key.trim();
+  return !s ? '' : s.length <= 8 ? '****' : `${s.slice(0, 3)}****${s.slice(-4)}`;
+}
+
+/**
+ * Precise check matching ONLY the exact output format of `maskApiKey` (`****` or 3 chars + `****` + 4 chars),
+ * so a genuine long API key that coincidentally contains `****` is NOT misclassified as a mask placeholder.
+ */
+export function isMaskedApiKey(raw: string): boolean {
+  const s = raw.trim();
+  return s.length > 0 && MASKED_API_KEY_RE.test(s);
+}
+
 const ZH_STOPWORDS = new Set([
   '我们',
   '你们',

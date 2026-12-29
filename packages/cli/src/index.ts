@@ -36,12 +36,12 @@ const MAX_BRIDGE_IMPORT_BYTES = 10 * 1024 * 1024; // 10 MiB CLI file/stdin safet
 
 const USAGE = `溯记 / 课程笔记工厂 (course-notes) CLI v${APP_VERSION}
 用法：
-  course-notes ingest      --title <名> [--course <id>] [--pdf <f>] [--transcript <f>] [--content-mode auto|lecture|exercise|answer_key] [--exercise-pages "12-24,30-35"] [--exercise-batch-pages 2] [--json] [--data-dir <dir>]
+  course-notes ingest      --title <名> [--course <id>] [--pdf <f>] [--pptx <f>] [--transcript <f>] [--content-mode auto|lecture|exercise|answer_key] [--exercise-pages "12-24,30-35"] [--exercise-batch-pages 2] [--json] [--data-dir <dir>]
   course-notes bridge      list     --course <id> [--kind vlm_page|lecture_chapter|exercise_batch|question_solve|question_variant] [--chapter <chId>] [--include-completed] [--solve-mode auto|extract_only|solve_all] [--mode solve|diagram_only] [--exercise-batch-pages 2] [--json] [--data-dir <dir>]
   course-notes bridge      export   --course <id> --task <taskId> [--render-png] [--out-dir <dir>] [--solve-mode auto|extract_only|solve_all] [--mode solve|diagram_only] [--exercise-batch-pages 2] [--out <file>] [--force] [--json] [--data-dir <dir>]
   course-notes bridge      import   --course <id> --task <taskId> --file <path|-> [--provider "${DEFAULT_BRIDGE_PROVIDER_LABEL}"] [--solve-mode auto|extract_only|solve_all] [--mode solve|diagram_only] [--exercise-batch-pages 2] [--snapshot <hash>] [--force] [--json] [--data-dir <dir>]
   course-notes bridge      finalize --course <id> [--solve-mode auto|extract_only|solve_all] [--exercise-batch-pages 2] [--json] [--data-dir <dir>]
-  course-notes build       --title <名> [--pdf <f>] [--transcript <f>] [--course <id>] [--content-mode auto|lecture|exercise|answer_key] [--exercise-pages "12-24,30-35"] [--exercise-batch-pages 2] [--chapter <chId>] [--trial] [--max-chapters N] [--max-pages N] [--estimate-only] [--resume <jobId>] [--retry <jobId>] [--mock] [--data-dir <dir>]
+  course-notes build       --title <名> [--pdf <f>] [--pptx <f>] [--transcript <f>] [--course <id>] [--content-mode auto|lecture|exercise|answer_key] [--exercise-pages "12-24,30-35"] [--exercise-batch-pages 2] [--chapter <chId>] [--trial] [--max-chapters N] [--max-pages N] [--estimate-only] [--resume <jobId>] [--retry <jobId>] [--mock] [--data-dir <dir>]
   course-notes status      [courseId] [--job <jobId>] [--cancel <jobId>] [--seed-demo] [--json] [--data-dir <dir>]
   course-notes export      --course <id> [--format anki-csv|excel-csv|excel-xlsx|notes_md|mistakes_md] [--chapter <chId>] [--parent <title>] [--include-concepts] [--only-needs-review] [--only-unmastered] [--out <path|->] [--data-dir <dir>]
   course-notes questions   --course <id> --chapter <chId> [--count 5] [--focus mixed|choice|calculation|weak_points] [--mock] [--json] [--data-dir <dir>]
@@ -222,6 +222,7 @@ async function handleIngest(args: string[]): Promise<number> {
       title: { type: 'string' },
       course: { type: 'string' },
       pdf: { type: 'string', multiple: true },
+      pptx: { type: 'string', multiple: true },
       transcript: { type: 'string', multiple: true },
       'content-mode': { type: 'string' },
       'exercise-pages': { type: 'string' },
@@ -245,14 +246,15 @@ async function handleIngest(args: string[]): Promise<number> {
     : undefined;
   const exerciseBatchSize = parseExerciseBatchPages(str(v['exercise-batch-pages']));
   const pdfs = arr(v.pdf);
+  const pptxs = arr(v.pptx);
   const trs = arr(v.transcript);
   let courseId = str(v.course);
 
   const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
   let ing;
   if (!courseId) {
-    if (!pdfs.length && !trs.length) {
-      console.error('参数错误：请传 --pdf / --transcript 或 --course <id>');
+    if (!pdfs.length && !pptxs.length && !trs.length) {
+      console.error('参数错误：请传 --pdf / --pptx / --transcript 或 --course <id>');
       return 2;
     }
     const files: CreateSourceFileInput[] = [
@@ -262,12 +264,18 @@ async function handleIngest(args: string[]): Promise<number> {
         contentMode,
         exercisePageRanges,
       })),
+      ...pptxs.map((p) => ({
+        name: path.basename(p),
+        filePath: assertSafeCliPath(p, '--pptx'),
+        contentMode,
+        exercisePageRanges,
+      })),
       ...trs.map((p) => ({
         name: path.basename(p),
         filePath: assertSafeCliPath(p, '--transcript'),
       })),
     ];
-    const first = pdfs[0] ?? trs[0]!;
+    const first = pdfs[0] ?? pptxs[0] ?? trs[0]!;
     courseId = (
       await svc.createCourse({
         title: str(v.title) || path.basename(first, path.extname(first)),
@@ -275,11 +283,17 @@ async function handleIngest(args: string[]): Promise<number> {
       })
     ).id;
     ing = await svc.ingestCourse(courseId, { exerciseBatchSize });
-  } else if (pdfs.length || trs.length) {
+  } else if (pdfs.length || pptxs.length || trs.length) {
     const files: CreateSourceFileInput[] = [
       ...pdfs.map((p) => ({
         name: path.basename(p),
         filePath: assertSafeCliPath(p, '--pdf'),
+        contentMode,
+        exercisePageRanges,
+      })),
+      ...pptxs.map((p) => ({
+        name: path.basename(p),
+        filePath: assertSafeCliPath(p, '--pptx'),
         contentMode,
         exercisePageRanges,
       })),
@@ -299,7 +313,7 @@ async function handleIngest(args: string[]): Promise<number> {
         console.error(`未找到课程：${courseId}`);
         return 1;
       }
-      const pdfSources = existing.sources.filter((s) => s.kind === 'pdf');
+      const pdfSources = existing.sources.filter((s) => s.kind === 'pdf' || s.kind === 'pptx');
       if (pdfSources.length) {
         await svc.updateCourseSourceModes(
           courseId,
@@ -553,6 +567,7 @@ async function handleBuild(args: string[]): Promise<number> {
     options: {
       title: { type: 'string' },
       pdf: { type: 'string', multiple: true },
+      pptx: { type: 'string', multiple: true },
       transcript: { type: 'string', multiple: true },
       course: { type: 'string' },
       'content-mode': { type: 'string' },
@@ -613,28 +628,35 @@ async function handleBuild(args: string[]): Promise<number> {
   const maxPages = v['max-pages'] ? Number(v['max-pages']) : undefined;
   const chapterIds = arr(v.chapter);
   const pdfs = arr(v.pdf);
+  const pptxs = arr(v.pptx);
   const trs = arr(v.transcript);
   let courseId = str(v.course);
   let ing;
 
   if (!courseId) {
-    if (!pdfs.length && !trs.length) {
-      console.error('参数错误：请传 --pdf / --transcript 或 --course <id>');
+    if (!pdfs.length && !pptxs.length && !trs.length) {
+      console.error('参数错误：请传 --pdf / --pptx / --transcript 或 --course <id>');
       return 2;
     }
     const files: CreateSourceFileInput[] = [
       ...pdfs.map((p) => ({
         name: path.basename(p),
-        filePath: path.resolve(p),
+        filePath: assertSafeCliPath(p, '--pdf'),
+        contentMode,
+        exercisePageRanges,
+      })),
+      ...pptxs.map((p) => ({
+        name: path.basename(p),
+        filePath: assertSafeCliPath(p, '--pptx'),
         contentMode,
         exercisePageRanges,
       })),
       ...trs.map((p) => ({
         name: path.basename(p),
-        filePath: path.resolve(p),
+        filePath: assertSafeCliPath(p, '--transcript'),
       })),
     ];
-    const first = pdfs[0] ?? trs[0]!;
+    const first = pdfs[0] ?? pptxs[0] ?? trs[0]!;
     courseId = (
       await svc.createCourse({
         title: str(v.title) || path.basename(first, path.extname(first)),
@@ -646,17 +668,23 @@ async function handleBuild(args: string[]): Promise<number> {
       trialMaxPages: maxPages,
       exerciseBatchSize,
     });
-  } else if (pdfs.length || trs.length) {
+  } else if (pdfs.length || pptxs.length || trs.length) {
     const files: CreateSourceFileInput[] = [
       ...pdfs.map((p) => ({
         name: path.basename(p),
-        filePath: path.resolve(p),
+        filePath: assertSafeCliPath(p, '--pdf'),
+        contentMode,
+        exercisePageRanges,
+      })),
+      ...pptxs.map((p) => ({
+        name: path.basename(p),
+        filePath: assertSafeCliPath(p, '--pptx'),
         contentMode,
         exercisePageRanges,
       })),
       ...trs.map((p) => ({
         name: path.basename(p),
-        filePath: path.resolve(p),
+        filePath: assertSafeCliPath(p, '--transcript'),
       })),
     ];
     ing = await svc.appendSourcesToCourse(courseId, {
@@ -674,7 +702,7 @@ async function handleBuild(args: string[]): Promise<number> {
         console.error(`未找到课程：${courseId}`);
         return 1;
       }
-      const pdfSources = existing.sources.filter((s) => s.kind === 'pdf');
+      const pdfSources = existing.sources.filter((s) => s.kind === 'pdf' || s.kind === 'pptx');
       if (pdfSources.length) {
         await svc.updateCourseSourceModes(
           courseId,
@@ -740,7 +768,7 @@ async function handleStatus(args: string[]): Promise<number> {
   const svc = new CourseNotesService({ dataDir: resolveOptionalDataDir(str(v['data-dir'])) });
 
   if (v['seed-demo']) {
-    const demo = await svc.ensureDemoCourse();
+    const demo = (await svc.ensureDemoCourse()) ?? (await svc.restoreDemoCourse());
     console.log(
       v.json ? JSON.stringify(demo, null, 2) : `已就绪内置示例课：\n${formatCourseDetail(demo)}`,
     );

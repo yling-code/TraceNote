@@ -14,10 +14,17 @@ export const CourseStatusSchema = z.enum([
   'ready',
   'failed',
 ]);
-export const SourceKindSchema = z.enum(['pdf', 'srt', 'vtt', 'md', 'txt', 'pasted_text']);
+export const SourceKindSchema = z.enum(['pdf', 'pptx', 'srt', 'vtt', 'md', 'txt', 'pasted_text']);
 export const SourceContentModeSchema = z.enum(['auto', 'lecture', 'exercise', 'answer_key']);
 export const ChapterKindSchema = z.enum(['lecture', 'exercise']);
 export const MasteryStatusSchema = z.enum(['mastered', 'review', 'wrong']);
+export const MistakeTagSchema = z.enum([
+  'concept',
+  'formula',
+  'calculation',
+  'diagram',
+  'approach',
+]);
 export const ExportFormatSchema = z.enum([
   'anki-csv',
   'excel-csv',
@@ -49,7 +56,7 @@ export const PageRangeSchema = z
   })
   .refine((r) => r.start <= r.end, { message: '页码区间起始页不能大于结束页' });
 export const PageKindSchema = z.enum(['text', 'scanned', 'formula_dense']);
-export const CitationKindSchema = z.enum(['pdf', 'transcript', 'text', 'inferred']);
+export const CitationKindSchema = z.enum(['pdf', 'pptx', 'transcript', 'text', 'inferred']);
 export const ConfidenceLevelSchema = z.enum(['high', 'medium', 'low']);
 export const QuestionTypeSchema = z.enum(['choice', 'fill_blank', 'short_answer', 'calculation']);
 export const DifficultyLevelSchema = z.enum(['easy', 'medium', 'hard']);
@@ -95,6 +102,20 @@ export const ProviderConfigSchema = z.object({
   pricing: ProviderPricingSchema.default({}),
 });
 
+export const ModelProfileSchema = z.object({
+  id: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/, '配置方案 ID 仅支持字母、数字、下划线与连字符'),
+  name: z
+    .string()
+    .transform((s) => s.trim())
+    .refine((s) => s.length >= 1 && s.length <= 40, '配置方案名称须为 1–40 字'),
+  llm: ProviderConfigSchema.nullable().default(null),
+  vlm: z
+    .union([ProviderConfigSchema, z.literal('same')])
+    .nullable()
+    .default(null),
+  updatedAt: z.string().min(1),
+});
+
 export const AppConfigSchema = z.object({
   llm: ProviderConfigSchema.nullable().default(null),
   vlm: z
@@ -102,6 +123,9 @@ export const AppConfigSchema = z.object({
     .nullable()
     .default(null),
   pdftoppmPath: z.string().optional(),
+  demoDismissed: z.boolean().optional(),
+  profiles: z.array(ModelProfileSchema).max(20, '最多支持保存 20 套模型配置方案').optional(),
+  activeProfileId: z.string().optional(),
 });
 
 export const CapabilitiesSchema = z.object({
@@ -182,6 +206,12 @@ export const SegmentSchema = z.object({
   endSec: z.number().nonnegative().optional(),
   paragraphIndex: z.number().int().positive().optional(),
   headingCandidates: z.array(z.string()).optional(),
+  slideTitle: z.string().optional(),
+  slideBodyText: z.string().optional(),
+  speakerNotes: z.string().optional(),
+  vlmOcrText: z.string().optional(),
+  hasVisualContent: z.boolean().optional(),
+  slideImageIds: z.array(z.string()).optional(),
   warning: z.string().optional(),
 });
 
@@ -215,6 +245,9 @@ export const CourseSchema = z.object({
   title: z.string().min(1),
   description: z.string().optional(),
   isDemo: z.boolean().default(false),
+  pinned: z.boolean().optional(),
+  archived: z.boolean().optional(),
+  category: z.string().max(24).optional(),
   chapterizerVersion: z.number().int().positive().optional(),
   demoSeedVersion: z.number().int().positive().optional(),
   exerciseBatchSize: z.number().int().min(1).max(CHAPTER_LIMITS.maxExerciseBatchPages).optional(),
@@ -538,6 +571,7 @@ export const QuestionMasteryEntrySchema = z.object({
   chapterId: z.string(),
   dedupeHash: z.string().optional(),
   status: MasteryStatusSchema,
+  mistakeTag: MistakeTagSchema.nullable().optional().catch(undefined),
   attempts: z.number().int().nonnegative().default(1),
   lastAnswer: z.string().optional(),
   updatedAt: IsoDateTimeWithOffsetSchema,
@@ -584,6 +618,8 @@ export const MasteryLogRecordSchema = z.object({
   chapterIds: z.array(z.string()).optional(),
   /** Explicit exam ID when this mastery write originated from an exam submission sync. */
   sourceExamId: z.string().optional(),
+  /** True for metadata-only edits (e.g. mistakeTag update) that MUST NOT count as study activity or advance SM-2. */
+  metaOnly: z.boolean().optional(),
   entry: QuestionMasteryEntrySchema.optional(),
   at: z.string(),
 });
@@ -1245,6 +1281,7 @@ export type Currency = z.infer<typeof CurrencySchema>;
 export type ProviderPreset = z.infer<typeof ProviderPresetSchema>;
 export type ProviderPricing = z.infer<typeof ProviderPricingSchema>;
 export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
+export type ModelProfile = z.infer<typeof ModelProfileSchema>;
 export type AppConfig = z.infer<typeof AppConfigSchema>;
 export type Capabilities = z.infer<typeof CapabilitiesSchema>;
 export type CourseModality = z.infer<typeof CourseModalitySchema>;
@@ -1253,6 +1290,7 @@ export type SourceKind = z.infer<typeof SourceKindSchema>;
 export type SourceContentMode = z.infer<typeof SourceContentModeSchema>;
 export type ChapterKind = z.infer<typeof ChapterKindSchema>;
 export type MasteryStatus = z.infer<typeof MasteryStatusSchema>;
+export type MistakeTag = z.infer<typeof MistakeTagSchema>;
 export type ExportFormat = z.infer<typeof ExportFormatSchema>;
 export type ExerciseSolveMode = z.infer<typeof ExerciseSolveModeSchema>;
 export type BridgeTaskKind = z.infer<typeof BridgeTaskKindSchema>;

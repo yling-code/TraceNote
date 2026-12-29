@@ -6,6 +6,7 @@ import {
 } from '../types/constants.js';
 import type { AppConfig, Chapter, CostEstimate, Course } from '../types/schemas.js';
 import { resolveEffectiveLlm, resolveEffectiveVlm } from '../storage/config-store.js';
+import { isCoursewareSourceKind } from '../utils/chapter-groups.js';
 
 export interface EstimateOptions {
   trialMaxChapters?: number;
@@ -99,7 +100,7 @@ export function estimateCourseCost(
   let detectedScanPages = 0;
   let detectedFormulaPages = 0;
   for (const src of course.sources) {
-    if (src.kind !== 'pdf' || !src.pages) continue;
+    if (!isCoursewareSourceKind(src.kind) || !src.pages) continue;
     totalPdfPages += src.pages.length;
     for (const p of src.pages) {
       if (p.ocrStatus === 'manual_override' || p.manualOverride) {

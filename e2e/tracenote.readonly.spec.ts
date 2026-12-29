@@ -53,6 +53,9 @@ test.describe('TraceNote v0.6.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=
     await expect(page.getByRole('link', { name: '在线只读演示 · GitHub' })).toBeVisible();
     await expect(page.getByRole('link', { name: DEMO_COURSE_TITLE })).toBeVisible();
     await expect(page.getByTestId('home-import-bundle-btn')).toHaveCount(0);
+    await expect(page.getByTestId('dismiss-demo-course-btn')).toHaveCount(0);
+    await expect(page.getByTestId('home-pin-course-btn')).toHaveCount(0);
+    await expect(page.getByTestId('home-archive-course-btn')).toHaveCount(0);
     await expect(page.getByTestId('home-study-heatmap-card')).toBeVisible();
     await expect(page.getByTestId('heatmap-day-cell')).toHaveCount(84);
 
@@ -108,6 +111,14 @@ test.describe('TraceNote v0.6.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=
     await page.locator('.notes-sheet button.cite-chip', { hasText: 'pdf:p2' }).first().click();
     await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.2 / 6');
 
+    // v0.7.0 readOnlyDemo reader edge button & page-jump input parity
+    await page.getByTestId('pdf-edge-next-btn').click();
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.3 / 6');
+    await page.getByTestId('pdf-page-indicator').click();
+    await page.getByTestId('pdf-page-jump-input').fill('5');
+    await page.getByTestId('pdf-page-jump-input').press('Enter');
+    await expect(page.getByTestId('pdf-page-indicator')).toHaveText('p.5 / 6');
+
     // 3. Quiz: localStorage mastery + SM-2 due scheduling persistence (zero mutation / bridge UI exposed)
     await expect(page.getByRole('tab', { name: '构建' })).toHaveCount(0);
     await page.getByRole('tab', { name: /刷题/ }).click();
@@ -120,6 +131,18 @@ test.describe('TraceNote v0.6.0 Read-Only Demo Mode (COURSE_NOTES_READONLY_DEMO=
     await firstCard.getByTestId('quiz-mastery-btn-wrong').click();
     await expect(firstCard.getByTestId('quiz-mastery-btn-wrong')).toHaveClass(/is-wrong/);
     await expect(page.getByTestId('quiz-filter-due-today').locator('.seg-count')).toHaveText('1');
+
+    // v0.7.0 readOnlyDemo mistake tag & focus single-question mode parity (localStorage)
+    await firstCard.getByTestId('quiz-mistake-tag-concept').click();
+    await expect(firstCard.getByTestId('quiz-mistake-tag-concept')).toHaveClass(/active/);
+    await page.getByTestId('quiz-view-mode-focus').click();
+    await expect(page.getByTestId('quiz-question-card')).toHaveCount(1);
+    await page.keyboard.press('ArrowRight');
+    await expect(page.getByTestId('quiz-focus-progress')).toContainText('第 2 /');
+    await page.getByTestId('quiz-mistake-filter-concept').click();
+    await expect(page.getByTestId('quiz-focus-progress')).toHaveText('第 1 / 1 题');
+    await page.getByTestId('quiz-mistake-filter-all').click();
+    await page.getByTestId('quiz-view-mode-list').click();
 
     // Verify localStorage entry exists and survives reload
     const storedRaw = await page.evaluate(

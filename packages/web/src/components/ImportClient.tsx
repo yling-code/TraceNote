@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useMemo, useState } from 'react';
 import {
+  LEGACY_PPT_ERROR_MESSAGE,
   formatCourseUnitSummary,
   parsePageRanges,
   type Capabilities,
@@ -70,6 +71,54 @@ export function ImportClient({
   const [appendNotice, setAppendNotice] = useState<string | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [legacyPptNotice, setLegacyPptNotice] = useState<string | null>(null);
+
+  const checkIsLegacyPptFile = async (file: File): Promise<boolean> => {
+    if (/\.ppt$/i.test(file.name.trim())) return true;
+    if (!/\.(?:pptx|ppt)$/i.test(file.name.trim()) && file.size < 8) return false;
+    try {
+      const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+      return (
+        head.length >= 4 &&
+        head[0] === 0xd0 &&
+        head[1] === 0xcf &&
+        head[2] === 0x11 &&
+        head[3] === 0xe0
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const handleFileSelection = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.currentTarget;
+    const picked = Array.from(inputEl.files ?? []);
+    if (picked.length === 0) {
+      setFiles([]);
+      setLegacyPptNotice(null);
+      return;
+    }
+    const valid: File[] = [];
+    let hasLegacyPpt = false;
+    for (const f of picked) {
+      if (await checkIsLegacyPptFile(f)) {
+        hasLegacyPpt = true;
+      } else {
+        valid.push(f);
+      }
+    }
+    setFiles(valid);
+    if (hasLegacyPpt) {
+      setLegacyPptNotice(LEGACY_PPT_ERROR_MESSAGE);
+      setError(LEGACY_PPT_ERROR_MESSAGE);
+      if (valid.length === 0) {
+        inputEl.value = '';
+      }
+    } else {
+      setLegacyPptNotice(null);
+      setError((prev) => (prev === LEGACY_PPT_ERROR_MESSAGE ? null : prev));
+    }
+  };
 
   const selectedCourse = useMemo(
     () => existingCourses.find((c) => c.id === targetCourseId) ?? null,
@@ -111,6 +160,7 @@ export function ImportClient({
   const switchMode = (next: ImportMode) => {
     setImportMode(next);
     setError(null);
+    setLegacyPptNotice(null);
     setAppendNotice(null);
     if (next === 'append' && !targetCourseId && existingCourses[0]) {
       setTargetCourseId(existingCourses[0].id);
@@ -268,7 +318,8 @@ export function ImportClient({
         <div>
           <h1 className="page-title">导入课程资料</h1>
           <p className="page-sub">
-            支持新建课程，或向已有课程追加讲义、习题册与配套答案册；已完成旧节严格跳过。
+            支持 PDF / PPTX /
+            逐字稿新建课程，或向已有课程追加课件、习题册与配套答案册；已完成旧节严格跳过。
           </p>
         </div>
         <Link href="/" className="btn btn-sm">
@@ -412,8 +463,8 @@ export function ImportClient({
                       })}
                     </select>
                     <span className="field-hint">
-                      新讲义 / 习题 PDF
-                      按文件名独立成组续接；若选择「配套答案册」，不会打乱原有章节，可一键按题号回填答案。
+                      新讲义 / PPTX 课件 /
+                      习题按文件名独立成组续接；若选择「配套答案册」，不会打乱原有章节，可一键按题号回填答案。
                     </span>
                   </>
                 ) : (
@@ -427,18 +478,29 @@ export function ImportClient({
             <div className="field">
               <label htmlFor="course-files">
                 {importMode === 'append'
-                  ? '新增讲义 / 习题 / 答案册与字幕文件（.pdf / .srt / .vtt / .md / .txt）'
-                  : '讲义、习题册与字幕文件（.pdf / .srt / .vtt / .md / .txt）'}
+                  ? '新增资料（支持 PDF / PPTX / 逐字稿：.pdf / .pptx / .srt / .vtt / .md / .txt）'
+                  : '课程资料文件（支持 PDF / PPTX / 逐字稿：.pdf / .pptx / .srt / .vtt / .md / .txt）'}
               </label>
               <input
                 id="course-files"
                 type="file"
                 multiple
-                accept=".pdf,.srt,.vtt,.md,.markdown,.txt"
+                accept=".pdf,.pptx,.srt,.vtt,.md,.markdown,.txt"
                 className="input"
                 style={{ height: 'auto', padding: '7px 10px' }}
-                onChange={(e) => setFiles(Array.from(e.target.files ?? []))}
+                onChange={(e) => void handleFileSelection(e)}
+                data-testid="import-file-input"
               />
+              {legacyPptNotice && (
+                <div
+                  className="notice-strip notice-amber"
+                  role="alert"
+                  style={{ padding: '7px 11px', fontSize: 12.5 }}
+                  data-testid="legacy-ppt-warning"
+                >
+                  <span>{legacyPptNotice}</span>
+                </div>
+              )}
               {files.length > 0 && (
                 <div className="row" style={{ gap: 6 }}>
                   {files.map((f, i) => (
@@ -452,8 +514,8 @@ export function ImportClient({
 
             <div className="field" data-testid="import-exercise-mode-field">
               <div className="row-between">
-                <label>PDF 解析模式</label>
-                <div className="segmented" role="group" aria-label="PDF 解析模式选择">
+                <label>PDF / PPTX 解析模式</label>
+                <div className="segmented" role="group" aria-label="课件解析模式选择">
                   {(
                     [
                       ['auto', '自动识别'],

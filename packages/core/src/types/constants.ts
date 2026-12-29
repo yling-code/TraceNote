@@ -1,4 +1,4 @@
-export const APP_VERSION = '0.6.2' as const;
+export const APP_VERSION = '0.7.0' as const;
 export const TRACENOTE_REPO = 'yling-code/TraceNote' as const;
 export const TRACENOTE_RELEASES_URL = 'https://github.com/yling-code/TraceNote/releases' as const;
 export const SCHEMA_VERSION = '1.0' as const;
@@ -37,6 +37,7 @@ export const CHAPTER_LIMITS = {
   maxChapterChars: 24_000,
   minChapterChars: 120,
   targetPdfPagesPerChunk: 4,
+  targetPptxSlidesPerChunk: 7,
   targetExerciseChapterPages: 10,
   defaultExerciseBatchPages: 2,
   maxExerciseBatchPages: 4,
@@ -48,6 +49,9 @@ export const CHAPTER_LIMITS = {
 } as const;
 
 export const DEMO_COURSE_ID = 'crs_demo_calculus';
+
+export const LEGACY_PPT_ERROR_MESSAGE =
+  '暂不支持 2003 老版 .ppt 二进制格式，请在 WPS / PowerPoint 中另存为 .pptx 或 .pdf 后导入';
 
 export const PROVIDER_PRESETS = {
   deepseek: {

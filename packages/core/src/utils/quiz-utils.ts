@@ -6,6 +6,7 @@ import {
 import type {
   AnkiCard,
   MasteryStatus,
+  MistakeTag,
   PageRange,
   PdfPageMeta,
   Question,
@@ -205,6 +206,96 @@ export type MasteryFilterMode =
   | 'review';
 
 export type FlashcardReviewMode = 'all' | 'needs_review' | 'unmarked' | 'unmastered';
+
+export const MISTAKE_TAG_VALUES: readonly MistakeTag[] = [
+  'concept',
+  'formula',
+  'calculation',
+  'diagram',
+  'approach',
+] as const;
+
+export const MISTAKE_TAG_LABELS: Record<MistakeTag, string> = {
+  concept: '概念不清',
+  formula: '公式不熟',
+  calculation: '计算失误',
+  diagram: '读图偏差',
+  approach: '思路卡壳',
+};
+
+export type MistakeTagFilter = 'all' | 'untagged' | MistakeTag;
+
+export interface MistakeTagSummary {
+  totalTagged: number;
+  untagged: number;
+  byTag: Record<MistakeTag, number>;
+}
+
+const VALID_MISTAKE_TAG_SET = new Set<string>(MISTAKE_TAG_VALUES);
+
+function resolveActiveMistakeTag(entry?: QuestionMasteryEntry): MistakeTag | null {
+  if (!entry || entry.status === 'mastered') return null;
+  if (typeof entry.mistakeTag === 'string' && VALID_MISTAKE_TAG_SET.has(entry.mistakeTag)) {
+    return entry.mistakeTag as MistakeTag;
+  }
+  return null;
+}
+
+/**
+ * Summarize mistake reason tag counts across questions (compatible with both backend mastery.jsonl
+ * maps and browser readonly localStorage maps via dedupeHash-resilient lookup).
+ */
+export function summarizeMistakeTags(
+  questions: Array<Pick<Question, 'id' | 'dedupeHash'>>,
+  masteryMap: Record<string, QuestionMasteryEntry>,
+): MistakeTagSummary {
+  const hashIndex = buildMasteryHashIndex(masteryMap);
+  const byTag: Record<MistakeTag, number> = {
+    concept: 0,
+    formula: 0,
+    calculation: 0,
+    diagram: 0,
+    approach: 0,
+  };
+  let totalTagged = 0;
+  let untagged = 0;
+
+  for (const q of questions) {
+    const entry = resolveQuestionMastery(q, masteryMap, hashIndex);
+    if (!entry || (entry.status !== 'wrong' && entry.status !== 'review')) continue;
+    const tag = resolveActiveMistakeTag(entry);
+    if (tag) {
+      byTag[tag]++;
+      totalTagged++;
+    } else {
+      untagged++;
+    }
+  }
+
+  return { totalTagged, untagged, byTag };
+}
+
+/**
+ * Filter questions by mistake reason tag (`'all'`, `'untagged'`, or a specific `MistakeTag`).
+ * Compatible with both backend mastery maps and browser readonly localStorage maps.
+ */
+export function filterQuestionsByMistakeTag<T extends Pick<Question, 'id' | 'dedupeHash'>>(
+  questions: T[],
+  masteryMap: Record<string, QuestionMasteryEntry>,
+  tagFilter: MistakeTagFilter,
+): T[] {
+  if (tagFilter === 'all') return questions;
+  const hashIndex = buildMasteryHashIndex(masteryMap);
+  return questions.filter((q) => {
+    const entry = resolveQuestionMastery(q, masteryMap, hashIndex);
+    if (!entry || entry.status === 'mastered') return false;
+    const tag = resolveActiveMistakeTag(entry);
+    if (tagFilter === 'untagged') {
+      return (entry.status === 'wrong' || entry.status === 'review') && tag === null;
+    }
+    return tag === tagFilter;
+  });
+}
 
 function parseTimestampMsForSort(iso: string): number {
   const strict = parseStrictIsoTimestampMs(iso);

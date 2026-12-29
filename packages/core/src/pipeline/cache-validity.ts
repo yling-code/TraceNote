@@ -71,14 +71,22 @@ export function resolveEffectiveExerciseBatchSize(
   return normalizeExerciseBatchSize(inherited);
 }
 
+export function computePptxSlideImageFingerprint(slideImageIds?: string[]): string {
+  if (!slideImageIds || slideImageIds.length === 0) return '';
+  return slideImageIds.join(',');
+}
+
 export function computeVlmPageInputHash(params: {
   sha256: string;
   page: number;
   hashModel: string;
   promptTag: 'ak' | 'ex' | 'lec';
+  /** Optional ordered slide-media image IDs fingerprint for PPTX slides so cache invalidates if image set changes. */
+  imageFingerprint?: string;
 }): string {
+  const imgSuffix = params.imageFingerprint ? `:imgs=${params.imageFingerprint}` : '';
   return sha256Hex(
-    `${params.sha256}:p${params.page}:${params.hashModel}:${SCHEMA_VERSION}:${VLM_OCR_PROMPT_VERSION}:${params.promptTag}`,
+    `${params.sha256}:p${params.page}:${params.hashModel}:${SCHEMA_VERSION}:${VLM_OCR_PROMPT_VERSION}:${params.promptTag}${imgSuffix}`,
     16,
   );
 }
@@ -92,16 +100,19 @@ export function computeVlmPageInputHash(params: {
  */
 export function isVlmPageArtifactValid(params: {
   artifact: VlmPageArtifact | null;
-  source: Pick<Source, 'sha256' | 'contentMode'>;
+  source: Pick<Source, 'sha256' | 'contentMode'> & { kind?: Source['kind'] };
   page: number;
   isExercisePage?: boolean;
   targetModel?: string | null;
+  slideImageIds?: string[];
 }): boolean {
-  const { artifact, source, page, isExercisePage, targetModel } = params;
+  const { artifact, source, page, isExercisePage, targetModel, slideImageIds } = params;
   if (!artifact || !artifact.text.trim()) return false;
 
   const isAnswerKey = source.contentMode === 'answer_key';
   const promptTag: 'ak' | 'ex' | 'lec' = isAnswerKey ? 'ak' : isExercisePage ? 'ex' : 'lec';
+  const imageFingerprint =
+    source.kind === 'pptx' ? computePptxSlideImageFingerprint(slideImageIds) : undefined;
 
   const candidateModels = new Set<string>();
   if (isBridgeProvidedArtifact(artifact)) {
@@ -120,6 +131,7 @@ export function isVlmPageArtifactValid(params: {
       page,
       hashModel,
       promptTag,
+      imageFingerprint,
     });
     if (artifact.inputHash === exactHash) return true;
     if (!isAnswerKey && promptTag === 'ex') {
@@ -128,6 +140,7 @@ export function isVlmPageArtifactValid(params: {
         page,
         hashModel,
         promptTag: 'lec',
+        imageFingerprint,
       });
       if (artifact.inputHash === lecHash) return true;
     }

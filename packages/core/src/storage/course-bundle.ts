@@ -18,6 +18,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
+import {
+  PPTX_MAX_IMAGES_PER_SLIDE,
+  PPTX_MAX_IMAGE_BYTES,
+  PPTX_MAX_TOTAL_MEDIA_BYTES,
+  isImageDimensionWithinLimits,
+  readImageDimensions,
+  sniffSlideImageFormat,
+} from '../parsers/pptx-parser.js';
 import { deduplicateQuestions } from '../pipeline/question-deduper.js';
 import { APP_VERSION, DEMO_COURSE_ID, MANUAL_OVERRIDE_MAX_CHARS } from '../types/constants.js';
 import {
@@ -40,6 +48,7 @@ import {
   type Course,
   type CourseBundleManifest,
   type Question,
+  type Segment,
 } from '../types/schemas.js';
 import {
   DEFAULT_ZIP_MAX_ENTRIES,
@@ -56,8 +65,10 @@ import {
   FSStore,
   NotFoundError,
   SAFE_QUESTION_IMAGE_ID_RE,
+  SAFE_SLIDE_IMAGE_ID_RE,
   ValidationError,
   assertSafeQuestionImageId,
+  assertSafeSlideImageId,
   newId,
   writeFileAtomic,
   writeJsonAtomic,
@@ -319,13 +330,31 @@ export async function exportCourseBundle(
   const courseDir = store.courseDir(courseId);
   const artifactsDir = path.join(courseDir, 'artifacts');
 
-  // 1. Parsed segments -> segments/<sourceId>.json
+  // 1. Parsed segments -> segments/<sourceId>.json (also collect referenced slideImageIds so orphan media is never exported!)
   const parsedDir = path.join(artifactsDir, 'parsed');
+  const referencedSlideMediaBySource = new Map<string, Set<string>>();
   for (const file of await listSafeJsonFilesStrict(parsedDir)) {
+    const filePath = path.join(parsedDir, file);
     entries.push({
       name: `segments/${file}`,
-      filePath: path.join(parsedDir, file),
+      filePath,
     });
+    const sid = file.slice(0, -'.json'.length);
+    if (SAFE_ID_RE.test(sid)) {
+      const segs = await store.loadParsedSegments(courseId, sid).catch(() => [] as Segment[]);
+      if (segs.length > 0) {
+        let set = referencedSlideMediaBySource.get(sid);
+        for (const seg of segs) {
+          for (const imgId of seg.slideImageIds ?? []) {
+            if (!set) {
+              set = new Set<string>();
+              referencedSlideMediaBySource.set(sid, set);
+            }
+            set.add(imgId);
+          }
+        }
+      }
+    }
   }
 
   // 2. Core generated & OCR artifacts (allowlist subdirectories only)
@@ -351,6 +380,30 @@ export async function exportCourseBundle(
   const ankiPath = path.join(artifactsDir, 'anki-cards.json');
   if (await fileExistsStrict(ankiPath)) {
     entries.push({ name: 'artifacts/anki-cards.json', filePath: ankiPath });
+  }
+
+  // 3b. Extracted PPTX slide-media images (`artifacts/slide-media/<sourceId>/<safeImgId>`) — ONLY referenced by current segments!
+  for (const src of course.sources) {
+    if (!SAFE_ID_RE.test(src.id)) continue;
+    const referencedIds = referencedSlideMediaBySource.get(src.id);
+    if (!referencedIds || referencedIds.size === 0) continue;
+    const mediaDir = path.join(artifactsDir, 'slide-media', src.id);
+    let mediaFiles: Array<{ name: string; isFile: () => boolean }> = [];
+    try {
+      mediaFiles = await fs.readdir(mediaDir, { withFileTypes: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
+    }
+    for (const mf of mediaFiles.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!mf.isFile() || !SAFE_SLIDE_IMAGE_ID_RE.test(mf.name)) continue;
+      if (!referencedIds.has(mf.name)) continue;
+      entries.push({
+        name: `artifacts/slide-media/${src.id}/${mf.name}`,
+        filePath: path.join(mediaDir, mf.name),
+        compress: false,
+      });
+    }
   }
 
   // 4. Optional user overrides & referenced question images ONLY (never leak unreferenced orphans)
@@ -666,6 +719,15 @@ export async function importCourseBundle(
     let importedExamCount = 0;
     let importedOverrideCount = 0;
     let importedImageCount = 0;
+    let importedSlideMediaTotalBytes = 0;
+    let importedSlideMediaTotalCount = 0;
+    const importedSlideMediaBySource = new Map<string, Set<string>>();
+    const importedParsedSegmentsBySource = new Map<
+      string,
+      { destPath: string; segments: Segment[] }
+    >();
+    const sourceByIdMap = new Map(rewrittenSources.map((s) => [s.id, s]));
+    const MAX_BUNDLE_SLIDE_MEDIA_TOTAL_COUNT = 5000;
     const warnings: string[] = [];
 
     // Strict allowlist pass over ZIP entries (ignores unknown/forbidden entries such as config.json, .env, jobs/, .lock)
@@ -681,14 +743,16 @@ export async function importCourseBundle(
         if (!SAFE_JSON_BASENAME_RE.test(base)) continue;
         const sid = base.slice(0, -'.json'.length);
         assertSafeIdentifier(sid, 'sourceId');
-        if (validSourceIds.size > 0 && !validSourceIds.has(sid)) {
+        if (!validSourceIds.has(sid)) {
           throw new ValidationError(`课程包包含未在 course.json 中声明的孤儿分段文件：${name}`);
         }
         claimDestination(`artifacts/parsed/${base}`, name);
         const segs = z
           .array(SegmentSchema)
           .parse(parseJsonStrict(await zip.readEntryBuffer(name, limits.maxJsonEntryBytes), name));
-        await writeJsonAtomic(path.join(stageArtifacts, 'parsed', base), segs);
+        const destPath = path.join(stageArtifacts, 'parsed', base);
+        importedParsedSegmentsBySource.set(sid, { destPath, segments: segs });
+        await writeJsonAtomic(destPath, segs);
         continue;
       }
 
@@ -817,7 +881,7 @@ export async function importCourseBundle(
         const parsed = VlmPageArtifactSchema.parse(
           parseJsonStrict(await zip.readEntryBuffer(name, limits.maxJsonEntryBytes), name),
         );
-        if (validSourceIds.size > 0 && !validSourceIds.has(parsed.sourceId)) {
+        if (!validSourceIds.has(parsed.sourceId)) {
           throw new ValidationError(
             `课程包 VLM 缓存引用了不存在的来源 ID（${parsed.sourceId}）：${name}`,
           );
@@ -834,7 +898,7 @@ export async function importCourseBundle(
         const parsed = ManualPageOverrideSchema.parse(
           parseJsonStrict(await zip.readEntryBuffer(name, limits.maxJsonEntryBytes), name),
         );
-        if (validSourceIds.size > 0 && !validSourceIds.has(parsed.sourceId)) {
+        if (!validSourceIds.has(parsed.sourceId)) {
           throw new ValidationError(
             `课程包手动补录页引用了不存在的来源 ID（${parsed.sourceId}）：${name}`,
           );
@@ -899,6 +963,80 @@ export async function importCourseBundle(
         continue;
       }
 
+      // Slide media images: `artifacts/slide-media/<sourceId>/<imageId>`
+      if (name.startsWith('artifacts/slide-media/')) {
+        const rest = name.slice('artifacts/slide-media/'.length);
+        const segs = rest.split('/');
+        if (segs.length !== 2) {
+          throw new ValidationError(`课程包课件图片路径非法：${name}`);
+        }
+        const [sid, imageId] = segs as [string, string];
+        assertSafeIdentifier(sid, 'sourceId');
+        assertSafeSlideImageId(imageId);
+        // Unconditionally require sid to be declared in course.json (even when validSourceIds is empty!)
+        if (!validSourceIds.has(sid)) {
+          throw new ValidationError(`课程包课件图片引用了不存在的来源 ID（${sid}）：${name}`);
+        }
+        claimDestination(`artifacts/slide-media/${sid}/${imageId}`, name);
+
+        const srcMeta = sourceByIdMap.get(sid);
+        const maxPerSource = Math.max(
+          PPTX_MAX_IMAGES_PER_SLIDE * Math.max(1, srcMeta?.pageCount ?? 100),
+          600,
+        );
+        const perSourceSet = importedSlideMediaBySource.get(sid) ?? new Set<string>();
+        if (
+          importedSlideMediaTotalCount + 1 > MAX_BUNDLE_SLIDE_MEDIA_TOTAL_COUNT ||
+          perSourceSet.size + 1 > maxPerSource
+        ) {
+          throw new ValidationError(`课程包课件图片数量超过安全上限：${name}`);
+        }
+        if (entry.uncompressedSize > PPTX_MAX_IMAGE_BYTES) {
+          throw new ValidationError(
+            `课程包单张课件图片超过 ${Math.round(PPTX_MAX_IMAGE_BYTES / (1024 * 1024))} MiB 上限：${name}`,
+          );
+        }
+        if (importedSlideMediaTotalBytes + entry.uncompressedSize > PPTX_MAX_TOTAL_MEDIA_BYTES) {
+          throw new ValidationError(
+            `课程包课件图片总大小超过 ${Math.round(PPTX_MAX_TOTAL_MEDIA_BYTES / (1024 * 1024))} MiB 上限`,
+          );
+        }
+
+        // Read & validate magic bytes, extension match, and pixel dimensions BEFORE writing to staging disk!
+        const imgBytes = await zip.readEntryBuffer(name, PPTX_MAX_IMAGE_BYTES);
+        if (importedSlideMediaTotalBytes + imgBytes.length > PPTX_MAX_TOTAL_MEDIA_BYTES) {
+          throw new ValidationError(
+            `课程包课件图片总大小超过 ${Math.round(PPTX_MAX_TOTAL_MEDIA_BYTES / (1024 * 1024))} MiB 上限`,
+          );
+        }
+        const detected = sniffSlideImageFormat(imgBytes);
+        if (!detected) {
+          throw new ValidationError(
+            `课程包课件图片魔数校验失败（仅支持 PNG/JPEG/WebP/GIF）：${name}`,
+          );
+        }
+        const ext = path.extname(imageId).toLowerCase().slice(1);
+        const extMatches =
+          detected.ext === ext || (detected.ext === 'jpg' && (ext === 'jpg' || ext === 'jpeg'));
+        if (!extMatches) {
+          throw new ValidationError(
+            `课程包课件图片扩展名（.${ext}）与实际格式（${detected.ext}）不一致：${name}`,
+          );
+        }
+        if (!isImageDimensionWithinLimits(readImageDimensions(imgBytes, detected.ext))) {
+          throw new ValidationError(`课程包课件图片像素尺寸非法或超过安全上限：${name}`);
+        }
+
+        const dest = path.join(stageArtifacts, 'slide-media', sid, imageId);
+        await writeFileAtomic(dest, imgBytes);
+        importedSlideMediaTotalBytes += imgBytes.length;
+        importedSlideMediaTotalCount++;
+        perSourceSet.add(imageId);
+        importedSlideMediaBySource.set(sid, perSourceSet);
+        importedImageCount++;
+        continue;
+      }
+
       // Question images: `artifacts/question-images/<imageId>`
       if (name.startsWith('artifacts/question-images/')) {
         const imageId = name.slice('artifacts/question-images/'.length);
@@ -911,7 +1049,7 @@ export async function importCourseBundle(
         continue;
       }
 
-      // Mastery JSONL: `mastery.jsonl`
+      // Mastery JSONL: `mastery.jsonl` (strict JSON syntax; field-level `.catch(undefined)` degrades unknown future mistakeTag safely)
       if (name === 'mastery.jsonl') {
         claimDestination('mastery.jsonl', name);
         const buf = await zip.readEntryBuffer(name, limits.maxJsonEntryBytes);
@@ -1033,6 +1171,26 @@ export async function importCourseBundle(
           );
         }
         importedRawFiles++;
+      }
+    }
+
+    // Reconcile imported PPTX segments' `slideImageIds` against actually imported slide-media files to prevent permanent 404s
+    for (const [sid, rec] of importedParsedSegmentsBySource.entries()) {
+      const presentSet = importedSlideMediaBySource.get(sid) ?? new Set<string>();
+      let prunedCount = 0;
+      const cleanedSegs = rec.segments.map((seg) => {
+        if (!seg.slideImageIds?.length) return seg;
+        const kept = seg.slideImageIds.filter((imgId) => presentSet.has(imgId));
+        if (kept.length === seg.slideImageIds.length) return seg;
+        prunedCount += seg.slideImageIds.length - kept.length;
+        const copy: Segment = { ...seg };
+        if (kept.length > 0) copy.slideImageIds = kept;
+        else delete copy.slideImageIds;
+        return copy;
+      });
+      if (prunedCount > 0) {
+        await writeJsonAtomic(rec.destPath, cleanedSegs);
+        warnings.push(`来源 ${sid} 的分段中已清理 ${prunedCount} 个课程包缺失的课件图片引用`);
       }
     }
 

@@ -13,11 +13,13 @@ export const dynamic = 'force-dynamic';
 export async function GET(): Promise<NextResponse> {
   try {
     const svc = await ensureBootstrapped();
-    const [config, capabilities] = await Promise.all([
+    const readOnlyDemo = isReadOnlyDemoMode();
+    const [rawConfig, capabilities] = await Promise.all([
       svc.getMaskedConfig(),
       svc.checkCapabilities(),
     ]);
-    return NextResponse.json({ config, capabilities, readOnlyDemo: isReadOnlyDemoMode() });
+    const config = readOnlyDemo ? { ...rawConfig, demoDismissed: false } : rawConfig;
+    return NextResponse.json({ config, capabilities, readOnlyDemo });
   } catch (err) {
     return jsonError(err);
   }

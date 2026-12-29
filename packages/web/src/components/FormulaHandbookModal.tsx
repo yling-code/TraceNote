@@ -350,10 +350,13 @@ export function FormulaHandbookModal({
                   const firstPdfCite =
                     f.citations.find(
                       (c) =>
-                        c.kind === 'pdf' &&
+                        (c.kind === 'pdf' || c.kind === 'pptx') &&
                         typeof c.page === 'number' &&
                         resolveCiteChapterId(c) === ch.chapterId,
-                    ) ?? f.citations.find((c) => c.kind === 'pdf' && typeof c.page === 'number');
+                    ) ??
+                    f.citations.find(
+                      (c) => (c.kind === 'pdf' || c.kind === 'pptx') && typeof c.page === 'number',
+                    );
                   return (
                     <article
                       key={`${ch.chapterId}:${f.id}`}

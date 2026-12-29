@@ -3,11 +3,13 @@ import {
   LLMAnswerKeyPageOutputSchema,
   type Chapter,
   type Citation,
+  type CitationKind,
   type PdfOutlineItem,
   type Question,
   type QuestionAnswerStatus,
+  type SourceKind,
 } from '../types/schemas.js';
-import { shortSourceLabel } from '../utils/citation-format.js';
+import { formatCitationLabel } from '../utils/citation-format.js';
 import { resolveQuestionAnswerStatus } from '../utils/diagram-utils.js';
 import { repairAndParseJson } from '../utils/json-repair.js';
 
@@ -23,6 +25,7 @@ export interface ParsedProblemNumber {
 export interface AnswerKeyPageInput {
   sourceId: string;
   sourceName: string;
+  sourceKind?: SourceKind;
   page: number;
   segmentId: string;
   text: string;
@@ -432,16 +435,22 @@ function makeAnswerKeyCitation(
   pageRec: {
     sourceId: string;
     sourceName: string;
+    sourceKind?: SourceKind;
     page: number;
     segmentId: string;
     quote?: string;
   },
   singleAnswerKeySource: boolean,
 ): Citation {
-  const prefix = singleAnswerKeySource ? '答案册' : shortSourceLabel(pageRec.sourceName);
+  const citeKind: CitationKind = pageRec.sourceKind === 'pptx' ? 'pptx' : 'pdf';
+  const label = singleAnswerKeySource
+    ? citeKind === 'pptx'
+      ? `ppt:答案册·p${pageRec.page}`
+      : `答案册·p${pageRec.page}`
+    : formatCitationLabel({ kind: citeKind, page: pageRec.page }, pageRec.sourceName);
   return {
-    kind: 'pdf',
-    label: `${prefix}·p${pageRec.page}`,
+    kind: citeKind,
+    label,
     sourceId: pageRec.sourceId,
     segmentId: pageRec.segmentId,
     page: pageRec.page,
@@ -468,6 +477,7 @@ interface WorkingEntry {
   pageRecords: Array<{
     sourceId: string;
     sourceName: string;
+    sourceKind?: SourceKind;
     page: number;
     segmentId: string;
     quote?: string;
@@ -592,6 +602,7 @@ export async function extractAnswerKeyEntriesFromPages(params: {
     const pageRec = {
       sourceId: page.sourceId,
       sourceName: page.sourceName,
+      sourceKind: page.sourceKind,
       page: page.page,
       segmentId: page.segmentId,
       quote: trimmedPage.replace(/\s+/g, ' ').slice(0, 60) || undefined,
@@ -810,6 +821,7 @@ export async function extractAnswerKeyEntriesFromPages(params: {
       const pageRec = {
         sourceId: p.sourceId,
         sourceName: p.sourceName,
+        sourceKind: p.sourceKind,
         page: p.page,
         segmentId: p.segmentId,
         quote: p.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined,

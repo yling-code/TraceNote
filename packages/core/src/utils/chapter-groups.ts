@@ -27,19 +27,23 @@ export interface CourseUnitProgressText {
   cardSummary: string;
 }
 
-/** Strip trailing `.pdf` suffix from a source filename for clean parent handout group titles. */
+/** Strip trailing `.pdf` / `.pptx` suffix from a courseware filename for clean parent handout group titles. */
 export function stripPdfExtension(name: string): string {
   const trimmed = name.trim();
-  return trimmed.replace(/\.pdf$/i, '').trim() || trimmed;
+  return trimmed.replace(/\.(?:pdf|pptx)$/i, '').trim() || trimmed;
+}
+
+export function isCoursewareSourceKind(kind: Source['kind']): boolean {
+  return kind === 'pdf' || kind === 'pptx';
 }
 
 /**
- * Build deterministic, collision-free outer group titles for PDF sources (ordered by `source.order`).
+ * Build deterministic, collision-free outer group titles for PDF/PPTX courseware sources (ordered by `source.order`).
  * Uses an occupied-title Set so duplicate filenames (e.g. `a.pdf` + `a (2).pdf` + `a.pdf`) NEVER collide.
  */
 export function buildUniquePdfGroupTitles(sources: SourceRef[]): Map<string, string> {
   const pdfs = [...sources]
-    .filter((s) => s.kind === 'pdf' && s.contentMode !== 'answer_key')
+    .filter((s) => isCoursewareSourceKind(s.kind) && s.contentMode !== 'answer_key')
     .sort((a, b) => a.order - b.order);
   const used = new Set<string>();
   const titles = new Map<string, string>();
@@ -103,7 +107,9 @@ export function formatChapterBreadcrumb(
  */
 export function applyPdfParentGroups<T extends Chapter>(chapters: T[], sources?: SourceRef[]): T[] {
   if (!chapters.length || !sources?.length) return chapters;
-  const pdfSources = sources.filter((s) => s.kind === 'pdf' && s.contentMode !== 'answer_key');
+  const pdfSources = sources.filter(
+    (s) => isCoursewareSourceKind(s.kind) && s.contentMode !== 'answer_key',
+  );
   if (!pdfSources.length) return chapters;
 
   const pdfTitles = buildUniquePdfGroupTitles(sources);
@@ -232,7 +238,7 @@ export function formatCourseUnitSummary(
   chapters?: Array<Pick<Chapter, 'origin' | 'parentTitle' | 'sourceGroupTitle' | 'pdfSourceId'>>,
 ): CourseUnitProgressText {
   const pdfSources = course.sources.filter(
-    (s) => s.kind === 'pdf' && s.contentMode !== 'answer_key',
+    (s) => isCoursewareSourceKind(s.kind) && s.contentMode !== 'answer_key',
   );
   const pdfCount = pdfSources.length;
   const sourceCount = course.sources.length;

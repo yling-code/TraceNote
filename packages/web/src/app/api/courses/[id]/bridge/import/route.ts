@@ -33,6 +33,7 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
       exerciseBatchSize?: unknown;
       expectedSnapshotHash?: unknown;
       force?: unknown;
+      usedVision?: unknown;
     };
     try {
       body = JSON.parse(rawBuf.toString('utf8')) as typeof body;
@@ -74,6 +75,7 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
         ? body.expectedSnapshotHash.trim()
         : undefined;
     const force = body.force === true;
+    const usedVision = body.usedVision === true;
 
     let exerciseBatchSize: number | undefined;
     if (body.exerciseBatchSize !== undefined && body.exerciseBatchSize !== null) {
@@ -119,6 +121,7 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
       exerciseBatchSize,
       expectedSnapshotHash,
       force,
+      ...(usedVision ? { usedVision: true } : {}),
     });
     return NextResponse.json(result);
   } catch (err) {

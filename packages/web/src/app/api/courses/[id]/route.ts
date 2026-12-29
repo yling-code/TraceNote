@@ -86,10 +86,19 @@ export async function PATCH(req: Request, ctx: Ctx): Promise<NextResponse> {
   if (blocked) return blocked;
   try {
     const { id } = await ctx.params;
-    const b = (await req.json()) as { title?: string; description?: string };
-    const course = await getService().renameCourse(id, {
-      title: String(b.title ?? ''),
-      description: b.description,
+    const b = (await req.json()) as {
+      title?: string;
+      description?: string | null;
+      pinned?: boolean;
+      archived?: boolean;
+      category?: string | null;
+    };
+    const course = await getService().updateCourseMeta(id, {
+      ...(b.title !== undefined ? { title: b.title } : {}),
+      ...(b.description !== undefined ? { description: b.description } : {}),
+      ...(b.pinned !== undefined ? { pinned: b.pinned } : {}),
+      ...(b.archived !== undefined ? { archived: b.archived } : {}),
+      ...(b.category !== undefined ? { category: b.category } : {}),
     });
     return NextResponse.json({ course });
   } catch (err) {

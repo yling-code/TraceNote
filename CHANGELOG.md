@@ -2,6 +2,35 @@
 
 本文件记录 **溯记 · TraceNote** 每个发布版本的核心新增功能与体验修复；GitHub Releases 发版流程会自动截取对应版本的更新说明并展示在发布页顶部。
 
+## v0.7.0
+
+### 核心能力升级：原生 `.pptx` 课件引擎 · 丝滑阅读翻页 · 示例课管理与置顶归档 · 多套模型方案 · 专注单题快刷与错因标签
+- **零新增生产依赖的原生纯 JS `.pptx` 课件引擎与幻灯片阅读器（`pptx-parser.ts` / `SlidePane.tsx`）**：
+  - 直接复用加固版 `zip-archive.ts`（防 Zip Slip / Zip Bomb / 符号链接），不引入 LibreOffice、Python 或任何新 npm 运行时包，Windows 便携版开箱即用；
+  - 严格按 `ppt/presentation.xml` 的 `<p:sldIdLst>` 真实演示顺序（支持任意 OOXML 命名空间前缀与 `%20`/中文 percent-encoding 路径）与 `<p14:sectionLst>` 分节大纲解析每页幻灯片，保障 `1..N` 页码连续不偏移；
+  - 完整提取标题、缩进与编号列表（遵守 `<a:buNone/>` 优先与 `<a:buAutoNum>` 编号）、Markdown 表格（支持 `<a:tblGrid>`、`gridSpan`、保留空行与 `firstRow="0"` 无表头表）、Office 数学公式 `<m:oMath>` / `<m:oMathPara>`（精准转义字面特殊字符、处理相邻公式防 `$$` 拼接错位，并支持 `\binom`、`\underline`、`\begin{aligned}`、`\begin{cases}`、`sepChr` 与标准算子 `\sin`/`\cos` 等）以及 XML 实体与 CDATA；
+  - 独立提取 **演讲者备注**（`notesSlides/notesSlide*.xml`，支持 `notesMaster` 占位继承、`type="obj"`/自由文本框与备注表格、自动过滤 `<a:fld type="slidenum">` 与格式化页码），分离存储 `slideBodyText` 与 `speakerNotes`（防止口语备注干扰切章与习题页识别），并在左侧 `SlidePane` 独立卡片展示；
+  - 仅提取画布实际引用的 `ppt/media/*` 嵌入原图（PNG/JPEG/WebP/GIF 魔数校验、像素宽高 ≤ 8192×8192 且 ≤ 40MP 防解码炸弹、过滤 < 1 KiB 装饰图标、单页 ≤ 6 张 / 单图 ≤ 10 MiB / 全包 ≤ 150 MiB，拒绝 SVG 外链与路径穿越，原子暂存落盘并自动清理旧媒体）；纯图/矢量/公式密集页准确识别 `scanned` / `formula_dense`，**PPTX 扫描页 VLM 识图、单题看图求解与看图追问直接读取已提取原图，无需 `pdftoppm`**；友好拦截老版 2003 `.ppt`（后缀及 OLE2 魔数 `D0 CF 11 E0`）；
+  - 全链路打通：`ppt:pN` / 多来源可逆 `ppt:<文件名>·pN` 引用跳转与高亮、混合 `.pptx` + `.pdf` + 逐字稿建课与追加、PPTX 配套答案册（`kind: 'pptx'`）、`GET /api/courses/[id]/slide-media/[sourceId]/[imageId]`（`CSP: default-src 'none'` + `nosniff` + 原子读写）、`.tracenote.zip` 仅打包被引用的课件图片、公式总表跨页直达、零 API 桥接（统一 `normRef` 支持 `pptx:`/`ppt:`）与 CLI `build --pptx` / `ingest --pptx`。
+- **PDF & 幻灯片阅读器体验升级（`ReaderNavControls.tsx`）**：
+  - 阅读区左右两侧新增轻量化 **悬浮边缘翻页按钮**（1280px 亮/暗双主题均绝不遮挡 PDF 画布）；
+  - 页码栏点击即切换 **数字输入框页码直达**（`Enter` 跳页 / `Esc` 取消 / 自动钳位边界）；
+  - 新增 **滚轮边界翻页**（采用边界累计 `deltaY` 阈值 + 180ms 触控板惯性静默锁，杜绝短幻灯片连跳与反向误翻）与 **聚焦键盘翻页**（`←/→` / `PageUp/PageDown`，放大横向滚动时优先横向滚动、不抢占 `Shift` 选字与输入框）。
+- **本地一键移除内置示例课（永不复活）+ 首页课程置顶 / 归档 / 分类标签**：
+  - 首页内置高数示例课支持一键 **「移除示例课」**（走 `POST /api/courses/demo` `{ action: 'dismiss' }` 与 `dismissDemoCourse()`），在 `withConfigLock` 互斥锁内先删目录再原子写入 `demoDismissed: true`，本地重启永不复活；随时可在「设置」页一键 **「恢复内置示例课」**（`COURSE_NOTES_READONLY_DEMO=1` 只读演示模式恒忽略 `demoDismissed` 且全部写操作返回 403 `READONLY_DEMO`）；
+  - **API 契约变更提示**：为防止直接删除示例课目录未置 `demoDismissed: true` 导致重启立即复活，自 v0.7.0 起 `DELETE /api/courses/crs_demo_calculus`（及 `CourseNotesService.deleteCourse(DEMO_COURSE_ID)`）统一返回 `ReadOnlyCourseError`（403），移除示例课请使用专用 `POST /api/courses/demo`（`{ action: 'dismiss' }`）或 `dismissDemoCourse()`；
+  - 首页课程卡片新增 **置顶（`pinned`）**、**归档折叠（`archived`，默认折叠在「显示已归档 (N)」内）** 与 **自定义分类标签（`category`，≤24 字）**，课程列表确定性按「活跃优先 → 置顶优先 → 最近更新」排序。
+- **多套模型配置方案（Profiles）一键切换与防密钥外泄**：
+  - 设置页新增 **「模型配置方案」** 管理栏（支持保存最多 20 套主力/备用方案、一键切换、另存为、更新与删除），`AppConfigSchema` 新增 `profiles` 与 `activeProfileId`；
+  - 严守安全红线：`getMaskedConfig()` 递归脱敏每套方案的 LLM / VLM API Key；精确匹配 `maskApiKey` 掩码格式（不误伤含字面 `****` 的真实长 Key）；保存或切换时仅当同 `profile.id` 且归一化 `baseUrl` 一致才回填已存密钥；`testConnection` 与 `listProviderModels` 均支持传入 `profileId` 按方案归属独立校验，彻底杜绝跨方案或跨域名盗用密钥。
+- **刷题「专注单题键盘快刷」+ 5 项轻量错因标签（`mistakeTag`）**：
+  - 刷题页新增 **「专注单题」** 模式：单卡片聚焦呈现，支持全局快捷键 `Space`（翻转答案）、`1 / 2 / 3`（已掌握 / 再看一遍 / 不会，带防连按去抖）与 `← / →`（切题），严格屏蔽输入框、IME 输入法组合、按键长按重复、`Shift` 组合、聚焦按钮/链接上的 `Space`、追问 AI 抽屉（`data-shortcut-block`）与任何可见弹窗；
+  - 标记「不会」或「再看一遍」后可一键打上 5 项错因标签（`概念不清` / `公式记错` / `计算粗心` / `不会画图` / `思路卡壳`）并支持顶部按错因筛选；**仅修改错因标签绝不推进 SM-2 间隔、不增加 `attempts`、不写入 `study-activity.jsonl` 热力图**；标记「已掌握」自动清空错因标签；只读演示模式 `localStorage` 读改写同步合并最新状态，杜绝跨标签页覆盖丢更新。
+
+### 双模型终审安全与稳定性加固（全部 P0 / P1 / P2 / P3 清零）
+- **PPTX 与 VLM 流水线加固**：XML 解析器增加节点数（200k）、单元素属性数（256）与单 XML 体积（2 MiB）上限；单页坏图片/坏备注关系与损坏备注 XML 局部降级保留健康正文；PPTX VLM `inputHash` 与桥接 `snapshotHash` 纳入有序 `slideImageIds` 指纹与 Prompt 版本，任一内嵌图缺失即中止识图、严禁缓存残缺 OCR；`getSourceSegments` 同步返回 VLM 水合文本供 `SlidePane` 独立卡片展示；`SlidePane` 严格按物理页码查找、移除下标错位回退；桥接 `question_solve` 保持 PDF+PPTX 原引用顺序并仅在显式 `usedVision: true` 时标 `solvedBy: 'vision'`。
+- **课程包、并发与回滚加固**：`config.json` 与示例课移除/恢复共用进程内+跨进程 `withConfigLock` 互斥锁；`.tracenote.zip` 导入强制重置 `isDemo: false`、对 `slide-media` 实施体积/张数/扩展名一致/像素尺寸全量校验并自动清理分段中缺失的悬空图片 ID；`QuestionMasteryEntrySchema.mistakeTag` 支持字段级向后兼容降级，防止未来版本新增标签导致旧版丢弃整行学习记录；模考落盘失败回滚的 `stillOurs` 乐观锁补全 `mistakeTag`、`lastAnswer` 与 SM-2 全字段比对，绝不覆盖并发错因标签修改；`setQuestionMastery` 对省略 `status` 同时携带 `lastAnswer` / `incrementAttempt: true` 返回 400，并对未标记/已掌握题的 `mistakeTag: null` 清除提供幂等清洗语义。
+
 ## v0.6.2
 
 ### 从源头根治「目录 / 前言 / 版权页被切章并编造水题」

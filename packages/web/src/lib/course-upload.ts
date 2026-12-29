@@ -6,7 +6,12 @@ import path from 'node:path';
 import { PassThrough, Readable, Transform, type Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
-import { CourseNotesError, ValidationError, type CreateSourceFileInput } from '@course-notes/core';
+import {
+  CourseNotesError,
+  ValidationError,
+  assertNotLegacyPptFile,
+  type CreateSourceFileInput,
+} from '@course-notes/core';
 import {
   parsePageRanges,
   type PageRange,
@@ -546,6 +551,28 @@ async function parseMultipartStream(params: {
   }
 }
 
+async function assertNotLegacyPptUpload(
+  filename: string,
+  opts?: { tempFilePath?: string; buffer?: Buffer },
+): Promise<void> {
+  assertNotLegacyPptFile(filename);
+  if (opts?.buffer && opts.buffer.length >= 4) {
+    assertNotLegacyPptFile(filename, opts.buffer.subarray(0, 8));
+    return;
+  }
+  if (opts?.tempFilePath) {
+    const fh = await fs.open(opts.tempFilePath, 'r').catch(() => null);
+    if (!fh) return;
+    try {
+      const head = Buffer.allocUnsafe(8);
+      const { bytesRead } = await fh.read(head, 0, 8, 0);
+      assertNotLegacyPptFile(filename, head.subarray(0, bytesRead));
+    } finally {
+      await fh.close().catch(() => undefined);
+    }
+  }
+}
+
 export async function parseCourseUploadRequest(req: Request): Promise<ParsedCourseUploadPayload> {
   let title = '';
   let description: string | undefined;
@@ -598,19 +625,21 @@ export async function parseCourseUploadRequest(req: Request): Promise<ParsedCour
         }
 
         for (const sf of streamedFiles) {
+          await assertNotLegacyPptUpload(sf.name, { tempFilePath: sf.tempFilePath });
           const cfg =
             fileConfigs.find((c) => c.index === sf.rawFileIdx) ??
             fileConfigs.find((c) => c.name === sf.name);
-          const isPdf = sf.name.toLowerCase().endsWith('.pdf');
+          const lower = sf.name.toLowerCase();
+          const isSlide = lower.endsWith('.pdf') || lower.endsWith('.pptx');
           files.push({
             name: sf.name,
             tempFilePath: sf.tempFilePath,
             byteSize: sf.byteSize,
             sha256: sf.sha256,
-            contentMode: isPdf
+            contentMode: isSlide
               ? (normalizeContentMode(cfg?.contentMode) ?? defaultMode)
               : undefined,
-            exercisePageRanges: isPdf
+            exercisePageRanges: isSlide
               ? (normalizePageRanges(cfg?.exercisePageRanges) ?? defaultRanges)
               : undefined,
           });
@@ -641,18 +670,20 @@ export async function parseCourseUploadRequest(req: Request): Promise<ParsedCour
           const cfg =
             fileConfigs.find((c) => c.index === thisIdx) ??
             fileConfigs.find((c) => c.name === e.name);
-          const isPdf = e.name.toLowerCase().endsWith('.pdf');
+          const lower = e.name.toLowerCase();
+          const isSlide = lower.endsWith('.pdf') || lower.endsWith('.pptx');
           const streamed = await streamWebFileToTemp(e);
           tempPaths.push(streamed.tempFilePath);
+          await assertNotLegacyPptUpload(e.name, { tempFilePath: streamed.tempFilePath });
           files.push({
             name: e.name,
             tempFilePath: streamed.tempFilePath,
             byteSize: streamed.byteSize,
             sha256: streamed.sha256,
-            contentMode: isPdf
+            contentMode: isSlide
               ? (normalizeContentMode(cfg?.contentMode) ?? defaultMode)
               : undefined,
-            exercisePageRanges: isPdf
+            exercisePageRanges: isSlide
               ? (normalizePageRanges(cfg?.exercisePageRanges) ?? defaultRanges)
               : undefined,
           });
@@ -683,14 +714,21 @@ export async function parseCourseUploadRequest(req: Request): Promise<ParsedCour
       const defaultRanges = normalizePageRanges(b.exercisePageRanges);
 
       for (const f of b.files ?? []) {
-        const isPdf = f.kind === 'pdf' || f.name.toLowerCase().endsWith('.pdf');
+        const buf = f.base64 ? Buffer.from(f.base64, 'base64') : undefined;
+        await assertNotLegacyPptUpload(f.name, { buffer: buf });
+        const lower = f.name.toLowerCase();
+        const isSlide =
+          f.kind === 'pdf' ||
+          f.kind === 'pptx' ||
+          lower.endsWith('.pdf') ||
+          lower.endsWith('.pptx');
         files.push({
           name: f.name,
           kind: f.kind,
-          buffer: f.base64 ? Buffer.from(f.base64, 'base64') : undefined,
+          buffer: buf,
           content: f.base64 ? undefined : (f.content ?? ''),
-          contentMode: isPdf ? (normalizeContentMode(f.contentMode) ?? defaultMode) : undefined,
-          exercisePageRanges: isPdf
+          contentMode: isSlide ? (normalizeContentMode(f.contentMode) ?? defaultMode) : undefined,
+          exercisePageRanges: isSlide
             ? (normalizePageRanges(f.exercisePageRanges) ?? defaultRanges)
             : undefined,
         });

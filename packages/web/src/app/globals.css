@@ -3145,6 +3145,436 @@ button.cite-chip:hover {
   margin-top: 8px;
 }
 
+/* ==================== V0.7.0 SLIDE READER, EDGE NAVIGATION, PROFILES & QUIZ FOCUS ==================== */
+.reader-stage-shell {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--pdf-well);
+}
+
+.reader-stage-shell .pdf-viewport {
+  padding: 14px 42px;
+}
+
+.reader-stage-shell .pdf-viewport:focus-visible {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--brand) 42%, transparent);
+}
+
+.reader-edge-btn {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 12;
+  width: 28px;
+  height: 58px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--line-strong) 72%, transparent);
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  backdrop-filter: blur(4px);
+  color: var(--ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.2;
+  transition:
+    opacity 0.16s ease,
+    background 0.14s ease,
+    color 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.reader-edge-prev {
+  left: 6px;
+}
+
+.reader-edge-next {
+  right: 12px;
+}
+
+.reader-stage-shell:hover .reader-edge-btn:not(:disabled),
+.reader-stage-shell:focus-within .reader-edge-btn:not(:disabled) {
+  opacity: 0.78;
+}
+
+.reader-edge-btn:hover:not(:disabled) {
+  opacity: 1 !important;
+  background: var(--surface);
+  border-color: var(--brand);
+  color: var(--brand-ink);
+  box-shadow: var(--shadow-xs);
+}
+
+.reader-edge-btn:disabled {
+  opacity: 0.06;
+  cursor: default;
+  pointer-events: none;
+}
+
+.page-jump-trigger {
+  height: 26px;
+  min-width: 62px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  text-align: center;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.page-jump-trigger:hover {
+  background: var(--surface-subtle);
+  border-color: var(--line);
+}
+
+.page-jump-editor {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  padding: 0 2px;
+}
+
+.page-jump-input {
+  width: 44px;
+  height: 24px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--brand);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+/* PPTX Slide Reader Card */
+.slide-stage-inner {
+  max-width: 680px;
+  margin: 0 auto;
+  padding-bottom: 18px;
+}
+
+.slide-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  transition:
+    border-color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+
+.slide-card.is-jump-highlighted {
+  border-color: var(--brand);
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--brand) 28%, transparent),
+    var(--shadow-card);
+}
+
+.slide-card-head {
+  padding: 16px 20px 13px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface-subtle) 38%, var(--surface));
+}
+
+.slide-card-title {
+  margin-top: 9px;
+  font-size: 1.16em;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.38;
+}
+
+.slide-card-body {
+  padding: 18px 20px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  font-size: 0.98em;
+  line-height: 1.74;
+  color: var(--ink);
+}
+
+.slide-paragraph {
+  margin: 0;
+  color: var(--ink);
+}
+
+.slide-bullet-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.slide-bullet-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.slide-bullet-dot {
+  color: var(--brand);
+  font-weight: 700;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.slide-bullet-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.slide-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.slide-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.93em;
+}
+
+.slide-table th,
+.slide-table td {
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.slide-table th:last-child,
+.slide-table td:last-child {
+  border-right: none;
+}
+
+.slide-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.slide-table th {
+  background: var(--surface-subtle);
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.slide-media-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.slide-media-grid.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.slide-media-btn {
+  position: relative;
+  padding: 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: zoom-in;
+  overflow: hidden;
+  transition: border-color 0.14s ease;
+}
+
+[data-theme='dark'] .slide-media-btn {
+  background: #f8fafc;
+  border-color: var(--line-strong);
+}
+
+.slide-media-btn:hover {
+  border-color: var(--brand);
+}
+
+.slide-media-img {
+  display: block;
+  max-width: 100%;
+  max-height: 240px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.slide-media-zoom-pill {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(20, 25, 32, 0.72);
+  color: #ffffff;
+  font-size: 11.5px;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.slide-media-btn:hover .slide-media-zoom-pill,
+.slide-media-btn:focus-visible .slide-media-zoom-pill {
+  opacity: 1;
+}
+
+.slide-vlm-ocr-box {
+  padding: 12px 14px;
+  border: 1px solid var(--brand-border);
+  border-radius: 8px;
+  background: var(--brand-soft);
+  color: var(--ink-2);
+  font-size: 0.91em;
+  line-height: 1.68;
+}
+
+.slide-speaker-notes {
+  padding: 13px 20px 15px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-subtle);
+  color: var(--ink-2);
+  font-size: 0.91em;
+  line-height: 1.68;
+}
+
+.slide-speaker-notes-label {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--brand-ink);
+  margin-bottom: 5px;
+  letter-spacing: 0.01em;
+}
+
+/* Home Pin / Archive / Category & Settings Profiles Bar */
+.course-card.is-pinned {
+  border-color: var(--brand-border);
+}
+
+.course-card.is-archived {
+  opacity: 0.76;
+  background: color-mix(in srgb, var(--surface-subtle) 35%, var(--surface));
+}
+
+.course-card-foot {
+  flex-wrap: wrap;
+}
+
+.course-card-actions .btn-sm {
+  height: 26px;
+  padding: 0 7px;
+  font-size: 12px;
+}
+
+.home-category-pill {
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+
+.home-category-pill:hover {
+  border-color: var(--brand);
+  color: var(--brand-ink);
+}
+
+.home-add-category-link {
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.home-add-category-link:hover {
+  color: var(--brand);
+}
+
+.profiles-bar {
+  padding: 12px 14px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+/* Quiz Focus Single-Question Mode & Mistake Reason Capsules */
+.quiz-mistake-filter-strip {
+  padding: 2px 0;
+}
+
+.quiz-focus-header {
+  padding: 12px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.quiz-mistake-tags-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  flex-wrap: wrap;
+}
+
+.mistake-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.mistake-tag-chip:hover:not(:disabled) {
+  border-color: var(--brand);
+  color: var(--ink);
+}
+
+.mistake-tag-chip.active {
+  background: var(--brand-soft);
+  border-color: var(--brand-border);
+  color: var(--brand-ink);
+  font-weight: 600;
+}
+
+.quiz-focus-shortcut-hint {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding-top: 10px;
+  margin-top: 2px;
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+
 @media (max-width: 960px) {
   .analytics-home-card,
   .diag-grid,
