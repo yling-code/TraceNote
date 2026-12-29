@@ -1004,9 +1004,13 @@ function validateStrictLectureContract(params: {
       data.full.examples.length +
       data.full.pitfalls.length +
       data.questions.length;
-    if (totalContentItems === 0) {
+    const overviewText = data.summary.overview.trim();
+    const hasValidOverview = overviewText.length >= 10;
+    // Allow honest `questions: []` for TOC / preface / reference-only pages when summary.overview explains the content,
+    // while still rejecting completely empty shell notes.
+    if (totalContentItems === 0 && !hasValidOverview) {
       issues.push(
-        '- (root)：本章包含可读正文，不能提交空壳笔记（keyTakeaways / formulas / full / questions 不能全部为空）',
+        '- (root)：本章包含可读正文，不能提交空壳笔记（keyTakeaways / formulas / full / questions 不能全部为空，且 summary.overview 须为有效概述）',
       );
     }
   }

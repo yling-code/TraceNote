@@ -97,7 +97,11 @@ export {
   PdftoppmMissingError,
 } from './parsers/pdf-vlm.js';
 export { parseTextContent, type ParsedTextResult } from './parsers/text-parser.js';
-export { chapterizeCourse } from './pipeline/chapterer.js';
+export {
+  chapterizeCourse,
+  isLikelyFrontMatterPages,
+  isNonContentMetaBookmarkTitle,
+} from './pipeline/chapterer.js';
 export {
   analyzeExercisePage,
   classifySourceExercisePages,

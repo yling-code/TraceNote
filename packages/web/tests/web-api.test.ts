@@ -3466,4 +3466,169 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
       );
     }
   });
+
+  it('v0.6.2 question hidden PATCH / GET hiddenCount & includeHidden / DELETE reset and READONLY_DEMO 403 (config reset in finally)', async () => {
+    const svc = getService();
+    const outerPrevReadonly = process.env.COURSE_NOTES_READONLY_DEMO;
+    let cid = '';
+    try {
+      const pdfBuf = buildSyntheticPdf({
+        bookmarks: [{ title: '第一章 隐藏接口测试讲义', page: 1, level: 0 }],
+        pages: [
+          {
+            lines: [
+              { text: '第一章 隐藏接口测试讲义', size: 16, bold: true },
+              { text: '导数基本公式与链式法则说明。', size: 11 },
+            ],
+          },
+          {
+            lines: [
+              { text: '习题1 求 y=x^2 的导数。', size: 11 },
+              { text: '答：2x', size: 11 },
+              { text: '习题2 求 y=x^3 的导数。', size: 11 },
+              { text: '答：3x^2', size: 11 },
+              { text: '习题3 求 y=2x 的导数。', size: 11 },
+              { text: '答：2', size: 11 },
+            ],
+          },
+        ],
+      });
+      const created = await svc.createCourse({
+        title: 'v0.6.2 Web 隐藏题接口测试课',
+        files: [
+          {
+            name: 'web-hide.pdf',
+            kind: 'pdf',
+            buffer: pdfBuf,
+            exercisePageRanges: [{ start: 2, end: 2 }],
+          },
+        ],
+      });
+      cid = created.id;
+      await svc.ingestCourse(cid);
+      await svc.startBuildJob(cid, { mode: 'full', useMock: true, awaitCompletion: true });
+
+      const courseCtx = { params: Promise.resolve({ id: cid }) };
+      const getQuestionsView = async (extraQuery = '') => {
+        const r = await getCourse(
+          new Request(`http://localhost/api/courses/${cid}?view=questions${extraQuery}`),
+          courseCtx,
+        );
+        expect(r.status).toBe(200);
+        return (await r.json()) as {
+          questions: Array<{
+            id: string;
+            hidden?: boolean;
+            answer: string;
+            explanation: string;
+            answerStatus?: string;
+            userNote?: string;
+          }>;
+          hiddenCount: number;
+          summary: { total: number };
+        };
+      };
+
+      const initialView = await getQuestionsView();
+      expect(initialView.hiddenCount).toBe(0);
+      const totalN = initialView.questions.length;
+      expect(totalN).toBeGreaterThanOrEqual(2);
+      const target =
+        initialView.questions.find((q) => q.answerStatus === 'official') ??
+        initialView.questions[0]!;
+      const targetCtx = {
+        params: Promise.resolve({ id: cid, questionId: target.id }),
+      };
+      const callPatch = (body: unknown) =>
+        patchQuestion(
+          new Request(`http://localhost/api/courses/${cid}/questions/${target.id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+          targetCtx,
+        );
+
+      const noteRes = await callPatch({ userNote: 'API隐藏测试既有笔记XYZ' });
+      expect(noteRes.status).toBe(200);
+
+      const hideRes = await callPatch({ hidden: true });
+      expect(hideRes.status).toBe(200);
+      const hideBody = (await hideRes.json()) as {
+        question: { hidden?: boolean; answer: string; userNote?: string; answerStatus?: string };
+      };
+      expect(hideBody.question.hidden).toBe(true);
+      expect(hideBody.question.answer).toBe(target.answer);
+      expect(hideBody.question.userNote).toBe('API隐藏测试既有笔记XYZ');
+      expect(hideBody.question.answerStatus).toBe(target.answerStatus);
+
+      const invalidHidden = await callPatch({ hidden: 'yes' });
+      expect(invalidHidden.status).toBe(400);
+
+      const afterHideView = await getQuestionsView();
+      expect(afterHideView.hiddenCount).toBe(1);
+      expect(afterHideView.questions).toHaveLength(totalN - 1);
+      expect(afterHideView.questions.some((q) => q.id === target.id)).toBe(false);
+      expect(afterHideView.summary.total).toBe(totalN - 1);
+
+      const includeHiddenView = await getQuestionsView('&includeHidden=1');
+      expect(includeHiddenView.hiddenCount).toBe(1);
+      expect(includeHiddenView.questions).toHaveLength(totalN);
+      expect(includeHiddenView.questions.find((q) => q.id === target.id)?.hidden).toBe(true);
+
+      process.env.COURSE_NOTES_READONLY_DEMO = '1';
+      try {
+        const roPatch = await callPatch({ hidden: false });
+        expect(roPatch.status).toBe(403);
+        expect(((await roPatch.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+      } finally {
+        if (outerPrevReadonly === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
+        else process.env.COURSE_NOTES_READONLY_DEMO = outerPrevReadonly;
+      }
+
+      const unhideRes = await callPatch({ hidden: false });
+      expect(unhideRes.status).toBe(200);
+      const unhideBody = (await unhideRes.json()) as {
+        question: { hidden?: boolean; answer: string; userNote?: string; answerStatus?: string };
+      };
+      expect(unhideBody.question.hidden).not.toBe(true);
+      expect(unhideBody.question.answer).toBe(target.answer);
+      expect(unhideBody.question.userNote).toBe('API隐藏测试既有笔记XYZ');
+      expect(unhideBody.question.answerStatus).toBe(target.answerStatus);
+
+      const afterUnhideView = await getQuestionsView();
+      expect(afterUnhideView.hiddenCount).toBe(0);
+      expect(afterUnhideView.questions).toHaveLength(totalN);
+
+      expect((await callPatch({ hidden: true })).status).toBe(200);
+      expect((await getQuestionsView()).hiddenCount).toBe(1);
+      const delReset = await deleteQuestionOverride(
+        new Request(`http://localhost/api/courses/${cid}/questions/${target.id}`, {
+          method: 'DELETE',
+        }),
+        targetCtx,
+      );
+      expect(delReset.status).toBe(200);
+      const delBody = (await delReset.json()) as {
+        restored: boolean;
+        question: { hidden?: boolean };
+      };
+      expect(delBody.restored).toBe(true);
+      expect(delBody.question.hidden).not.toBe(true);
+      const finalView = await getQuestionsView();
+      expect(finalView.hiddenCount).toBe(0);
+      expect(finalView.questions).toHaveLength(totalN);
+    } finally {
+      if (outerPrevReadonly === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
+      else process.env.COURSE_NOTES_READONLY_DEMO = outerPrevReadonly;
+      await putConfig(
+        new Request('http://localhost/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ llm: null, vlm: null }),
+        }),
+      );
+      if (cid) await svc.deleteCourse(cid).catch(() => undefined);
+    }
+  });
 });

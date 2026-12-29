@@ -18,7 +18,7 @@ const ROOT_PKG_VERSION = (
 
 let server: IsolatedServerHandle;
 
-test.describe('TraceNote v0.6.1 Local Mode E2E Regression', () => {
+test.describe('TraceNote v0.6.2 Local Mode E2E Regression', () => {
   test.beforeAll(async () => {
     server = await startIsolatedWebServer({
       preferredPort: 3100,
@@ -278,6 +278,42 @@ test.describe('TraceNote v0.6.1 Local Mode E2E Regression', () => {
     await expect(reloadedFirst.getByTestId('quiz-user-note-display')).toContainText('考前速记');
     await expect(page.locator('.katex-error')).toHaveCount(0);
 
+    // v0.6.2 soft-hide -> disappears & hidden capsule count -> view hidden & restore -> undo flow
+    const targetDomId = await reloadedFirst.getAttribute('id');
+    expect(targetDomId).toBeTruthy();
+    const stableTarget = page.locator(`#${targetDomId}`);
+    const visibleBeforeHide = await page.getByTestId('quiz-question-card').count();
+    expect(visibleBeforeHide).toBeGreaterThan(0);
+
+    await stableTarget.getByTestId('hide-question-btn').click();
+    await expect(stableTarget).toHaveCount(0);
+    await expect(page.getByTestId('quiz-question-card')).toHaveCount(visibleBeforeHide - 1);
+
+    const toggleHiddenBtn = page.getByTestId('toggle-hidden-questions-btn');
+    await expect(toggleHiddenBtn).toBeVisible();
+    await expect(toggleHiddenBtn).toContainText('已隐藏');
+    await expect(toggleHiddenBtn).toContainText('1');
+
+    await toggleHiddenBtn.click();
+    await expect(page.getByTestId('hidden-questions-panel')).toBeVisible();
+    await expect(page.getByTestId('hidden-question-item')).toHaveCount(1);
+
+    await page.getByTestId('unhide-question-btn').first().click();
+    await expect(page.getByTestId('hidden-questions-panel')).toHaveCount(0);
+    await expect(stableTarget).toHaveCount(1);
+    await expect(page.getByTestId('quiz-question-card')).toHaveCount(visibleBeforeHide);
+    await expect(toggleHiddenBtn).toHaveCount(0);
+
+    // Undo banner restores a freshly hidden question back to the active list
+    await stableTarget.getByTestId('hide-question-btn').click();
+    await expect(stableTarget).toHaveCount(0);
+    await expect(page.getByTestId('hide-question-notice')).toBeVisible();
+    await page.getByTestId('undo-hide-question-btn').click();
+    await expect(stableTarget).toHaveCount(1);
+    await expect(page.getByTestId('quiz-question-card')).toHaveCount(visibleBeforeHide);
+    await expect(page.getByTestId('toggle-hidden-questions-btn')).toHaveCount(0);
+    await expect(page.getByTestId('hide-question-notice')).toHaveCount(0);
+
     errors.assertNoErrors();
   });
 
@@ -318,7 +354,7 @@ test.describe('TraceNote v0.6.1 Local Mode E2E Regression', () => {
     errors.assertNoErrors();
   });
 
-  test('e) Settings v0.6.1 & Check Update button + Export Share Bundle modal privacy defaults', async ({
+  test('e) Settings v0.6.2 & Check Update button + Export Share Bundle modal privacy defaults', async ({
     page,
   }) => {
     const errors = attachErrorGuard(page);
@@ -328,7 +364,7 @@ test.describe('TraceNote v0.6.1 Local Mode E2E Regression', () => {
     const versionSection = page.getByTestId('version-update-section');
     await expect(versionSection).toBeVisible();
     await expect(versionSection).toContainText(`v${ROOT_PKG_VERSION}`);
-    await expect(versionSection).toContainText('v0.6.1');
+    await expect(versionSection).toContainText('v0.6.2');
     await expect(page.getByTestId('fetch-llm-models-btn')).toBeVisible();
     const checkUpdateBtn = page.getByTestId('check-update-btn');
     await expect(checkUpdateBtn).toBeVisible();

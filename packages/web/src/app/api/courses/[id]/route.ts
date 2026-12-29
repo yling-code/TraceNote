@@ -55,12 +55,19 @@ export async function GET(req: Request, ctx: Ctx): Promise<NextResponse> {
     if (view === 'questions') {
       const chapterId = sp.get('chapterId')?.trim() || undefined;
       const parentTitle = sp.get('parentTitle')?.trim() || undefined;
-      const [questions, masteryRes] = await Promise.all([
-        svc.getCourseQuestions(id, { chapterId, parentTitle }),
+      const includeHiddenRaw = sp.get('includeHidden')?.trim().toLowerCase() ?? '';
+      const includeHidden = includeHiddenRaw === '1' || includeHiddenRaw === 'true';
+      const [questions, baselineQuestions, masteryRes] = await Promise.all([
+        svc.getCourseQuestions(id, { chapterId, parentTitle, includeHidden }),
+        svc.getCourseQuestions(id, { chapterId, parentTitle, includeHidden: !includeHidden }),
         svc.getCourseMastery(id, { chapterId, parentTitle }),
       ]);
+      const hiddenCount = includeHidden
+        ? questions.length - baselineQuestions.length
+        : baselineQuestions.length - questions.length;
       return NextResponse.json({
         questions,
+        hiddenCount,
         mastery: masteryRes.items,
         summary: masteryRes.summary,
         dueSummary: masteryRes.dueSummary,

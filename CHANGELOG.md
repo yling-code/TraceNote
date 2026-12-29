@@ -2,6 +2,23 @@
 
 本文件记录 **溯记 · TraceNote** 每个发布版本的核心新增功能与体验修复；GitHub Releases 发版流程会自动截取对应版本的更新说明并展示在发布页顶部。
 
+## v0.6.2
+
+### 从源头根治「目录 / 前言 / 版权页被切章并编造水题」
+- **切章层源头拦截（`chapterer.ts`）**：
+  - 新增导出高精确辅助函数 `isNonContentMetaBookmarkTitle`：忽略空白与标点后精确匹配明确的封面/封底/书名页/扉页/版权/内容简介/内容提要/编委会/前言/序言/致谢/后记/目录/参考文献/索引及常见英文元信息书签，**严格不匹配** `绪论`、`引言`、`导论`、`概论`、`概述`、`第X章 ...`、`Chapter 1 ...`、`Introduction`、`Overview` 等学科正文章节；
+  - 新增导出 `isLikelyFrontMatterPages`：识别首个书签之前的封面/版权/出版社/ISBN/内容简介/前言/目录关键词与点线目录行、纯扫描封面或极少非公式短文本，同时避开含 LaTeX 公式推导或高密度定理定义正文的实质内容；
+  - 书签切章先在原始相邻书签上计算页区间再剔除元信息书签章节——被跳过的书签页既不单独成章，也绝不并入前一章范围；书前页判定为前衬页时直接跳过，不再生成 `课程导言与目录概览` 且不把第一章起始页倒推回 p.1；仅当书前页确有实质正文（无公式/前衬特征且 ≥400 字）时才保留前置章；若全部为元信息书签导致 0 章则兜底保留避免空课报错。保持既有 `CURRENT_CHAPTERIZER_VERSION` 与 v0.1/v0.2 旧课冻结兼容。
+- **出题 Prompt 防废题铁律与非空契约校准（`chapter-generator.ts` / `agent-bridge.ts`）**：
+  - `LECTURE_CHAPTER_SYSTEM_PROMPT` 与 `buildLectureChapterUserPrompt` 同步加入明确禁令：严禁围绕图书目录、章节编排（如“第几章讲什么”）、前言/序言、内容简介、作者/出版社/版次/页码/ISBN 等元信息出题；若本章文本仅含目录、导言说明、参考文献等无实质学科知识点内容，允许且必须返回 `questions: []`，绝不为凑题量编造水题（`summary.overview` 客观说明部分性质即可）；
+  - 桥接讲义非空契约 `validateStrictLectureContract` 在 `summary.overview` 为有效概述（≥10 字）时放行模型按规矩返回的 `questions: []`，同时继续拦截可读正文下的完全空壳笔记；API 直连生成路径 Schema 原生支持空 `questions` 且不触发重试失败。
+- **刷题页一键「隐藏 / 恢复废题」全链路联动（Core 统一收口）**：
+  - `BaseQuestionSchema` 与 `QuestionOverrideEntrySchema` 新增可选 `hidden?: boolean`（100% 向后兼容旧数据），通过既有 `question-overrides.json` 覆盖层软隐藏、不改动题目产物本体；`applyQuestionOverride` 合并 `hidden`；
+  - `CourseNotesService.getCourseQuestions` 默认过滤 `hidden === true`（`includeHidden: true` 显式找回），刷题列表、模考组卷、3D 闪卡与 Anki 导出、全局搜索、薄弱章与课程学习统计、掌握度汇总、Markdown 导出及课程题数自动 100% 联动剔除；生成「再来一组」与变式的内部题干去重池仍纳入全部题目（含隐藏），防止刚隐藏的废题被重复生成；
+  - `PATCH /api/courses/[id]/questions/[questionId]` 支持 `{ hidden: true | false }`（非布尔值返回 400）：仅切换 `hidden` 时完整保留原题 `answer / explanation / answerStatus / userNote / userImageIds / stemImageIds`，绝不把官方答案标为用户手改；`mutateQuestionOverrides` 新增锁内 `afterCommit` 钩子，在 `question-overrides` 写队列与文件锁持有期间、覆盖层落盘后同步刷新 `anki-cards.json` 与 CSV/课程计数并调用 `invalidateAnalyticsCaches` 与 `invalidateSearchIndexCache`（与正在运行的构建课程锁无互斥冲突）；`DELETE` 重置覆盖后 `hidden` 自动恢复未隐藏并同步刷新；
+  - `GET /api/courses/[id]?view=questions` 新增准确 `hiddenCount`，支持 `?view=questions&includeHidden=1` 一并返回隐藏题供管理恢复；写接口继续走既有 `guardMutationRequest`（`COURSE_NOTES_READONLY_DEMO=1` 返回 403 `READONLY_DEMO`）；
+  - 前端刷题卡片头部新增克制「隐藏」按钮（`hide-question-btn`，非只读且非内置只读课可见）：点击立即从当前列表移除并显示带一键「撤销」的轻提示；筛选栏末尾显示「已隐藏 N 题」胶囊按钮（`toggle-hidden-questions-btn`），点击展开查看已隐藏题目并点「恢复显示」（`{ hidden: false }`）随时还原；全部复用既有样式类与亮/暗主题 token，不破坏 1280px 布局。
+
 ## v0.6.1
 
 ### 新增：设置页一键「获取模型列表」

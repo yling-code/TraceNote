@@ -199,6 +199,7 @@ export function applyQuestionOverride(
       answerInferred: mergedAnswerInferred,
       answer: mergedAnswer,
     });
+  const mergedHidden = ov.hidden !== undefined ? ov.hidden : q.hidden;
   return {
     ...q,
     answer: mergedAnswer,
@@ -211,6 +212,7 @@ export function applyQuestionOverride(
     userNote: ov.userNote !== undefined ? ov.userNote : q.userNote,
     userImageIds: ov.userImageIds !== undefined ? ov.userImageIds : q.userImageIds,
     stemImageIds: ov.stemImageIds !== undefined ? ov.stemImageIds : q.stemImageIds,
+    ...(mergedHidden !== undefined ? { hidden: mergedHidden } : {}),
   };
 }
 
@@ -982,6 +984,7 @@ export class FSStore {
   async mutateQuestionOverrides<T>(
     cid: string,
     fn: (overrides: Record<string, QuestionOverrideEntry>) => Promise<T> | T,
+    opts?: { afterCommit?: () => Promise<void> },
   ): Promise<T> {
     const targetPath = this.questionOverridesPath(cid);
     const lockPath = `${targetPath}.lock`;
@@ -997,6 +1000,8 @@ export class FSStore {
           overrides: copy,
         });
         await writeJsonAtomic(targetPath, art);
+        // Runs while still holding the overrides write queue + file lock (after the new overrides are durable on disk).
+        if (opts?.afterCommit) await opts.afterCommit();
         return result;
       }),
     );

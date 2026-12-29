@@ -31,6 +31,100 @@ const sumRawChars = (segs: Segment[]) =>
 const sumChars = (segs: Segment[]) =>
   segs.reduce((a, s) => a + s.text.replace(/\s+/g, '').length, 0);
 
+const NON_CONTENT_META_BOOKMARK_TITLES = new Set(
+  [
+    '封面',
+    '封底',
+    '书名页',
+    '扉页',
+    '版权页',
+    '版权声明',
+    '内容简介',
+    '内容提要',
+    '编委会',
+    '编者的话',
+    '前言',
+    '再版前言',
+    '修订说明',
+    '序',
+    '序言',
+    '自序',
+    '译者序',
+    '致谢',
+    '后记',
+    '目录',
+    '总目录',
+    '参考文献',
+    '主要参考文献',
+    '参考书目',
+    '索引',
+    '名词索引',
+    'Cover',
+    'Title Page',
+    'Copyright',
+    'Preface',
+    'Foreword',
+    'Table of Contents',
+    'Contents',
+    'References',
+    'Bibliography',
+    'Acknowledgments',
+    'Index',
+  ].map((s) => s.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')),
+);
+
+/** High-precision exact meta-bookmark matcher (ignores whitespace/punctuation, never matches 绪论/引言/Introduction). */
+export function isNonContentMetaBookmarkTitle(title: string): boolean {
+  if (typeof title !== 'string' || !title.trim()) return false;
+  const compact = title
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '');
+  return compact.length > 0 && NON_CONTENT_META_BOOKMARK_TITLES.has(compact);
+}
+
+const FRONT_META_KEYWORD_RE =
+  /目录|内容简介|内容提要|前言|序言|自序|译者序|版权|isbn|出版社|编著|preface|contents|copyright/gi;
+const MATH_DERIVATION_RE =
+  /\$\$[\s\S]+?\$\$|\$[^$\n]+\$|\\(?:frac|dfrac|tfrac|sum|int|lim|sqrt|prod|begin)\b|(?:定理|公式)\s*\d+|证明\s*[:：]/i;
+const BODY_KNOWLEDGE_RE = /定理|定义|引理|推论|性质|证明|公式|推导/g;
+
+/** Determine whether pre-bookmark pages (cover/copyright/abstract/TOC/preface) should be skipped rather than turned into a chapter. */
+export function isLikelyFrontMatterPages(pages: Segment[]): boolean {
+  if (!pages.length) return false;
+  const rawTexts = pages.map((s) => rawSegText(s).trim());
+  const joined = rawTexts.join('\n');
+  const compactChars = joined.replace(/\s+/g, '').length;
+  if (compactChars === 0) return true;
+
+  const metaHits = (joined.match(FRONT_META_KEYWORD_RE) ?? []).length;
+  const knowledgeHits = (joined.match(BODY_KNOWLEDGE_RE) ?? []).length;
+  const tocLines = rawTexts.reduce(
+    (sum, t) =>
+      sum +
+      t
+        .split('\n')
+        .filter((l) => /[.．…]{2,}\s*\d+\s*$/.test(l) || /^\s*\S.{0,28}\s{2,}\d{1,4}\s*$/.test(l))
+        .length,
+    0,
+  );
+  const hasMathDerivation = MATH_DERIVATION_RE.test(joined);
+
+  // Explicit math derivations or dense theorem/definition exposition -> real body content, never front matter
+  if (hasMathDerivation && compactChars >= 150) return false;
+  if (knowledgeHits >= 3 && compactChars >= 400 && tocLines < 3) return false;
+
+  // Explicit cover/TOC/copyright/preface/abstract markers or dotted TOC leader lines
+  if (metaHits > 0 || tocLines >= 3) return true;
+
+  // Scanned cover pages or very short non-formula text before the first bookmark
+  if (pages.every((p) => p.pageKind === 'scanned') && compactChars < 400) return true;
+  if (compactChars < 400) return true;
+
+  // Long continuous prose (>= 400 chars) with no meta markers or formulas -> substantive body fragment
+  return false;
+}
+
 function dedupByPage(items: PdfOutlineItem[]): PdfOutlineItem[] {
   const out: PdfOutlineItem[] = [];
   for (const it of [...items].sort((a, b) => a.page - b.page)) {
@@ -280,19 +374,29 @@ function chapterizePdf(
 
   // If PDF wraps the entire book in a single level:0 root bookmark, fall back to level:1 chapters
   const useLevel1 = rawTops.length === 1 && level1.length >= 2;
-  const tops = useLevel1 ? level1 : rawTops;
+  const candidateTops = useLevel1 ? level1 : rawTops;
   const rootParentTitle = useLevel1 ? rawTops[0]!.title : undefined;
 
   let drafts: DraftPdfChapter[] = [];
-  if (tops.length >= 1) {
-    if (tops[0]!.page > 1) {
+  if (candidateTops.length >= 1) {
+    // Compute page ranges on ORIGINAL adjacent bookmarks BEFORE dropping meta bookmarks so skipped pages never merge into neighbors.
+    const candidateRanges = candidateTops.map((t, i) => ({
+      item: t,
+      pageStart: t.page,
+      pageEnd: i + 1 < candidateTops.length ? candidateTops[i + 1]!.page - 1 : pageCount,
+    }));
+    const nonMetaRanges = candidateRanges.filter(
+      (r) => !isNonContentMetaBookmarkTitle(r.item.title),
+    );
+    const ranges = nonMetaRanges.length > 0 ? nonMetaRanges : candidateRanges;
+
+    if (ranges[0]!.pageStart > 1) {
+      const frontPages = Array.from({ length: ranges[0]!.pageStart - 1 }, (_, k) =>
+        pageMap.get(k + 1),
+      ).filter((s): s is Segment => Boolean(s));
       let chars = 0;
-      let hasScan = false;
-      for (let p = 1; p < tops[0]!.page; p++) {
-        chars += rawSegText(pageMap.get(p)).replace(/\s+/g, '').length;
-        if (pageMap.get(p)?.pageKind === 'scanned') hasScan = true;
-      }
-      if (chars >= 400 || hasScan) {
+      for (const s of frontPages) chars += rawSegText(s).replace(/\s+/g, '').length;
+      if (!isLikelyFrontMatterPages(frontPages) && chars >= 400) {
         drafts.push({
           sourceId: source.id,
           title: '课程导言与目录概览',
@@ -301,24 +405,22 @@ function chapterizePdf(
           kind: 'lecture',
           origin: 'pdf_outline',
           pageStart: 1,
-          pageEnd: tops[0]!.page - 1,
+          pageEnd: ranges[0]!.pageStart - 1,
         });
-      } else {
-        tops[0] = { ...tops[0]!, page: 1 };
       }
+      // Otherwise skip front matter completely and NEVER rewind first chapter start page to p.1
     }
-    for (let i = 0; i < tops.length; i++) {
-      const end = i + 1 < tops.length ? tops[i + 1]!.page - 1 : pageCount;
-      if (tops[i]!.page <= end) {
+    for (const r of ranges) {
+      if (r.pageStart <= r.pageEnd) {
         drafts.push({
           sourceId: source.id,
-          title: tops[i]!.title,
+          title: r.item.title,
           parentTitle: rootParentTitle,
           level: useLevel1 ? 1 : 0,
           kind: 'lecture',
           origin: 'pdf_outline',
-          pageStart: tops[i]!.page,
-          pageEnd: end,
+          pageStart: r.pageStart,
+          pageEnd: r.pageEnd,
         });
       }
     }

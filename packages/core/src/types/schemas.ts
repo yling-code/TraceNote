@@ -435,6 +435,7 @@ const BaseQuestionSchema = z
     userNote: z.string().optional(),
     userImageIds: z.array(z.string()).optional(),
     stemImageIds: z.array(z.string()).optional(),
+    hidden: z.boolean().optional(),
     solvedBy: QuestionSolvedBySchema.optional(),
     type: QuestionTypeSchema,
     difficulty: DifficultyLevelSchema,
@@ -474,6 +475,7 @@ export const QuestionOverrideEntrySchema = z.object({
   userNote: z.string().optional(),
   userImageIds: z.array(z.string()).optional(),
   stemImageIds: z.array(z.string()).optional(),
+  hidden: z.boolean().optional(),
   updatedAt: z.string(),
 });
 

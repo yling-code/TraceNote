@@ -9,15 +9,24 @@ import {
   ReadOnlyCourseError,
   ReadOnlyDemoError,
   ValidationError,
+  buildChapterRefContext,
+  buildLectureChapterUserPrompt,
   buildSyntheticPdf,
+  chapterizeCourse,
   computeQuestionDedupeHash,
   fetchProviderModels,
+  generateChapterArtifacts,
   generateQuestionVariantsWithLLM,
+  isLikelyFrontMatterPages,
+  isNonContentMetaBookmarkTitle,
+  LECTURE_CHAPTER_SYSTEM_PROMPT,
   materializeQuestionVariants,
   openZipArchive,
   parseBridgeTaskId,
   writeZipArchiveToFile,
   type LLMProvider,
+  type Segment,
+  type Source,
 } from '../src/index.js';
 import {
   AppConfigSchema,
@@ -2696,5 +2705,525 @@ describe('v0.6.1 patch regressions — model list fetch, legacy activity backfil
     expect(msg).toContain('重复或同义复述 0 题');
     expect(msg).toContain('题型/格式不符 4 题');
     expect(msg).not.toContain('共过滤 0 题');
+  });
+});
+
+describe('v0.6.2 front/back matter chaptering, anti-filler prompts & hidden question management', () => {
+  const makePdfSourceForMeta = (outline: Source['outline'], pageCount: number): Source =>
+    ({
+      id: 'src_meta_pdf',
+      courseId: 'crs_meta_ch',
+      kind: 'pdf',
+      name: 'meta-book.pdf',
+      order: 1,
+      relativePath: 'raw/meta-book.pdf',
+      byteSize: 1000,
+      sha256: 'meta-sha',
+      mimeType: 'application/pdf',
+      pageCount,
+      pages: [],
+      outline: outline ?? [],
+      charCount: pageCount * 100,
+      contentMode: 'lecture',
+      createdAt: new Date().toISOString(),
+      warnings: [],
+    }) as unknown as Source;
+
+  const makePageSeg = (page: number, text: string, pageKind?: Segment['pageKind']): Segment => ({
+    id: `seg_meta_p${page}`,
+    sourceId: 'src_meta_pdf',
+    kind: 'pdf_page',
+    index: page - 1,
+    page,
+    text,
+    ...(pageKind ? { pageKind } : {}),
+  });
+
+  it('isNonContentMetaBookmarkTitle matches exact meta titles only and never 绪论/引言/导论/Introduction; chapterer skips meta bookmarks & front matter cleanly', () => {
+    const mustMatch = [
+      '封面',
+      '封底',
+      '书名页',
+      '扉页',
+      '版权页',
+      '版权声明',
+      '内容简介',
+      '内容提要',
+      '编委会',
+      '编者的话',
+      '前言',
+      '再版前言',
+      '修订说明',
+      '序',
+      '序言',
+      '自序',
+      '译者序',
+      '致谢',
+      '后记',
+      '目录',
+      '总目录',
+      '参考文献',
+      '主要参考文献',
+      '参考书目',
+      '索引',
+      '名词索引',
+      'Cover',
+      'Title Page',
+      'Copyright',
+      'Preface',
+      'Foreword',
+      'Table of Contents',
+      'Contents',
+      'References',
+      'Bibliography',
+      'Acknowledgments',
+      'Index',
+    ];
+    for (const t of mustMatch) {
+      expect(isNonContentMetaBookmarkTitle(t), `should match meta bookmark: ${t}`).toBe(true);
+    }
+    expect(isNonContentMetaBookmarkTitle('  序  言  ')).toBe(true);
+    expect(isNonContentMetaBookmarkTitle('【目 录】')).toBe(true);
+
+    const mustNotMatch = [
+      '绪论',
+      '引言',
+      '导论',
+      '概论',
+      '概述',
+      '第一章 绪论',
+      '第1章 绪论',
+      '第 2 章 引言与极限',
+      'Chapter 1 Introduction',
+      'Chapter 3 Preface to Limits',
+      'Introduction',
+      'Overview',
+      '前言与正文的关系',
+    ];
+    for (const t of mustNotMatch) {
+      expect(isNonContentMetaBookmarkTitle(t), `must NOT match real body chapter: ${t}`).toBe(
+        false,
+      );
+    }
+
+    const frontSegs = [
+      makePageSeg(1, '大学高等数学教程 封面'),
+      makePageSeg(2, '版权页 ISBN 978-7-04-123456-7 高等教育出版社 编著 版权所有'),
+      makePageSeg(3, '内容简介 本书介绍微积分基础，内容提要如下。'),
+      makePageSeg(4, '目 录\n第一章 绪论 ........ 5\n第二章 极限与连续 ........ 11'),
+    ];
+    expect(isLikelyFrontMatterPages(frontSegs)).toBe(true);
+
+    const allSegs = [
+      ...frontSegs,
+      makePageSeg(5, '第一章 绪论 集合与映射的基本概念，函数的定义域与值域。'),
+      makePageSeg(6, '实数集的基本性质与邻域概念。'),
+      makePageSeg(7, '映射的复合与反函数存在条件。'),
+      makePageSeg(8, 'Bibliography and references metadata only page 8'),
+      makePageSeg(9, '参考文献条目列表 page 9'),
+      makePageSeg(10, '参考文献条目列表 page 10'),
+      makePageSeg(11, '第二章 极限与连续 数列极限的精确定义与性质。'),
+      makePageSeg(12, '函数极限的夹逼准则与两个重要极限。'),
+    ];
+    const outline = [
+      { title: '第一章 绪论', page: 5, level: 0 },
+      { title: '参考文献', page: 8, level: 0 },
+      { title: '第二章 极限与连续', page: 11, level: 0 },
+    ] as Source['outline'];
+
+    const chapters = chapterizeCourse({
+      courseId: 'crs_meta_ch',
+      sources: [makePdfSourceForMeta(outline, 12)],
+      segmentsBySource: new Map([['src_meta_pdf', allSegs]]),
+      scanWarnings: [],
+      allowExerciseSplit: false,
+    });
+
+    expect(chapters.map((c) => c.title)).toEqual(['第一章 绪论', '第二章 极限与连续']);
+    expect(chapters[0]).toMatchObject({ pageStart: 5, pageEnd: 7 });
+    expect(chapters[1]).toMatchObject({ pageStart: 11, pageEnd: 12 });
+    expect(chapters.some((c) => c.title.includes('课程导言与目录概览'))).toBe(false);
+    expect(chapters.some((c) => c.title.includes('参考文献'))).toBe(false);
+    // Skipped meta bookmark pages 8..10 and front pages 1..4 belong to NO chapter (never merged into neighbors or rewound to p.1)
+    for (const c of chapters) {
+      expect(c.pageEnd < 8 || c.pageStart > 10).toBe(true);
+      expect(c.pageStart).toBeGreaterThanOrEqual(5);
+    }
+
+    // Substantive math body pages before first bookmark (>=400 chars) must be kept, NOT skipped as front matter
+    const mathFrontPages = [
+      makePageSeg(
+        1,
+        Array.from(
+          { length: 30 },
+          (_, i) =>
+            String.raw`定义 ${i + 1}：若函数 $f(x)=\frac{x^2-1}{x-1}$ 在区间上连续，则极限定理与导数公式推导成立。`,
+        ).join('\n'),
+      ),
+    ];
+    expect(isLikelyFrontMatterPages(mathFrontPages)).toBe(false);
+    const mathFrontChapters = chapterizeCourse({
+      courseId: 'crs_meta_ch',
+      sources: [
+        makePdfSourceForMeta(
+          [{ title: '第二章 后续正文', page: 2, level: 0 }] as Source['outline'],
+          3,
+        ),
+      ],
+      segmentsBySource: new Map([
+        [
+          'src_meta_pdf',
+          [
+            ...mathFrontPages,
+            makePageSeg(2, '第二章 正文极限与连续性质，定义定理充分。'.repeat(10)),
+            makePageSeg(3, '后续小节内容继续展开。'.repeat(20)),
+          ],
+        ],
+      ]),
+      scanWarnings: [],
+      allowExerciseSplit: false,
+    });
+    expect(mathFrontChapters[0]?.title).toBe('课程导言与目录概览');
+    expect(mathFrontChapters[0]).toMatchObject({ pageStart: 1, pageEnd: 1 });
+
+    // Meta bookmarks at p.1..p.3 themselves are also skipped and chapter 1 starts at p.5
+    const metaBookmarkFirst = chapterizeCourse({
+      courseId: 'crs_meta_ch',
+      sources: [
+        makePdfSourceForMeta(
+          [
+            { title: '封面', page: 1, level: 0 },
+            { title: '目录', page: 2, level: 0 },
+            { title: '前言', page: 3, level: 0 },
+            { title: '第一章 绪论', page: 5, level: 0 },
+          ] as Source['outline'],
+          12,
+        ),
+      ],
+      segmentsBySource: new Map([['src_meta_pdf', allSegs]]),
+      scanWarnings: [],
+      allowExerciseSplit: false,
+    });
+    expect(metaBookmarkFirst).toHaveLength(1);
+    expect(metaBookmarkFirst[0]).toMatchObject({
+      title: '第一章 绪论',
+      pageStart: 5,
+      pageEnd: 12,
+    });
+
+    // All-meta bookmarks fallback never yields an empty course
+    const allMetaFallback = chapterizeCourse({
+      courseId: 'crs_meta_ch',
+      sources: [
+        makePdfSourceForMeta(
+          [
+            { title: '封面', page: 1, level: 0 },
+            { title: '目录', page: 2, level: 0 },
+          ] as Source['outline'],
+          3,
+        ),
+      ],
+      segmentsBySource: new Map([['src_meta_pdf', allSegs]]),
+      scanWarnings: [],
+      allowExerciseSplit: false,
+    });
+    expect(allMetaFallback.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('prompt bans meta filler questions and allows honest questions: [] in API and bridge while rejecting empty shell notes', async () => {
+    expect(LECTURE_CHAPTER_SYSTEM_PROMPT).toContain('严禁围绕图书目录');
+    expect(LECTURE_CHAPTER_SYSTEM_PROMPT).toContain('前言/序言');
+    expect(LECTURE_CHAPTER_SYSTEM_PROMPT).toContain('questions: []');
+    expect(LECTURE_CHAPTER_SYSTEM_PROMPT).toContain('绝不为了凑题量编造水题');
+
+    const seg: Segment = makePageSeg(1, '目录 第一章 极限 1 第二章 导数 20');
+    const pdfSrc = makePdfSourceForMeta(
+      [{ title: '目录', page: 1, level: 0 }] as Source['outline'],
+      1,
+    );
+    const ch: Chapter = {
+      ...makeTestChapters()[0]!,
+      id: 'ch_meta_only',
+      title: '目录',
+      pdfSourceId: pdfSrc.id,
+      pdfSegmentIds: [seg.id],
+      pageStart: 1,
+      pageEnd: 1,
+    };
+    const ctx = buildChapterRefContext({
+      chapter: ch,
+      modality: 'pdf',
+      pureTextMode: true,
+      sources: [pdfSrc],
+      segmentMap: new Map([[seg.id, seg]]),
+    });
+    const userPrompt = buildLectureChapterUserPrompt(ctx, { min: 3, max: 5 }, 500);
+    expect(userPrompt).toContain('严禁围绕图书目录');
+    expect(userPrompt).toContain('questions: []');
+    expect(userPrompt).toContain('绝不为了凑题量编造水题');
+
+    const honestEmptyChapterJson = JSON.stringify({
+      summary: {
+        overview: '本部分仅为图书目录与章节编排说明，不包含需要命题的实质学科知识点。',
+        keyTakeaways: [],
+        examFocus: [],
+      },
+      formulas: [],
+      full: { concepts: [], derivations: [], examples: [], pitfalls: [] },
+      supplements: [],
+      questions: [],
+    });
+    const completeJsonMock = vi.fn(async () => ({
+      content: honestEmptyChapterJson,
+      model: 'fake-lecture-empty-q',
+      finishReason: 'stop',
+      inputTokens: 100,
+      outputTokens: 80,
+      estimatedCost: 0,
+      currency: 'CNY' as const,
+    }));
+    const fakeLLM = { completeJson: completeJsonMock } as unknown as LLMProvider;
+    const apiOut = await generateChapterArtifacts({
+      courseId: 'crs_meta_ch',
+      chapter: ch,
+      modality: 'pdf',
+      pureTextMode: true,
+      sources: [pdfSrc],
+      segmentMap: new Map([[seg.id, seg]]),
+      llm: fakeLLM,
+      jsonMode: 'json_object',
+      maxOutputTokens: 4000,
+      inputHash: 'hash_meta_prompt_test',
+    });
+    expect(completeJsonMock).toHaveBeenCalledTimes(1);
+    expect(apiOut.questionsArtifact.questions).toHaveLength(0);
+    expect(apiOut.notes.summary.overview).toContain('目录');
+
+    // Bridge strict lecture contract: valid overview + questions: [] accepted; empty shell rejected
+    const dir = await makeTmpDir();
+    const svc = new CourseNotesService({ dataDir: path.join(dir, 'data') });
+    try {
+      const pdfBuf = buildSyntheticPdf({
+        bookmarks: [{ title: '第一章 目录式导言页', page: 1, level: 0 }],
+        pages: [
+          {
+            lines: [
+              { text: '第一章 目录式导言页', size: 16, bold: true },
+              { text: '本页列出教材章节结构说明，具体内容见后续章节。'.repeat(20), size: 11 },
+            ],
+          },
+        ],
+      });
+      const course = await svc.createCourse({
+        title: 'v0.6.2 桥接空题契约测试课',
+        files: [{ name: 'meta-bridge.pdf', kind: 'pdf', buffer: pdfBuf }],
+      });
+      await svc.ingestCourse(course.id);
+      await svc.startBuildJob(course.id, { mode: 'full', useMock: true, awaitCompletion: true });
+
+      const tasks = await svc.listBridgeTasks(course.id, {
+        kinds: ['lecture_chapter'],
+        includeCompleted: true,
+      });
+      const lectureTask = tasks.tasks.find(
+        (t) => t.chapterId === 'ch_01' && !/:p\d+\/\d+$/.test(t.taskId),
+      );
+      expect(lectureTask).toBeTruthy();
+      const exported = await svc.exportBridgeTask(course.id, lectureTask!.taskId);
+      const okImport = await svc.importBridgeResult(course.id, exported.taskId, {
+        rawText: honestEmptyChapterJson,
+        expectedSnapshotHash: exported.snapshotHash,
+      });
+      expect(okImport.kind).toBe('lecture_chapter');
+      expect((await svc.getCourseQuestions(course.id, { chapterId: 'ch_01' })).length).toBe(0);
+
+      const shellPayload = JSON.stringify({
+        summary: { overview: '略', keyTakeaways: [], examFocus: [] },
+        formulas: [],
+        full: { concepts: [], derivations: [], examples: [], pitfalls: [] },
+        supplements: [],
+        questions: [],
+      });
+      const exported2 = await svc.exportBridgeTask(course.id, exported.taskId);
+      const err = await svc
+        .importBridgeResult(course.id, exported2.taskId, {
+          rawText: shellPayload,
+          expectedSnapshotHash: exported2.snapshotHash,
+        })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ValidationError);
+      expect((err as Error).message).toContain('空壳');
+    } finally {
+      await svc.saveConfig({ llm: null, vlm: null });
+    }
+  });
+
+  it('hidden questions are excluded across quiz pool, exam generator, Anki cards, search, weak-chapter stats & mastery and fully restored without data loss', async () => {
+    const dir = await makeTmpDir();
+    const svc = new CourseNotesService({ dataDir: path.join(dir, 'data') });
+    const uniqueToken = '废题隐藏专属密令XZW0629';
+    try {
+      const pdfBuf = buildSyntheticPdf({
+        bookmarks: [{ title: '第二章 课后习题', page: 1, level: 0 }],
+        pages: [
+          {
+            lines: [
+              { text: '第二章 课后习题 导数与极限基础训练', size: 16, bold: true },
+              { text: '习题1 计算函数 y=x^2 的导数并说明几何意义。', size: 11 },
+              { text: '答：2x', size: 11 },
+              { text: '习题2 计算函数 y=x^3 的导数并说明单调区间。', size: 11 },
+              { text: '答：3x^2', size: 11 },
+              { text: '习题3 计算函数 y=sin(x) 的导数。', size: 11 },
+              { text: '答：cos(x)', size: 11 },
+              { text: '习题4 计算函数 y=e^x 的导数。', size: 11 },
+              { text: '答：e^x', size: 11 },
+            ],
+          },
+        ],
+      });
+      const course = await svc.createCourse({
+        title: 'v0.6.2 隐藏废题全链路测试课',
+        files: [{ name: 'hide-test.pdf', kind: 'pdf', buffer: pdfBuf }],
+      });
+      await svc.ingestCourse(course.id);
+      await svc.startBuildJob(course.id, { mode: 'full', useMock: true, awaitCompletion: true });
+
+      const initialQs = await svc.getCourseQuestions(course.id);
+      expect(initialQs.length).toBeGreaterThanOrEqual(3);
+      const officialCandidate =
+        initialQs.find((q) => q.answerStatus === 'official') ?? initialQs[0]!;
+      const targetId = officialCandidate.id;
+
+      // Attach userNote, official answer and a mastery state before hiding
+      const withNote = await svc.updateQuestionOverride(course.id, targetId, {
+        userNote: `${uniqueToken} 我的易错提醒：注意定义域与符号！`,
+      });
+      expect(withNote.userNote).toContain(uniqueToken);
+      const origAnswer = withNote.answer;
+      const origExplanation = withNote.explanation;
+      const origStatus = withNote.answerStatus;
+      const origUserImages = withNote.userImageIds ?? [];
+      const origStemImages = withNote.stemImageIds ?? [];
+
+      const masteryBaseline = await svc.getCourseMastery(course.id);
+      await svc.setQuestionMastery(course.id, { questionId: targetId, status: 'wrong' });
+      const masteryWithWrong = await svc.getCourseMastery(course.id);
+      expect(masteryWithWrong.items[targetId]?.status).toBe('wrong');
+
+      const beforeCount = (await svc.getCourseQuestions(course.id)).length;
+      const analyticsBefore = await svc.getCourseStudyAnalytics(course.id, {
+        nowMs: Date.parse('2026-05-10T04:00:00.000Z'),
+        timeZone: 'Asia/Shanghai',
+      });
+      const cardsBefore = await svc.getCourseAnkiCards(course.id);
+      const targetCardsBefore = cardsBefore.filter((c) => c.questionId === targetId);
+      expect(targetCardsBefore.length).toBeGreaterThan(0);
+
+      const searchBefore = await svc.searchCourse(course.id, uniqueToken);
+      expect(searchBefore.hits.some((h) => h.targetId === targetId)).toBe(true);
+
+      // Hide via override patch ONLY
+      const hiddenRes = await svc.updateQuestionOverride(course.id, targetId, { hidden: true });
+      expect(hiddenRes.hidden).toBe(true);
+      expect(hiddenRes.answer).toBe(origAnswer);
+      expect(hiddenRes.explanation).toBe(origExplanation);
+      expect(hiddenRes.answerStatus).toBe(origStatus);
+      expect(hiddenRes.userNote).toBe(withNote.userNote);
+      expect(hiddenRes.userImageIds ?? []).toEqual(origUserImages);
+      expect(hiddenRes.stemImageIds ?? []).toEqual(origStemImages);
+
+      const visibleQs = await svc.getCourseQuestions(course.id);
+      expect(visibleQs).toHaveLength(beforeCount - 1);
+      expect(visibleQs.some((q) => q.id === targetId)).toBe(false);
+      const allWithHidden = await svc.getCourseQuestions(course.id, { includeHidden: true });
+      expect(allWithHidden).toHaveLength(beforeCount);
+      expect(allWithHidden.find((q) => q.id === targetId)?.hidden).toBe(true);
+
+      // Anki runtime + persisted cards.json rebuilt without hidden question cards
+      const cardsHidden = await svc.getCourseAnkiCards(course.id);
+      expect(cardsHidden.some((c) => c.questionId === targetId)).toBe(false);
+      const persistedCardsHidden = await svc.store.loadAnkiCards(course.id);
+      expect(persistedCardsHidden.some((c) => c.questionId === targetId)).toBe(false);
+      expect(persistedCardsHidden.length).toBeLessThan(cardsBefore.length);
+
+      // Mock exam never samples hidden question across several seeds
+      for (const seed of ['hide-seed-1', 'hide-seed-2', 'hide-seed-3', 'hide-seed-4']) {
+        const paper = await svc.generateMockExam(course.id, {
+          count: Math.min(10, beforeCount),
+          seed,
+        });
+        expect(paper.questions.some((q) => q.questionId === targetId)).toBe(false);
+      }
+
+      // Global search and weak-chapter / overall analytics exclude hidden
+      const searchHidden = await svc.searchCourse(course.id, uniqueToken);
+      expect(searchHidden.hits.some((h) => h.targetId === targetId)).toBe(false);
+      expect(searchHidden.totalHits).toBe(0);
+      const analyticsHidden = await svc.getCourseStudyAnalytics(course.id, {
+        nowMs: Date.parse('2026-05-10T04:00:00.000Z'),
+        timeZone: 'Asia/Shanghai',
+      });
+      expect(analyticsHidden.overall.totalQuestions).toBe(beforeCount - 1);
+      const chBeforeDiag = analyticsBefore.chapters.find(
+        (c) => c.chapterId === officialCandidate.chapterId,
+      );
+      const chHiddenDiag = analyticsHidden.chapters.find(
+        (c) => c.chapterId === officialCandidate.chapterId,
+      );
+      expect(chHiddenDiag?.totalQuestions).toBe((chBeforeDiag?.totalQuestions ?? 1) - 1);
+
+      // Mastery summary excludes hidden while underlying mastery.jsonl record is preserved
+      const masteryHidden = await svc.getCourseMastery(course.id);
+      expect(masteryHidden.items[targetId]).toBeUndefined();
+      expect(masteryHidden.summary.total).toBe(masteryWithWrong.summary.total - 1);
+      expect(masteryHidden.summary.wrong).toBe(masteryWithWrong.summary.wrong - 1);
+      expect(masteryHidden.summary.unmarked).toBe(masteryWithWrong.summary.unmarked);
+      expect(masteryBaseline.summary.total).toBe(masteryHidden.summary.total + 1);
+
+      // Restore via { hidden: false } -> all surfaces back, note/official answer untouched
+      const restored = await svc.updateQuestionOverride(course.id, targetId, { hidden: false });
+      expect(restored.hidden).not.toBe(true);
+      expect(restored.answer).toBe(origAnswer);
+      expect(restored.explanation).toBe(origExplanation);
+      expect(restored.answerStatus).toBe(origStatus);
+      expect(restored.userNote).toBe(withNote.userNote);
+      expect((await svc.getCourseQuestions(course.id)).length).toBe(beforeCount);
+      expect((await svc.getCourseAnkiCards(course.id)).length).toBe(cardsBefore.length);
+      expect(
+        (await svc.store.loadAnkiCards(course.id)).some((c) => c.questionId === targetId),
+      ).toBe(true);
+      expect(
+        (await svc.searchCourse(course.id, uniqueToken)).hits.some((h) => h.targetId === targetId),
+      ).toBe(true);
+      expect(
+        (
+          await svc.getCourseStudyAnalytics(course.id, {
+            nowMs: Date.parse('2026-05-10T04:00:00.000Z'),
+            timeZone: 'Asia/Shanghai',
+          })
+        ).overall.totalQuestions,
+      ).toBe(beforeCount);
+      expect((await svc.getCourseMastery(course.id)).summary).toEqual(masteryWithWrong.summary);
+
+      // DELETE override also resets hidden and refreshes cards/caches
+      await svc.updateQuestionOverride(course.id, targetId, { hidden: true });
+      expect((await svc.getCourseQuestions(course.id)).length).toBe(beforeCount - 1);
+      const afterDeleteReset = await svc.deleteQuestionOverride(course.id, targetId);
+      expect(afterDeleteReset.hidden).not.toBe(true);
+      expect((await svc.getCourseQuestions(course.id)).length).toBe(beforeCount);
+      expect(
+        (await svc.store.loadAnkiCards(course.id)).some((c) => c.questionId === targetId),
+      ).toBe(true);
+      expect(
+        (
+          await svc.getCourseStudyAnalytics(course.id, {
+            nowMs: Date.parse('2026-05-10T04:00:00.000Z'),
+            timeZone: 'Asia/Shanghai',
+          })
+        ).overall.totalQuestions,
+      ).toBe(beforeCount);
+    } finally {
+      await svc.saveConfig({ llm: null, vlm: null });
+    }
   });
 });

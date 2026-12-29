@@ -187,10 +187,11 @@ export const LECTURE_CHAPTER_SYSTEM_PROMPT = [
   '1. 正文用「纯文本 + $...$ / $$...$$ LaTeX + \\n 换行」，JSON 字符串内反斜杠双写（如 \\\\frac）。',
   '2. 每条内容必须填 refs 数组，且只能引用输入给定短号（如 ["P3"],["T002"],["§5"]），严禁编造编号。',
   '3. supplements（老师口头补充）：仅当提供了对齐逐字稿且确为讲义所无的额外解释时输出，refs 只能引逐字稿短号；无对齐或无新增时必须返回 []。',
-  '4. 上限：keyTakeaways≤6, examFocus≤4, formulas≤8, concepts≤6, derivations≤3, examples≤3, pitfalls≤5, supplements≤4；questions 按用户提示中的建议题量输出（choice 题必须含至少 2 个 options）。',
+  '4. 上限：keyTakeaways≤6, examFocus≤4, formulas≤8, concepts≤6, derivations≤3, examples≤3, pitfalls≤5, supplements≤4；questions 按用户提示中的建议题量输出，但若本章文本仅含目录、前言、参考文献等无实质学科知识点的内容，必须返回 questions: []（choice 题非空时必须含至少 2 个 options）。',
   '5. JSON 键：summary{overview,keyTakeaways[{text,refs}],examFocus[{text,refs}]}, formulas[{name,latex,variables,conditions,refs}], full{concepts[{title,explanation,diagram?,refs}],derivations[{title,steps:["步骤1","步骤2"],diagram?,refs}],examples[{title,problem,solution,refs}],pitfalls[{text,refs}]}, supplements[{title,content,refs}], questions[{type,difficulty,stem,options,answer,explanation,diagram?,refs}]。',
   '6. 枚举与类型严格约束：questions[].type 仅限 "choice" | "fill_blank" | "short_answer" | "calculation"；questions[].difficulty 仅限 "easy" | "medium" | "hard"；steps/options/refs 均为字符串数组；即使无内容也保留完整 full 对象（空数组用 []）。',
   `7. ${DIAGRAM_PROMPT_GUIDANCE}`,
+  '8. 防废题铁律：严禁围绕图书目录、章节编排（如“第几章讲什么”）、前言/序言、内容简介、作者/出版社/版次/页码/ISBN 等元信息出题；若本章文本仅包含目录、导言说明、参考文献等无实质学科知识点的内容，允许且必须返回 questions: []（summary.overview 客观说明该部分性质即可），绝不为了凑题量编造水题。',
 ].join('\n');
 
 export function buildLectureChapterUserPrompt(
@@ -202,7 +203,8 @@ export function buildLectureChapterUserPrompt(
   const lines = [
     `# 章节：${ctx.chapter.title}${ctx.chapter.parentTitle ? `（${ctx.chapter.parentTitle}）` : ''}`,
     `模态：${ctx.modality}；模式：${ctx.pureTextMode ? '纯文本模式(无VLM)' : '多模态模式'}；有效字符数：${effectiveChars}`,
-    `本章建议题量：${questionRange.min}-${questionRange.max} 题${isLong ? '（长章请覆盖各核心考点，适当精简 concepts≤5、examples≤2 以免输出截断）' : ''}`,
+    `本章建议题量：${questionRange.min}-${questionRange.max} 题${isLong ? '（长章请覆盖各核心考点，适当精简 concepts≤5、examples≤2 以免输出截断）' : ''}（仅为参考区间，绝不为凑题量编造水题；若文本仅含目录/前言/参考文献等无实质考点内容则必须返回 questions: []）`,
+    '\n## 出题防废题铁律\n- 严禁围绕图书目录、章节编排（如“第几章讲什么”）、前言/序言、内容简介、作者/出版社/版次/页码/ISBN 等元信息出题。\n- 若本章文本仅包含目录、导言说明、参考文献等无实质学科知识点的内容，允许且必须返回 questions: []（summary.overview 简要客观说明该部分性质、其余无内容数组保持 [] 即可），绝不为了凑题量编造水题。',
   ];
   if (ctx.pdfRefs.length) {
     lines.push('\n## PDF 原文（短号 P*）');

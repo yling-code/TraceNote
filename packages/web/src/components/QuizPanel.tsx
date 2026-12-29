@@ -412,6 +412,15 @@ export function QuizPanel({
   const [localFallbackActive, setLocalFallbackActive] = useState(readOnlyDemo);
   const [masteryNotice, setMasteryNotice] = useState<string | null>(null);
 
+  // Hidden question management (soft-hide via override layer; never mutates base questions/official answers)
+  const [hiddenCount, setHiddenCount] = useState(0);
+  const [showHiddenQuestions, setShowHiddenQuestions] = useState(false);
+  const [hiddenQuestions, setHiddenQuestions] = useState<Question[]>([]);
+  const [hiddenListLoading, setHiddenListLoading] = useState(false);
+  const [hidingMap, setHidingMap] = useState<Record<string, boolean>>({});
+  const [hiddenUndo, setHiddenUndo] = useState<{ question: Question } | null>(null);
+  const [hideActionError, setHideActionError] = useState<string | null>(null);
+
   // Per-question inline PDF figure expand/collapse overrides
   const [stemPdfExpanded, setStemPdfExpanded] = useState<Record<string, boolean>>({});
   const [answerPdfExpanded, setAnswerPdfExpanded] = useState<Record<string, boolean>>({});
@@ -558,10 +567,16 @@ export function QuizPanel({
       const r = await fetch(`/api/courses/${encodeURIComponent(courseId)}?${params.toString()}`);
       const d = (await r.json()) as {
         questions?: Question[];
+        hiddenCount?: number;
         mastery?: Record<string, QuestionMasteryEntry>;
       };
       const list = d.questions ?? [];
       setQuestions(list);
+      setHiddenCount(
+        !readOnlyDemo && !localFallbackActive && typeof d.hiddenCount === 'number'
+          ? d.hiddenCount
+          : 0,
+      );
       if (readOnlyDemo || localFallbackActive) {
         setMasteryMap(loadLocalMasteryMap(courseId));
       } else {
@@ -596,10 +611,16 @@ export function QuizPanel({
       if (!r.ok) return;
       const d = (await r.json()) as {
         questions?: Question[];
+        hiddenCount?: number;
         mastery?: Record<string, QuestionMasteryEntry>;
       };
       const list = d.questions ?? [];
       setQuestions(list);
+      setHiddenCount(
+        !readOnlyDemo && !localFallbackActive && typeof d.hiddenCount === 'number'
+          ? d.hiddenCount
+          : 0,
+      );
       if (!readOnlyDemo && !localFallbackActive && d.mastery) {
         setMasteryMap(d.mastery);
       }
@@ -957,6 +978,101 @@ export function QuizPanel({
   };
 
   const canMutateQuestions = !readOnlyDemo && !isDemo;
+
+  const loadHiddenQuestions = useCallback(async () => {
+    if (!canMutateQuestions) {
+      setHiddenQuestions([]);
+      return;
+    }
+    setHiddenListLoading(true);
+    const params = new URLSearchParams({ view: 'questions', includeHidden: '1' });
+    if (parsedScope.chapterId) params.set('chapterId', parsedScope.chapterId);
+    if (parsedScope.parentTitle) params.set('parentTitle', parsedScope.parentTitle);
+    try {
+      const r = await fetch(`/api/courses/${encodeURIComponent(courseId)}?${params.toString()}`);
+      if (!r.ok) return;
+      const d = (await r.json()) as { questions?: Question[]; hiddenCount?: number };
+      setHiddenQuestions((d.questions ?? []).filter((q) => q.hidden === true));
+      if (typeof d.hiddenCount === 'number') setHiddenCount(d.hiddenCount);
+    } catch {
+      /* ignore */
+    } finally {
+      setHiddenListLoading(false);
+    }
+  }, [canMutateQuestions, courseId, parsedScope.chapterId, parsedScope.parentTitle]);
+
+  useEffect(() => {
+    if (showHiddenQuestions && canMutateQuestions) void loadHiddenQuestions();
+    else if (!showHiddenQuestions) setHiddenQuestions([]);
+  }, [showHiddenQuestions, canMutateQuestions, loadHiddenQuestions]);
+
+  useEffect(() => {
+    setHiddenUndo(null);
+    setHideActionError(null);
+  }, [courseId, scope]);
+
+  const patchQuestionHidden = async (questionId: string, hidden: boolean) => {
+    const res = await fetch(
+      `/api/courses/${encodeURIComponent(courseId)}/questions/${encodeURIComponent(questionId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hidden }),
+      },
+    );
+    const d = (await res.json().catch(() => ({}))) as { error?: string };
+    if (!res.ok) throw new Error(d.error || (hidden ? '隐藏题目失败' : '恢复题目失败'));
+  };
+
+  const handleHideQuestion = async (q: Question) => {
+    if (!canMutateQuestions || hidingMap[q.id]) return;
+    setHideActionError(null);
+    setHidingMap((prev) => ({ ...prev, [q.id]: true }));
+    const snapshotQuestions = questions;
+    const snapshotHiddenCount = hiddenCount;
+    setQuestions((prev) => prev.filter((item) => item.id !== q.id));
+    setHiddenCount((prev) => prev + 1);
+    try {
+      await patchQuestionHidden(q.id, true);
+      setHiddenUndo({ question: q });
+      await reloadQuestionsSilently();
+      if (showHiddenQuestions) await loadHiddenQuestions();
+      await onCourseStatsUpdated?.();
+    } catch (err) {
+      setQuestions(snapshotQuestions);
+      setHiddenCount(snapshotHiddenCount);
+      setHideActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setHidingMap((prev) => {
+        const next = { ...prev };
+        delete next[q.id];
+        return next;
+      });
+    }
+  };
+
+  const handleUnhideQuestion = async (q: Question, fromUndo = false) => {
+    if (!canMutateQuestions || hidingMap[q.id]) return;
+    setHideActionError(null);
+    setHidingMap((prev) => ({ ...prev, [q.id]: true }));
+    try {
+      await patchQuestionHidden(q.id, false);
+      if (fromUndo) setHiddenUndo(null);
+      setHiddenQuestions((prev) => prev.filter((item) => item.id !== q.id));
+      setHiddenCount((prev) => Math.max(0, prev - 1));
+      await reloadQuestionsSilently();
+      if (showHiddenQuestions) await loadHiddenQuestions();
+      await onCourseStatsUpdated?.();
+    } catch (err) {
+      setHideActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setHidingMap((prev) => {
+        const next = { ...prev };
+        delete next[q.id];
+        return next;
+      });
+    }
+  };
 
   const openQuestionBridgeModal = (
     q: Question,
@@ -1824,11 +1940,118 @@ export function QuizPanel({
             </button>
           ))}
         </div>
+        {canMutateQuestions && hiddenCount > 0 && (
+          <button
+            type="button"
+            className={`filter-chip${showHiddenQuestions ? ' active' : ''}`}
+            style={{
+              height: 27,
+              padding: '0 10px',
+              fontSize: 12,
+              borderRadius: 999,
+              marginLeft: 'auto',
+            }}
+            onClick={() => setShowHiddenQuestions((v) => !v)}
+            aria-expanded={showHiddenQuestions}
+            title="查看或恢复已隐藏的废题（隐藏题不参与刷题、模考、闪卡、搜索与统计）"
+            data-testid="toggle-hidden-questions-btn"
+          >
+            已隐藏 <span className="mono num">{hiddenCount}</span> 题
+          </button>
+        )}
       </div>
 
       {masteryNotice && (
         <div className="notice-strip notice-amber no-print" data-testid="mastery-storage-notice">
           <span>{masteryNotice}</span>
+        </div>
+      )}
+
+      {hideActionError && (
+        <div className="notice-strip notice-danger no-print" data-testid="hide-question-error">
+          <span>{hideActionError}</span>
+        </div>
+      )}
+
+      {hiddenUndo && (
+        <div className="notice-strip notice-brand no-print" data-testid="hide-question-notice">
+          <span>已隐藏 1 道题（模考、闪卡、搜索与统计已同步剔除）。</span>
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ height: 26, padding: '0 10px', fontSize: 12 }}
+              disabled={Boolean(hidingMap[hiddenUndo.question.id])}
+              onClick={() => void handleUnhideQuestion(hiddenUndo.question, true)}
+              data-testid="undo-hide-question-btn"
+            >
+              撤销
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              style={{ height: 26, padding: '0 6px', fontSize: 13 }}
+              aria-label="关闭隐藏提示"
+              onClick={() => setHiddenUndo(null)}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+
+      {canMutateQuestions && showHiddenQuestions && hiddenCount > 0 && (
+        <div
+          className="surface-sheet stack no-print"
+          style={{ gap: 10, padding: 14 }}
+          data-testid="hidden-questions-panel"
+        >
+          <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <strong style={{ fontSize: 14 }}>已隐藏题目（{hiddenCount}）</strong>
+            <span className="muted" style={{ fontSize: 12 }}>
+              隐藏题不参与刷题、模考、闪卡、搜索与统计；点击「恢复显示」即可随时还原。
+            </span>
+          </div>
+          {hiddenListLoading && hiddenQuestions.length === 0 ? (
+            <div className="field-hint">正在加载已隐藏题目…</div>
+          ) : hiddenQuestions.length === 0 ? (
+            <div className="field-hint">当前章节范围内暂无已隐藏题目。</div>
+          ) : (
+            hiddenQuestions.map((q) => (
+              <div
+                key={q.id}
+                className="stack"
+                style={{
+                  gap: 8,
+                  padding: 12,
+                  border: '1px solid var(--line)',
+                  borderRadius: 8,
+                  background: 'var(--bg)',
+                }}
+                data-testid="hidden-question-item"
+              >
+                <div className="row-between" style={{ gap: 8 }}>
+                  <div className="row" style={{ gap: 6 }}>
+                    <span className="tag">{TYPE_LABEL[q.type]}</span>
+                    {q.sourceNumber && <span className="tag mono">{q.sourceNumber}</span>}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ height: 26, padding: '0 10px', fontSize: 12 }}
+                    disabled={Boolean(hidingMap[q.id])}
+                    onClick={() => void handleUnhideQuestion(q)}
+                    data-testid="unhide-question-btn"
+                  >
+                    {hidingMap[q.id] ? '恢复中…' : '恢复显示'}
+                  </button>
+                </div>
+                <div style={{ fontSize: 14, lineHeight: 1.65 }}>
+                  <MathText text={q.stem} />
+                </div>
+              </div>
+            ))
+          )}
         </div>
       )}
 
@@ -2033,13 +2256,28 @@ export function QuizPanel({
                     </span>
                   )}
                 </div>
-                <CitationBadgeList
-                  citations={q.citations}
-                  inferred={q.inferred}
-                  confidence={q.confidence}
-                  onJump={onJump}
-                  inline={false}
-                />
+                <div className="row" style={{ gap: 6 }}>
+                  {canMutateQuestions && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      style={{ height: 24, padding: '0 8px', fontSize: 12 }}
+                      disabled={Boolean(hidingMap[q.id])}
+                      onClick={() => void handleHideQuestion(q)}
+                      title="隐藏此题（不参与刷题、模考、闪卡、搜索与统计，可随时恢复显示）"
+                      data-testid="hide-question-btn"
+                    >
+                      {hidingMap[q.id] ? '处理中…' : '隐藏'}
+                    </button>
+                  )}
+                  <CitationBadgeList
+                    citations={q.citations}
+                    inferred={q.inferred}
+                    confidence={q.confidence}
+                    onJump={onJump}
+                    inline={false}
+                  />
+                </div>
               </div>
 
               <div style={{ fontSize: 15.5, fontWeight: 550, lineHeight: 1.72 }}>

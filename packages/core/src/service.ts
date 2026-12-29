@@ -366,6 +366,7 @@ export interface UpdateQuestionOverrideInput {
   appendUserNote?: string;
   userImageIds?: string[];
   stemImageIds?: string[];
+  hidden?: boolean;
 }
 export interface SaveQuestionImageResult {
   imageId: string;
@@ -1844,7 +1845,7 @@ export class CourseNotesService {
     return {
       chapter,
       notes,
-      questions: mergedQuestions,
+      questions: mergedQuestions.filter((q) => q.hidden !== true),
       ankiCards: chapterCards,
       pdfSegments: pdfAll.filter((s) => pdfSet.has(s.id)),
       transcriptSegments: trChunks.flat().filter((s) => trSet.has(s.id)),
@@ -1881,7 +1882,7 @@ export class CourseNotesService {
 
   async getCourseQuestions(
     courseId: string,
-    filter?: string | QuestionFilterOptions,
+    filter?: string | (QuestionFilterOptions & { includeHidden?: boolean }),
   ): Promise<Question[]> {
     const [course, rawChapters, questionOverrides] = await Promise.all([
       this.store.loadCourse(courseId),
@@ -1889,7 +1890,7 @@ export class CourseNotesService {
       this.store.loadQuestionOverrides(courseId),
     ]);
     const allChapters = applyPdfParentGroups(rawChapters, course?.sources);
-    const scope: QuestionFilterOptions | undefined =
+    const scope: (QuestionFilterOptions & { includeHidden?: boolean }) | undefined =
       typeof filter === 'string' ? { chapterId: filter } : filter;
     const allowedIds = resolveChapterIdsForScope(allChapters, scope, course?.sources);
     const chs = allowedIds ? allChapters.filter((c) => allowedIds.has(c.id)) : allChapters;
@@ -1907,7 +1908,11 @@ export class CourseNotesService {
     });
     const all: Question[] = [];
     for (const list of chapterBatches) all.push(...list);
-    return applyQuestionOverrides(deduplicateQuestions(all, { chapterKinds }), questionOverrides);
+    const merged = applyQuestionOverrides(
+      deduplicateQuestions(all, { chapterKinds }),
+      questionOverrides,
+    );
+    return scope?.includeHidden ? merged : merged.filter((q) => q.hidden !== true);
   }
 
   private async refreshAnkiCardsAndCourseStats(courseId: string): Promise<void> {
@@ -2312,9 +2317,13 @@ export class CourseNotesService {
     if (course.isDemo) {
       throw new ReadOnlyCourseError('内置示例课为只读课程，不可修改题目答案与笔记。');
     }
-    const questions = await this.getCourseQuestions(courseId);
+    const questions = await this.getCourseQuestions(courseId, { includeHidden: true });
     const question = questions.find((q) => q.id === questionId);
     if (!question) throw new NotFoundError(`题目不存在：${questionId}`);
+
+    if (patch.hidden !== undefined && typeof patch.hidden !== 'boolean') {
+      throw new ValidationError('hidden 必须为布尔值');
+    }
 
     let sanitizedDiagram: Diagram | null | undefined = undefined;
     if (patch.diagram === null) {
@@ -2412,94 +2421,105 @@ export class CourseNotesService {
     const didEditAnswerOrExplanation = answerChanged || explanationChanged;
     const trimmedAppendNote = patch.appendUserNote?.trim();
 
-    const orphanedImageIds = await this.store.mutateQuestionOverrides(courseId, (ovMap) => {
-      const prev = ovMap[question.id];
-      const prevUserImageIds = prev?.userImageIds ?? question.userImageIds ?? [];
-      const prevStemImageIds = prev?.stemImageIds ?? question.stemImageIds ?? [];
-      const finalUserImageIds = dedupedUserPatch ?? prevUserImageIds;
-      const finalStemImageIds = dedupedStemPatch ?? prevStemImageIds;
+    const orphanedImageIds = await this.store.mutateQuestionOverrides(
+      courseId,
+      (ovMap) => {
+        const prev = ovMap[question.id];
+        const prevUserImageIds = prev?.userImageIds ?? question.userImageIds ?? [];
+        const prevStemImageIds = prev?.stemImageIds ?? question.stemImageIds ?? [];
+        const finalUserImageIds = dedupedUserPatch ?? prevUserImageIds;
+        const finalStemImageIds = dedupedStemPatch ?? prevStemImageIds;
 
-      // Enforce strict server-side isolation between stemImageIds and userImageIds
-      const userSet = new Set(finalUserImageIds);
-      for (const id of finalStemImageIds) {
-        if (userSet.has(id)) {
-          throw new ValidationError(`图片 ${id} 不能同时归属原书题图和解析配图`);
+        // Enforce strict server-side isolation between stemImageIds and userImageIds
+        const userSet = new Set(finalUserImageIds);
+        for (const id of finalStemImageIds) {
+          if (userSet.has(id)) {
+            throw new ValidationError(`图片 ${id} 不能同时归属原书题图和解析配图`);
+          }
         }
-      }
 
-      // Enforce ownership: disallow hijacking images owned by another question
-      const ownedByOtherOverride = new Set<string>();
-      for (const [k, entry] of Object.entries(ovMap)) {
-        if (k === question.id || entry.questionId === question.id) continue;
-        for (const id of entry.userImageIds ?? []) ownedByOtherOverride.add(id);
-        for (const id of entry.stemImageIds ?? []) ownedByOtherOverride.add(id);
-      }
-      for (const imgId of [...(dedupedUserPatch ?? []), ...(dedupedStemPatch ?? [])]) {
-        if (ownedByOtherOverride.has(imgId) || otherBaseQuestionImages.has(imgId)) {
-          throw new ValidationError(`图片 ${imgId} 已被其他题目引用，禁止跨题绑定`);
+        // Enforce ownership: disallow hijacking images owned by another question
+        const ownedByOtherOverride = new Set<string>();
+        for (const [k, entry] of Object.entries(ovMap)) {
+          if (k === question.id || entry.questionId === question.id) continue;
+          for (const id of entry.userImageIds ?? []) ownedByOtherOverride.add(id);
+          for (const id of entry.stemImageIds ?? []) ownedByOtherOverride.add(id);
         }
-      }
-
-      // Compute final userNote (atomic append against latest persisted note when appendUserNote is set)
-      let resolvedUserNote: string | undefined =
-        patch.userNote !== undefined ? patch.userNote.trim() : undefined;
-      if (trimmedAppendNote) {
-        const baseNote = (
-          resolvedUserNote !== undefined
-            ? resolvedUserNote
-            : (prev?.userNote ?? question.userNote ?? '')
-        ).trim();
-        if (!baseNote) {
-          resolvedUserNote = trimmedAppendNote;
-        } else if (baseNote.includes(trimmedAppendNote)) {
-          resolvedUserNote = baseNote;
-        } else {
-          resolvedUserNote = `${baseNote}\n\n${trimmedAppendNote}`;
+        for (const imgId of [...(dedupedUserPatch ?? []), ...(dedupedStemPatch ?? [])]) {
+          if (ownedByOtherOverride.has(imgId) || otherBaseQuestionImages.has(imgId)) {
+            throw new ValidationError(`图片 ${imgId} 已被其他题目引用，禁止跨题绑定`);
+          }
         }
-        if (resolvedUserNote.length > MANUAL_OVERRIDE_MAX_CHARS) {
-          throw new ValidationError(
-            `追加后个人笔记超出长度上限（${resolvedUserNote.length} / ${MANUAL_OVERRIDE_MAX_CHARS} 字符），请先精简已有笔记。`,
-          );
+
+        // Compute final userNote (atomic append against latest persisted note when appendUserNote is set)
+        let resolvedUserNote: string | undefined =
+          patch.userNote !== undefined ? patch.userNote.trim() : undefined;
+        if (trimmedAppendNote) {
+          const baseNote = (
+            resolvedUserNote !== undefined
+              ? resolvedUserNote
+              : (prev?.userNote ?? question.userNote ?? '')
+          ).trim();
+          if (!baseNote) {
+            resolvedUserNote = trimmedAppendNote;
+          } else if (baseNote.includes(trimmedAppendNote)) {
+            resolvedUserNote = baseNote;
+          } else {
+            resolvedUserNote = `${baseNote}\n\n${trimmedAppendNote}`;
+          }
+          if (resolvedUserNote.length > MANUAL_OVERRIDE_MAX_CHARS) {
+            throw new ValidationError(
+              `追加后个人笔记超出长度上限（${resolvedUserNote.length} / ${MANUAL_OVERRIDE_MAX_CHARS} 字符），请先精简已有笔记。`,
+            );
+          }
         }
-      }
 
-      ovMap[question.id] = {
-        ...prev,
-        questionId: question.id,
-        chapterId: question.chapterId,
-        dedupeHash: question.dedupeHash,
-        ...(answerChanged ? { answer: nextAnswer } : {}),
-        ...(explanationChanged ? { explanation: nextExplanation } : {}),
-        ...(sanitizedDiagram !== undefined ? { diagram: sanitizedDiagram } : {}),
-        ...(resolvedUserNote !== undefined ? { userNote: resolvedUserNote } : {}),
-        ...(dedupedUserPatch !== undefined ? { userImageIds: dedupedUserPatch } : {}),
-        ...(dedupedStemPatch !== undefined ? { stemImageIds: dedupedStemPatch } : {}),
-        ...(didEditAnswerOrExplanation
-          ? {
-              answerStatus: 'user_edited' as const,
-              answerInferred: false,
-              confidence: 'high' as const,
-            }
-          : {}),
-        updatedAt: new Date().toISOString(),
-      };
+        ovMap[question.id] = {
+          ...prev,
+          questionId: question.id,
+          chapterId: question.chapterId,
+          dedupeHash: question.dedupeHash,
+          ...(answerChanged ? { answer: nextAnswer } : {}),
+          ...(explanationChanged ? { explanation: nextExplanation } : {}),
+          ...(sanitizedDiagram !== undefined ? { diagram: sanitizedDiagram } : {}),
+          ...(resolvedUserNote !== undefined ? { userNote: resolvedUserNote } : {}),
+          ...(dedupedUserPatch !== undefined ? { userImageIds: dedupedUserPatch } : {}),
+          ...(dedupedStemPatch !== undefined ? { stemImageIds: dedupedStemPatch } : {}),
+          ...(patch.hidden !== undefined ? { hidden: patch.hidden } : {}),
+          ...(didEditAnswerOrExplanation
+            ? {
+                answerStatus: 'user_edited' as const,
+                answerInferred: false,
+                confidence: 'high' as const,
+              }
+            : {}),
+          updatedAt: new Date().toISOString(),
+        };
 
-      const candidateRemoved = new Set<string>();
-      if (dedupedUserPatch) {
-        for (const id of prevUserImageIds) candidateRemoved.add(id);
-      }
-      if (dedupedStemPatch) {
-        for (const id of prevStemImageIds) candidateRemoved.add(id);
-      }
-      if (!candidateRemoved.size) return [] as string[];
+        const candidateRemoved = new Set<string>();
+        if (dedupedUserPatch) {
+          for (const id of prevUserImageIds) candidateRemoved.add(id);
+        }
+        if (dedupedStemPatch) {
+          for (const id of prevStemImageIds) candidateRemoved.add(id);
+        }
+        if (!candidateRemoved.size) return [] as string[];
 
-      const stillReferenced = new Set<string>(otherBaseQuestionImages);
-      for (const entry of Object.values(ovMap)) {
-        for (const imgId of entry.userImageIds ?? []) stillReferenced.add(imgId);
-        for (const imgId of entry.stemImageIds ?? []) stillReferenced.add(imgId);
-      }
-      return [...candidateRemoved].filter((id) => !stillReferenced.has(id));
-    });
+        const stillReferenced = new Set<string>(otherBaseQuestionImages);
+        for (const entry of Object.values(ovMap)) {
+          for (const imgId of entry.userImageIds ?? []) stillReferenced.add(imgId);
+          for (const imgId of entry.stemImageIds ?? []) stillReferenced.add(imgId);
+        }
+        return [...candidateRemoved].filter((id) => !stillReferenced.has(id));
+      },
+      {
+        afterCommit: async () => {
+          await this.refreshAnkiCardsAndCourseStats(courseId);
+          this.invalidateAnalyticsCaches(courseId);
+          this.invalidateSearchIndexCache(courseId);
+        },
+      },
+    );
 
     if (orphanedImageIds.length > 0) {
       await Promise.all(
@@ -2509,10 +2529,12 @@ export class CourseNotesService {
       );
     }
 
-    await this.refreshAnkiCardsAndCourseStats(courseId);
-    return (await this.getCourseQuestions(courseId, { chapterId: question.chapterId })).find(
-      (q) => q.id === question.id,
-    )!;
+    return (
+      await this.getCourseQuestions(courseId, {
+        chapterId: question.chapterId,
+        includeHidden: true,
+      })
+    ).find((q) => q.id === question.id)!;
   }
 
   async deleteQuestionOverride(courseId: string, questionId: string): Promise<Question> {
@@ -2522,7 +2544,7 @@ export class CourseNotesService {
     if (course.isDemo) {
       throw new ReadOnlyCourseError('内置示例课为只读课程，不可恢复覆盖层。');
     }
-    const questions = await this.getCourseQuestions(courseId);
+    const questions = await this.getCourseQuestions(courseId, { includeHidden: true });
     const question = questions.find((q) => q.id === questionId);
     if (!question) throw new NotFoundError(`题目不存在：${questionId}`);
 
@@ -2533,32 +2555,42 @@ export class CourseNotesService {
       for (const id of otherQ.stemImageIds ?? []) otherBaseQuestionImages.add(id);
     }
 
-    const orphanedImageIds = await this.store.mutateQuestionOverrides(courseId, (ovMap) => {
-      const removedIds = new Set<string>();
-      const collectAndDelete = (key: string) => {
-        const entry = ovMap[key];
-        if (!entry) return;
-        for (const imgId of entry.userImageIds ?? []) removedIds.add(imgId);
-        for (const imgId of entry.stemImageIds ?? []) removedIds.add(imgId);
-        delete ovMap[key];
-      };
-      collectAndDelete(question.id);
-      for (const [key, entry] of Object.entries(ovMap)) {
-        if (
-          entry.questionId === question.id ||
-          (question.dedupeHash && entry.dedupeHash === question.dedupeHash)
-        ) {
-          collectAndDelete(key);
+    const orphanedImageIds = await this.store.mutateQuestionOverrides(
+      courseId,
+      (ovMap) => {
+        const removedIds = new Set<string>();
+        const collectAndDelete = (key: string) => {
+          const entry = ovMap[key];
+          if (!entry) return;
+          for (const imgId of entry.userImageIds ?? []) removedIds.add(imgId);
+          for (const imgId of entry.stemImageIds ?? []) removedIds.add(imgId);
+          delete ovMap[key];
+        };
+        collectAndDelete(question.id);
+        for (const [key, entry] of Object.entries(ovMap)) {
+          if (
+            entry.questionId === question.id ||
+            (question.dedupeHash && entry.dedupeHash === question.dedupeHash)
+          ) {
+            collectAndDelete(key);
+          }
         }
-      }
-      if (!removedIds.size) return [] as string[];
-      const stillReferenced = new Set<string>(otherBaseQuestionImages);
-      for (const entry of Object.values(ovMap)) {
-        for (const imgId of entry.userImageIds ?? []) stillReferenced.add(imgId);
-        for (const imgId of entry.stemImageIds ?? []) stillReferenced.add(imgId);
-      }
-      return [...removedIds].filter((id) => !stillReferenced.has(id));
-    });
+        if (!removedIds.size) return [] as string[];
+        const stillReferenced = new Set<string>(otherBaseQuestionImages);
+        for (const entry of Object.values(ovMap)) {
+          for (const imgId of entry.userImageIds ?? []) stillReferenced.add(imgId);
+          for (const imgId of entry.stemImageIds ?? []) stillReferenced.add(imgId);
+        }
+        return [...removedIds].filter((id) => !stillReferenced.has(id));
+      },
+      {
+        afterCommit: async () => {
+          await this.refreshAnkiCardsAndCourseStats(courseId);
+          this.invalidateAnalyticsCaches(courseId);
+          this.invalidateSearchIndexCache(courseId);
+        },
+      },
+    );
 
     if (orphanedImageIds.length > 0) {
       await Promise.all(
@@ -2568,10 +2600,12 @@ export class CourseNotesService {
       );
     }
 
-    await this.refreshAnkiCardsAndCourseStats(courseId);
-    return (await this.getCourseQuestions(courseId, { chapterId: question.chapterId })).find(
-      (q) => q.id === question.id,
-    )!;
+    return (
+      await this.getCourseQuestions(courseId, {
+        chapterId: question.chapterId,
+        includeHidden: true,
+      })
+    ).find((q) => q.id === question.id)!;
   }
 
   async saveQuestionImage(
@@ -2780,7 +2814,10 @@ export class CourseNotesService {
         useMock: options.useMock,
         mockOptions: options.mockOptions,
       });
-      const existing = await this.getCourseQuestions(courseId, { chapterId });
+      const existing = await this.getCourseQuestions(courseId, {
+        chapterId,
+        includeHidden: true,
+      });
       const res = await generateMoreChapterQuestions({
         courseId,
         chapter,
@@ -3102,10 +3139,12 @@ export class CourseNotesService {
       const n = await this.store.loadChapterNotes(courseId, ch.id);
       if (n) notesList.push(n);
     }
-    const questions = await this.getCourseQuestions(courseId, {
+    const allScopedQuestions = await this.getCourseQuestions(courseId, {
       chapterId: filter.chapterId,
       parentTitle: filter.parentTitle,
+      includeHidden: true,
     });
+    const questions = allScopedQuestions.filter((q) => q.hidden !== true);
 
     const parentMap = new Map(allChapters.map((c) => [c.id, getChapterParentLabels(c)]));
     const { items: masteryMap } = await this.store.loadCourseMasteryMap(courseId, parentMap);
@@ -3113,7 +3152,7 @@ export class CourseNotesService {
       ? new Set(filter.excludeQuestionIds)
       : undefined;
 
-    if (notesList.length > 0 || questions.length > 0) {
+    if (notesList.length > 0 || allScopedQuestions.length > 0) {
       return buildAnkiCards({
         courseId,
         notesList,
@@ -3794,7 +3833,7 @@ export class CourseNotesService {
 
       const [rawChapters, questions] = await Promise.all([
         this.store.loadChapters(courseId),
-        this.getCourseQuestions(courseId),
+        this.getCourseQuestions(courseId, { includeHidden: true }),
       ]);
       const chapters = applyPdfParentGroups(rawChapters, course.sources);
       const chapterTitleById: Record<string, string> = {};
@@ -4465,7 +4504,10 @@ export class CourseNotesService {
         mockOptions: options.mockOptions,
       });
 
-      const chapterExisting = allQuestions.filter((q) => q.chapterId === chapter.id);
+      const chapterExisting = await this.getCourseQuestions(courseId, {
+        chapterId: chapter.id,
+        includeHidden: true,
+      });
       const res = await generateQuestionVariantsWithLLM({
         courseId,
         chapter,

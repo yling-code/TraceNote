@@ -18,6 +18,7 @@ export async function PATCH(req: Request, ctx: Ctx): Promise<NextResponse> {
       appendUserNote?: string;
       userImageIds?: string[];
       stemImageIds?: string[];
+      hidden?: boolean;
     };
     const question = await getService().updateQuestionOverride(id, questionId, {
       answer: b.answer,
@@ -27,6 +28,7 @@ export async function PATCH(req: Request, ctx: Ctx): Promise<NextResponse> {
       appendUserNote: b.appendUserNote,
       userImageIds: b.userImageIds,
       stemImageIds: b.stemImageIds,
+      hidden: b.hidden,
     });
     return NextResponse.json({ question });
   } catch (err) {
