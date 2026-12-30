@@ -1740,7 +1740,11 @@ export class CourseNotesService {
   }> {
     const segMap = new Map<string, Segment>();
     const verifiedPages = new Set<string>();
-    const manualOverrides = await this.store.listManualPageOverrides(course.id);
+    const [manualOverrides, config] = await Promise.all([
+      this.store.listManualPageOverrides(course.id),
+      this.configStore.load(),
+    ]);
+    const targetModel = resolveEffectiveVlm(config)?.model ?? null;
     const manualByKey = new Map<string, ManualPageOverride>();
     for (const mo of manualOverrides) {
       if (mo.text.trim().length > 0) manualByKey.set(`${mo.sourceId}:${mo.page}`, mo);
@@ -1754,16 +1758,28 @@ export class CourseNotesService {
           const key = `${src.id}:${s.page}`;
           const meta = pageMetaByPage.get(s.page);
           const manual = manualByKey.get(key) ?? null;
-          const vlm =
+          const vlmRaw =
             !manual && meta?.ocrStatus === 'vlm_done'
               ? await this.store.loadVlmPage(course.id, src.id, s.page)
+              : null;
+          const vlmValid =
+            vlmRaw &&
+            isVlmPageArtifactValid({
+              artifact: vlmRaw,
+              source: src,
+              page: s.page,
+              isExercisePage: meta?.isExercisePage,
+              targetModel,
+              slideImageIds: s.slideImageIds,
+            })
+              ? vlmRaw
               : null;
           const hyd = hydrateSegmentText({
             segment: s,
             pageMeta: meta,
-            vlmArtifact: vlm,
+            vlmArtifact: vlmValid,
             manualOverride: manual,
-            allowVlm: !manual && meta?.ocrStatus === 'vlm_done',
+            allowVlm: !manual && vlmValid !== null,
           });
           segMap.set(s.id, hyd.segment);
           if (hyd.verified && (hyd.source === 'manual' || hyd.source === 'vlm')) {
@@ -2042,12 +2058,14 @@ export class CourseNotesService {
     sourceId: string,
     opts?: { offset?: number; limit?: number },
   ): Promise<{ total: number; segments: Segment[] }> {
-    const [course, all, manualOverrides] = await Promise.all([
+    const [course, all, manualOverrides, config] = await Promise.all([
       this.store.loadCourse(courseId),
       this.store.loadParsedSegments(courseId, sourceId),
       this.store.listManualPageOverrides(courseId),
+      this.configStore.load(),
     ]);
     const src = course?.sources.find((s) => s.id === sourceId);
+    const targetModel = resolveEffectiveVlm(config)?.model ?? null;
     const pageMetaByPage = new Map((src?.pages ?? []).map((p) => [p.page, p]));
     const manualByPage = new Map<number, ManualPageOverride>();
     for (const mo of manualOverrides) {
@@ -2063,19 +2081,31 @@ export class CourseNotesService {
     );
     const hydrated = await Promise.all(
       sliced.map(async (seg) => {
-        if (seg.kind !== 'pdf_page' || seg.page === undefined) return seg;
+        if (!src || seg.kind !== 'pdf_page' || seg.page === undefined) return seg;
         const pageMeta = pageMetaByPage.get(seg.page);
         const manual = manualByPage.get(seg.page) ?? null;
-        const vlm =
+        const vlmRaw =
           !manual && pageMeta?.ocrStatus === 'vlm_done'
             ? await this.store.loadVlmPage(courseId, sourceId, seg.page)
+            : null;
+        const vlmValid =
+          vlmRaw &&
+          isVlmPageArtifactValid({
+            artifact: vlmRaw,
+            source: src,
+            page: seg.page,
+            isExercisePage: pageMeta?.isExercisePage,
+            targetModel,
+            slideImageIds: seg.slideImageIds,
+          })
+            ? vlmRaw
             : null;
         return hydrateSegmentText({
           segment: seg,
           pageMeta,
-          vlmArtifact: vlm,
+          vlmArtifact: vlmValid,
           manualOverride: manual,
-          allowVlm: !manual && pageMeta?.ocrStatus === 'vlm_done',
+          allowVlm: !manual && vlmValid !== null,
         }).segment;
       }),
     );
@@ -2415,6 +2445,7 @@ export class CourseNotesService {
     const segBySourcePage = new Map<string, Segment[]>();
     const targetSources = course.sources.filter((s) => targetSourceIds.has(s.id));
 
+    const tutorTargetModel = resolveEffectiveVlm(await this.configStore.load())?.model ?? null;
     await Promise.all(
       targetSources.map(async (src) => {
         const [segs, manualOverrides] = await Promise.all([
@@ -2435,13 +2466,30 @@ export class CourseNotesService {
 
           let hydrated = s;
           if (s.kind === 'pdf_page' && s.page !== undefined) {
-            const manual = manualByPage.get(s.page);
-            const vlm = manual ? null : await this.store.loadVlmPage(course.id, src.id, s.page);
+            const manual = manualByPage.get(s.page) ?? null;
+            const meta = pageMetaByPage.get(s.page);
+            const vlmRaw =
+              !manual && meta?.ocrStatus === 'vlm_done'
+                ? await this.store.loadVlmPage(course.id, src.id, s.page)
+                : null;
+            const vlmValid =
+              vlmRaw &&
+              isVlmPageArtifactValid({
+                artifact: vlmRaw,
+                source: src,
+                page: s.page,
+                isExercisePage: meta?.isExercisePage,
+                targetModel: tutorTargetModel,
+                slideImageIds: s.slideImageIds,
+              })
+                ? vlmRaw
+                : null;
             const res = hydrateSegmentText({
               segment: s,
-              pageMeta: pageMetaByPage.get(s.page),
-              vlmArtifact: vlm,
+              pageMeta: meta,
+              vlmArtifact: vlmValid,
               manualOverride: manual,
+              allowVlm: !manual && vlmValid !== null,
             });
             hydrated = res.segment;
           }

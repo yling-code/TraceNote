@@ -2,6 +2,23 @@
 
 本文件记录 **溯记 · TraceNote** 每个发布版本的核心新增功能与体验修复；GitHub Releases 发版流程会自动截取对应版本的更新说明并展示在发布页顶部。
 
+## v0.7.1
+
+### 发版后双重复核补丁：无位图 VLM/Bridge 死锁清零 · 真实 ZIP CRC 局部隔离 · VLM 水合哈希强校验 · 媒体目录事务交换 · 多源引用前缀消歧
+- **无位图 PPTX 页不再制造必败 VLM 任务或 Bridge 死锁依赖（P1-1）**：
+  - `pptx-parser.ts` 明确区分「原生 OMML 数学已完整提取且无未提取视觉对象」（`ocrStatus: 'not_needed'`，不附位图提取警告，`pageKind` 可保留 `formula_dense` 供展示/置信度参考）与「确有不可提取的 SVG/矢量/不支持格式/超限插图且 0 位图」（保留明确页面警告引导阅读器人工核对/手动补录，`ocrStatus: 'skipped_no_vlm'`，不预置位图 VLM 失败）；`SlidePane` 同步显示该页面警告并提供「手动补录本页」入口；
+  - `JobEngine` 对 `source.kind === 'pptx'` 仅当 `slideImageIds.length > 0` 才纳入位图 VLM 队列，无位图页不再触发确定性本地失败污染 `job.failedUnits` 导致整场构建 `failed` 或课程降级 `partial`；
+  - `listBridgeTasks` 不再为 0 位图 PPTX 页生成无法导入 `vlm_done` 的 `pending vlm_page` 任务，也不再写入 `vlmPendingByPageKey` 或下游章节/习题批 `dependsOn`，消除永远无法完成的死锁依赖。
+- **XML 炸弹上限与真实 ZIP 损坏分流隔离（P1-2）**：
+  - 新增并导出 `PptxXmlLimitError`（继承 `ValidationError`，兼容既有 `instanceof ValidationError` 调用方），仅在 `parseXmlTree` 节点数/属性数/嵌套深度超限时抛出；单 XML 条目超过 `PPTX_MAX_XML_ENTRY_BYTES`（2 MiB）显式校验并抛 `PptxXmlLimitError` 硬拒绝，嵌套深度超限改为显式抛错而非静默截断；
+  - slide XML / slide `.rels` / notes 三处局部 `catch` 仅重抛 `PptxXmlLimitError`，移除 `err.message.includes('XML')` 字符串嗅探；真实 ZIP CRC32 校验失败、解压失败等 `ValidationError` 一律本地降级：slide XML 损坏补空占位页（保持 1..N 页码连续）并写页面警告；slide `.rels` 损坏保留正文、跳过该页备注与内嵌图并写入「幻灯片关系文件损坏，已跳过备注与内嵌图片提取」；notes 损坏保留正文与图片、清空备注并写警告。
+- **全入口 VLM 水合统一 `isVlmPageArtifactValid` 校验（P1-3）**：
+  - `service.ts`（`loadHydratedCourseSegments`、`getSourceSegments`、`loadCitedTutorPageContexts`）与 `job-engine.ts` 水合回退分支统一在循环外解析一次 `targetModel = resolveEffectiveVlm(config)?.model ?? null`，对每个候选 VLM 产物执行含 `slideImageIds` 指纹的 `isVlmPageArtifactValid` 校验；
+  - 仅校验通过的产物参与 `hydrateSegmentText` 与 `verifiedPages` 统计（Bridge 缓存兼容分支保留），失效 `inputHash` 的旧缓存不再混入 SlidePane `vlmOcrText`、不再喂给 LLM/追加出题/辅导上下文，也不会让章节 `notesStatus` 误判为 `ready`（与 Bridge `listBridgeTasks` / 缓存命中判定完全同口径）。
+- **slide-media 目录双 rename 事务交换（P2-1）**：`replaceDirAtomically` 不再先删目标目录，改为「旧目录先 rename 至同级 `.bak-<pid>-<nonce>` 备份 → 暂存目录 rename 就位（带 `EPERM`/`EBUSY`/`EACCES` 退避重试）→ 就位后才清理备份」；第二步任何失败立即把备份 rename 回 `targetDir` 完整恢复旧图再抛错，消除新旧图同时丢失的窗口与失败态。
+- **多源引用短标签统一消歧可逆（P2-2）**：`citation-format.ts` 新增导出 `buildUniqueShortSourceLabels`，多源碰撞时优先用文件名自然后缀扩展（如 `第01章复习资料A` / `第01章复习资料B`）保留可区分信息，完全同名时追加 `(2)`/`(3)`；`formatCitationLabel` 新增向后兼容的可选第 3 参数 `{ preShortened?: boolean }` 避免二次截断；`citation-validator.ts` 与答案册多源 `makeAnswerKeyCitation` 共用该去重映射，保证 `ppt:<前缀>·pN` 在笔记、题库、公式手账、Anki/Excel 导出中唯一可区分且经 `parseCitationLabel` 精确还原。
+- **兼容与依赖说明**：零新增生产依赖，`pnpm-lock.yaml` 零变动；全部版本号（根/core/web/cli `package.json`、`APP_VERSION`、便携包工作流与构建脚本、CLI 版本断言与 E2E 版本断言）同步至 `0.7.1`。
+
 ## v0.7.0
 
 ### 核心能力升级：原生 `.pptx` 课件引擎 · 丝滑阅读翻页 · 示例课管理与置顶归档 · 多套模型方案 · 专注单题快刷与错因标签

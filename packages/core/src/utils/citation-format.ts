@@ -30,25 +30,102 @@ export function shortSourceLabel(name: string): string {
   return base.length <= 8 ? base : base.slice(0, 8);
 }
 
+/**
+ * Build deterministic, collision-free short labels (keyed by source id) for multi-source citations.
+ * Prefers natural stem extension (e.g. keeps distinguishing trailing A/B) before appending `(2)`/`(3)` suffixes.
+ * Returned labels are already final: pass `{ preShortened: true }` to `formatCitationLabel` to avoid re-truncation.
+ */
+export function buildUniqueShortSourceLabels(
+  sources: ReadonlyArray<{ id: string; name: string }>,
+): Map<string, string> {
+  const items = sources.map((s, index) => {
+    const stem = (s.name.replace(/\.[^.]+$/, '').trim() || s.name.trim() || 'source').replace(
+      /\s+/g,
+      ' ',
+    );
+    const baseShort = (shortSourceLabel(stem) || '源').replace(/\s+/g, ' ');
+    return { id: s.id, index, stem, baseShort };
+  });
+  const result = new Map<string, string>();
+  const used = new Set<string>();
+  const assign = (id: string, label: string) => {
+    result.set(id, label);
+    used.add(label);
+  };
+
+  const groups = new Map<string, typeof items>();
+  for (const item of items) {
+    const list = groups.get(item.baseShort) ?? [];
+    list.push(item);
+    groups.set(item.baseShort, list);
+  }
+
+  const groupList = [...groups.values()].sort((a, b) => (a[0]?.index ?? 0) - (b[0]?.index ?? 0));
+  for (const group of groupList) {
+    if (group.length === 0) continue;
+    if (group.length === 1) {
+      const only = group[0]!;
+      let candidate = only.baseShort;
+      let n = 2;
+      while (used.has(candidate)) {
+        candidate = `${only.baseShort}(${n++})`;
+      }
+      assign(only.id, candidate);
+      continue;
+    }
+
+    let maxTryLen = group[0]!.baseShort.length + 1;
+    for (const m of group) maxTryLen = Math.max(maxTryLen, Math.min(32, m.stem.length));
+    let extended = false;
+    for (let len = group[0]!.baseShort.length + 1; len <= maxTryLen; len++) {
+      if (group.some((m) => m.stem.length < len)) break;
+      const candidates = group.map((m) => m.stem.slice(0, len));
+      if (new Set(candidates).size === candidates.length && candidates.every((c) => !used.has(c))) {
+        group.forEach((m, i) => assign(m.id, candidates[i]!));
+        extended = true;
+        break;
+      }
+    }
+    if (extended) continue;
+
+    for (const m of group) {
+      if (result.has(m.id)) continue;
+      let candidate = m.baseShort;
+      let n = 2;
+      while (used.has(candidate)) {
+        candidate = `${m.baseShort}(${n++})`;
+      }
+      assign(m.id, candidate);
+    }
+  }
+  return result;
+}
+
 export function formatCitationLabel(
   cite: Pick<Citation, 'kind' | 'page' | 'startSec' | 'paragraphIndex'>,
   multiSourceName?: string,
+  opts?: { preShortened?: boolean },
 ): string {
   if (cite.kind === 'inferred') return '推断';
+  const shortPrefix = multiSourceName
+    ? opts?.preShortened
+      ? multiSourceName
+      : shortSourceLabel(multiSourceName)
+    : undefined;
   if (cite.kind === 'pdf') {
     const p = cite.page ?? 1;
-    return multiSourceName ? `${shortSourceLabel(multiSourceName)}·p${p}` : `pdf:p${p}`;
+    return shortPrefix ? `${shortPrefix}·p${p}` : `pdf:p${p}`;
   }
   if (cite.kind === 'pptx') {
     const p = cite.page ?? 1;
-    return multiSourceName ? `ppt:${shortSourceLabel(multiSourceName)}·p${p}` : `ppt:p${p}`;
+    return shortPrefix ? `ppt:${shortPrefix}·p${p}` : `ppt:p${p}`;
   }
   if (cite.kind === 'transcript') {
     const ts = formatTimestamp(cite.startSec ?? 0);
-    return multiSourceName ? `${shortSourceLabel(multiSourceName)}·${ts}` : `transcript:${ts}`;
+    return shortPrefix ? `${shortPrefix}·${ts}` : `transcript:${ts}`;
   }
   const para = cite.paragraphIndex ?? 1;
-  return multiSourceName ? `${shortSourceLabel(multiSourceName)}·§${para}` : `text:§${para}`;
+  return shortPrefix ? `${shortPrefix}·§${para}` : `text:§${para}`;
 }
 
 export interface ParsedCitationLabel {

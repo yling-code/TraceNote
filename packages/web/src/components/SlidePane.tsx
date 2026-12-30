@@ -311,7 +311,15 @@ export function SlidePane({
   }
 
   const pageMeta = source.pages?.find((p) => p.page === safePage);
-  const warn = parsedSlide.isManualOverride ? undefined : resolvePdfPageWarning(pageMeta, hasVlm);
+  const warn =
+    parsedSlide.isManualOverride ||
+    pageMeta?.ocrStatus === 'vlm_done' ||
+    pageMeta?.ocrStatus === 'manual_override'
+      ? undefined
+      : (pageMeta?.warning ??
+        (pageMeta?.ocrStatus === 'not_needed'
+          ? undefined
+          : resolvePdfPageWarning(pageMeta, hasVlm)));
   const totalPages = numPages || source.pageCount || '?';
 
   return (

@@ -52,6 +52,14 @@ export const MAX_XML_DEPTH = 256;
 export const MAX_XML_NODES = 200_000;
 export const MAX_XML_ATTRS_PER_ELEMENT = 256;
 
+/** Structural XML resource-bomb limit (node/attr/depth/size). Distinct from ZIP CRC/decompress corruption. */
+export class PptxXmlLimitError extends ValidationError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PptxXmlLimitError';
+  }
+}
+
 const PPTX_ZIP_MAX_ENTRIES = 10_000;
 const PPTX_ZIP_MAX_TOTAL_BYTES = 300 * 1024 * 1024; // 300 MiB total uncompressed archive ceiling
 const PPTX_ZIP_MAX_ENTRY_BYTES = 50 * 1024 * 1024;
@@ -345,7 +353,7 @@ function parseXmlAttributes(raw: string): {
   while ((m = attrRe.exec(raw)) !== null) {
     count++;
     if (count > MAX_XML_ATTRS_PER_ELEMENT) {
-      throw new ValidationError(
+      throw new PptxXmlLimitError(
         `PPTX XML 单个元素属性数量超过安全上限（>${MAX_XML_ATTRS_PER_ELEMENT}）`,
       );
     }
@@ -378,7 +386,7 @@ export function parseXmlTree(xml: string): XmlElementNode {
   const bumpNodeCount = () => {
     nodeCount++;
     if (nodeCount > MAX_XML_NODES) {
-      throw new ValidationError(`PPTX XML 节点数超过安全上限（>${MAX_XML_NODES}）`);
+      throw new PptxXmlLimitError(`PPTX XML 节点数超过安全上限（>${MAX_XML_NODES}）`);
     }
   };
 
@@ -496,7 +504,10 @@ export function parseXmlTree(xml: string): XmlElementNode {
     };
     stack[stack.length - 1]!.children.push(elem);
 
-    if (!selfClosing && stack.length < MAX_XML_DEPTH) {
+    if (!selfClosing) {
+      if (stack.length >= MAX_XML_DEPTH) {
+        throw new PptxXmlLimitError(`PPTX XML 嵌套深度超过安全上限（>${MAX_XML_DEPTH}）`);
+      }
       stack.push(elem);
     }
   }
@@ -928,6 +939,13 @@ async function readZipXmlIfExists(
 ): Promise<XmlElementNode | null> {
   const found = findZipEntryPath(zip, entryPosix);
   if (!found) return null;
+  // Hard XML size ceiling: declared entry size beyond PPTX_MAX_XML_ENTRY_BYTES is an explicit resource guard.
+  const meta = zip.getEntry(found);
+  if (meta && meta.uncompressedSize > PPTX_MAX_XML_ENTRY_BYTES) {
+    throw new PptxXmlLimitError(
+      `PPTX XML 条目体积超过安全上限（>${PPTX_MAX_XML_ENTRY_BYTES} 字节）：${found}`,
+    );
+  }
   const buf = await zip.readEntryBuffer(found, PPTX_MAX_XML_ENTRY_BYTES);
   return parseXmlTree(buf.toString('utf8'));
 }
@@ -1588,13 +1606,11 @@ function extractPresentationSlideOrder(
   return { hasSldIdLst: Boolean(sldIdLst), slots, outline };
 }
 
-async function replaceDirAtomically(stagingDir: string, targetDir: string): Promise<void> {
-  await fs.rm(targetDir, { recursive: true, force: true }).catch(() => undefined);
-  await fs.mkdir(path.dirname(targetDir), { recursive: true });
+async function renameWithBackoff(from: string, to: string, attempts = 5): Promise<void> {
   let lastErr: unknown;
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     try {
-      await fs.rename(stagingDir, targetDir);
+      await fs.rename(from, to);
       return;
     } catch (err) {
       lastErr = err;
@@ -1606,15 +1622,48 @@ async function replaceDirAtomically(stagingDir: string, targetDir: string): Prom
       throw err;
     }
   }
-  // Windows fallback: copy files & remove stagingDir
-  await fs.mkdir(targetDir, { recursive: true });
-  const files = await fs.readdir(stagingDir);
-  for (const f of files) {
-    const data = await fs.readFile(path.join(stagingDir, f));
-    await writeFileAtomic(path.join(targetDir, f), data);
+  throw lastErr;
+}
+
+/**
+ * Two-step atomic directory swap with full rollback to the previous directory on any failure:
+ * 1. Move existing targetDir -> sibling backup (`targetDir.bak-<pid>-<nonce>`).
+ * 2. Move stagingDir -> targetDir (only after this succeeds is the backup deleted).
+ * Any failure in step 2 restores the backup back to targetDir before rethrowing.
+ */
+export async function replaceDirAtomically(stagingDir: string, targetDir: string): Promise<void> {
+  await fs.mkdir(path.dirname(targetDir), { recursive: true });
+  const targetExists = await fs
+    .stat(targetDir)
+    .then((s) => s.isDirectory())
+    .catch(() => false);
+  const backupDir = `${targetDir}.bak-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  let hasBackup = false;
+  if (targetExists) {
+    await renameWithBackoff(targetDir, backupDir);
+    hasBackup = true;
   }
-  await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
-  void lastErr;
+
+  try {
+    await renameWithBackoff(stagingDir, targetDir);
+  } catch (err) {
+    try {
+      await fs.rm(targetDir, { recursive: true, force: true }).catch(() => undefined);
+      if (hasBackup) {
+        await renameWithBackoff(backupDir, targetDir);
+      }
+    } catch (rollbackErr) {
+      throw new AggregateError(
+        [err, rollbackErr],
+        `PPTX slide-media 目录替换与回滚均失败（旧图备份保留于 ${backupDir}）`,
+      );
+    }
+    throw err;
+  }
+
+  if (hasBackup) {
+    await fs.rm(backupDir, { recursive: true, force: true }).catch(() => undefined);
+  }
 }
 
 /**
@@ -1693,9 +1742,10 @@ export async function parsePptxFile(
             slideLoadWarning = `第 ${slideNum} 页幻灯片文件缺失（${slot.slidePath}），已保留空页占位`;
           }
         } catch (err) {
-          // Re-throw structural XML resource limit violations (e.g. XML node/attr bombs)
-          if (err instanceof ValidationError) throw err;
-          slideLoadWarning = `第 ${slideNum} 页幻灯片 XML 读取失败，已保留空页占位`;
+          // Hard-reject XML resource bombs only; isolate real ZIP CRC/decompress corruption to this slot placeholder.
+          if (err instanceof PptxXmlLimitError) throw err;
+          slideRoot = null;
+          slideLoadWarning = `第 ${slideNum} 页幻灯片 XML 损坏或读取失败，已保留空页占位`;
         }
       }
 
@@ -1737,7 +1787,7 @@ export async function parsePptxFile(
       try {
         slideRels = parseRelsMap(await readZipXmlIfExists(zip, slideRelsPath));
       } catch (err) {
-        if (err instanceof ValidationError) throw err;
+        if (err instanceof PptxXmlLimitError) throw err;
         localSlideWarnings.push('幻灯片关系文件损坏，已跳过备注与内嵌图片提取');
       }
 
@@ -1783,7 +1833,8 @@ export async function parsePptxFile(
             break;
           }
         } catch (err) {
-          if (err instanceof ValidationError && err.message.includes('XML')) throw err;
+          if (err instanceof PptxXmlLimitError) throw err;
+          speakerNotes = undefined;
           localSlideWarnings.push('演讲者备注读取失败，已保留正文内容');
         }
       }
@@ -1961,27 +2012,32 @@ export async function parsePptxFile(
 
       if (kind === 'scanned' || kind === 'formula_dense') {
         if (slideImageIds.length === 0) {
-          // Pure SVG/EMF/WMF/vector/oversized slide: cannot send bitmap to VLM -> explicit warning!
-          ocrStatus = hasVlm ? 'vlm_failed' : 'skipped_no_vlm';
-          warning =
-            localSlideWarnings.length > 0
-              ? `${UNEXTRACTABLE_VISUAL_WARNING_TEXT}（${localSlideWarnings[0]}）`
-              : UNEXTRACTABLE_VISUAL_WARNING_TEXT;
-          warnings.push({
-            sourceId,
-            sourceName,
-            page: slideNum,
-            kind,
-            reason: hasVlm
-              ? 'vlm_failed'
-              : kind === 'scanned'
-                ? 'scanned_no_vlm'
-                : 'formula_no_vlm',
-            message: `第 ${slideNum} 页：${warning}`,
-          });
+          if (hasVisualContent || droppedVisualCount > 0) {
+            // Unextractable SVG/vector/unsupported/oversized visual with 0 bitmaps: warn for manual review,
+            // never pre-mark bitmap VLM failure (not queued in JobEngine/Bridge anyway).
+            ocrStatus = 'skipped_no_vlm';
+            warning =
+              localSlideWarnings.length > 0
+                ? `${UNEXTRACTABLE_VISUAL_WARNING_TEXT}（${localSlideWarnings.join('；')}）`
+                : UNEXTRACTABLE_VISUAL_WARNING_TEXT;
+            warnings.push({
+              sourceId,
+              sourceName,
+              page: slideNum,
+              kind,
+              reason: kind === 'scanned' ? 'scanned_no_vlm' : 'formula_no_vlm',
+              message: `第 ${slideNum} 页：${warning}`,
+            });
+          } else {
+            // Native OMML/math text fully extracted, no unextracted visual objects: no OCR needed, no false warning.
+            ocrStatus = 'not_needed';
+            if (localSlideWarnings.length > 0) warning = localSlideWarnings.join('；');
+          }
         } else if (!hasVlm) {
           ocrStatus = 'skipped_no_vlm';
           warning = kind === 'scanned' ? SCAN_PAGE_WARNING_TEXT : FORMULA_DENSE_WARNING_TEXT;
+          if (localSlideWarnings.length > 0)
+            warning = `${warning}（${localSlideWarnings.join('；')}）`;
           warnings.push({
             sourceId,
             sourceName,
@@ -1990,9 +2046,11 @@ export async function parsePptxFile(
             reason: kind === 'scanned' ? 'scanned_no_vlm' : 'formula_no_vlm',
             message: `第 ${slideNum} 页：${warning}`,
           });
+        } else if (localSlideWarnings.length > 0) {
+          warning = localSlideWarnings.join('；');
         }
       } else if (localSlideWarnings.length > 0) {
-        warning = localSlideWarnings[0];
+        warning = localSlideWarnings.join('；');
       }
 
       pages.push({

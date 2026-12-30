@@ -2669,6 +2669,9 @@ export async function listBridgeTasks(
       const seg = [...segMap.values()].find(
         (s) => s.sourceId === src.id && s.kind === 'pdf_page' && s.page === p.page,
       );
+      // PPTX pages with 0 extracted bitmaps cannot be OCR'd via embedded bitmaps and reject vlm_done import:
+      // never list them as pending vlm_page tasks or wire them into downstream dependsOn (manual override handles them).
+      if (src.kind === 'pptx' && (seg?.slideImageIds?.length ?? 0) === 0) continue;
       const key = `${src.id}:${p.page}`;
       const manual = manualByKey.has(key);
       const vlmArt =

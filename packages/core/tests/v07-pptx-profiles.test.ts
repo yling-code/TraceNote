@@ -8,15 +8,20 @@ import {
   CourseNotesService,
   DEMO_COURSE_ID,
   MAX_XML_ATTRS_PER_ELEMENT,
+  MAX_XML_DEPTH,
   MAX_XML_NODES,
+  PptxXmlLimitError,
   ReadOnlyCourseError,
   ReadOnlyDemoError,
   ValidationError,
+  buildChapterRefContext,
   buildSyntheticPdf,
+  buildUniqueShortSourceLabels,
   chapterizeCourse,
   classifySourceExercisePages,
   computeStudyAnalytics,
   crc32Buffer,
+  expandAndValidateRefs,
   extractAnswerKeyEntriesFromPages,
   filterQuestionsByMistakeTag,
   formatCitationLabel,
@@ -27,8 +32,11 @@ import {
   parsePptxFile,
   parseXmlTree,
   readImageDimensions,
+  replaceDirAtomically,
   summarizeMistakeTags,
   writeZipArchiveToFile,
+  type Chapter,
+  type Course,
   type ModelProfile,
   type ProviderConfig,
   type Segment,
@@ -1893,6 +1901,736 @@ describe('v0.7.0 Dual-Model Audit Regressions (P0 / P1 / P2 / P3)', () => {
         activeProfileId: undefined,
         demoDismissed: false,
       });
+    }
+  });
+});
+
+/** Flip one byte inside a STORE (uncompressed) ZIP entry so inflate succeeds and real CRC32 verification fails. */
+async function flipStoredZipEntryByteForCrcFailure(
+  filePath: string,
+  entryName: string,
+): Promise<void> {
+  const buf = await fs.readFile(filePath);
+  const nameBytes = Buffer.from(entryName, 'utf8');
+  let found = false;
+  for (let i = 0; i + 30 <= buf.length; i++) {
+    if (buf.readUInt32LE(i) !== 0x04034b50) continue;
+    const nameLen = buf.readUInt16LE(i + 26);
+    const extraLen = buf.readUInt16LE(i + 28);
+    if (nameLen !== nameBytes.length) continue;
+    if (!buf.subarray(i + 30, i + 30 + nameLen).equals(nameBytes)) continue;
+    expect(buf.readUInt16LE(i + 8)).toBe(0); // STORE method required so corruption is pure CRC32 mismatch
+    const dataStart = i + 30 + nameLen + extraLen;
+    buf[dataStart + 16] = buf[dataStart + 16]! ^ 0xff;
+    found = true;
+    break;
+  }
+  expect(found).toBe(true);
+  await fs.writeFile(filePath, buf);
+
+  // Prove fault injection triggers a genuine ZIP CRC32 validation error (not a mocked error).
+  const zip = await openZipArchive(filePath);
+  try {
+    await expect(zip.readEntryBuffer(entryName)).rejects.toThrow(/CRC32/);
+  } finally {
+    await zip.close();
+  }
+}
+
+function buildCrcFaultFixtureEntries(): ZipWriteEntry[] {
+  const p = 'http://schemas.openxmlformats.org/presentationml/2006/main';
+  const a = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+  const r = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  return [
+    {
+      name: 'ppt/presentation.xml',
+      compress: false,
+      data: `<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="${p}" xmlns:r="${r}"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>`,
+    },
+    {
+      name: 'ppt/_rels/presentation.xml.rels',
+      compress: false,
+      data: `<?xml version="1.0" encoding="UTF-8"?><Relationships><Relationship Id="rId1" Type="${r}/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="${r}/slide" Target="slides/slide2.xml"/></Relationships>`,
+    },
+    {
+      name: 'ppt/slides/slide1.xml',
+      compress: false,
+      data: `<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="${p}" xmlns:a="${a}" xmlns:r="${r}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>第一页 CRC 故障测试标题</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>SLIDE_ONE_BODY_INTACT 第一页正文标记内容用于隔离测试。</a:t></a:r></a:p></p:txBody></p:sp><p:pic><p:blipFill><a:blip r:embed="rIdImg1"/></p:blipFill></p:pic></p:spTree></p:cSld></p:sld>`,
+    },
+    {
+      name: 'ppt/slides/_rels/slide1.xml.rels',
+      compress: false,
+      data: `<?xml version="1.0" encoding="UTF-8"?><Relationships><Relationship Id="rIdNotes1" Type="${r}/notesSlide" Target="../notesSlides/notesSlide1.xml"/><Relationship Id="rIdImg1" Type="${r}/image" Target="../media/crc-img.png"/></Relationships>`,
+    },
+    {
+      name: 'ppt/notesSlides/notesSlide1.xml',
+      compress: false,
+      data: `<?xml version="1.0" encoding="UTF-8"?><p:notes xmlns:p="${p}" xmlns:a="${a}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>UNIQUE_NOTES_CRC_MARKER 演讲者备注正文内容</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>`,
+    },
+    { name: 'ppt/media/crc-img.png', data: makeValidPng(48, 48, true), compress: false },
+    {
+      name: 'ppt/slides/slide2.xml',
+      compress: false,
+      data: `<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="${p}" xmlns:a="${a}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>第二页完好标题</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>SLIDE_TWO_CRC_INTACT 第二页正文必须完整保留且不受第一页故障影响。</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
+    },
+  ];
+}
+
+describe('v0.7.1 post-release dual-audit regressions (P1-1, P1-2, P1-3, P2-1, P2-2)', () => {
+  it('P1-1: 0-bitmap native OMML formula_dense and pure SVG slides never enter bitmap VLM queue, fail Job or block Bridge vlm_page/dependsOn (hasVlm=true/false)', async () => {
+    const dir = await makeTmpDir('cn-v071-p11-');
+    const dataDir = path.join(dir, 'data');
+    const pptxPath = path.join(dir, 'native-omml-and-svg.pptx');
+    const ommlXml = Array.from(
+      { length: 4 },
+      (_, i) =>
+        `<m:oMath><m:f><m:num><m:r><m:t>x+${i}</m:t></m:r></m:num><m:den><m:r><m:t>αβ</m:t></m:r></m:den></m:f><m:r><m:t>=∑</m:t></m:r></m:oMath>`,
+    ).join('');
+    const svgBytes = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/></svg>',
+      'utf8',
+    );
+
+    await writeSyntheticPptx(pptxPath, [
+      {
+        fileNum: 1,
+        title: '傅里叶变换频谱推导',
+        ommlXml,
+      },
+      {
+        fileNum: 2,
+        paragraphs: [{ text: '图' }],
+        images: [{ mediaName: 'vector-only.svg', bytes: svgBytes }],
+      },
+      {
+        fileNum: 3,
+        title: '正交函数族展开性质与物理意义',
+        paragraphs: [
+          {
+            text: '正交函数族之间的内积为零，使得连续信号能够在频域上分解为互不干扰的基波分量，这一性质构成频谱分析的数学基础。',
+          },
+          {
+            text: '在工程应用中，傅里叶系数描述了各次谐波的能量分布与相位关系，为系统带宽设计与滤波器参数选取提供依据。',
+          },
+        ],
+      },
+    ]);
+
+    // Direct parser check for both hasVlm=true and hasVlm=false
+    for (const hasVlm of [true, false]) {
+      const parsed = await parsePptxFile(pptxPath, 'src_p11_direct', 'native.pptx', hasVlm);
+      expect(parsed.pageCount).toBe(3);
+      const p0 = parsed.pages[0]!;
+      const s0 = parsed.segments[0]!;
+      expect(p0.mathSymbolCount).toBeGreaterThanOrEqual(8);
+      expect(p0.kind).toBe('formula_dense');
+      expect(p0.ocrStatus).toBe('not_needed');
+      expect(p0.warning).toBeUndefined();
+      expect(s0.warning).toBeUndefined();
+      expect(s0.slideImageIds).toBeUndefined();
+      expect(parsed.warnings.some((w) => w.page === 1)).toBe(false);
+
+      // Pure SVG 0-bitmap slide keeps explicit manual-review warning without pre-setting bitmap VLM failure
+      const p1 = parsed.pages[1]!;
+      expect(p1.kind).toBe('scanned');
+      expect(p1.ocrStatus).toBe('skipped_no_vlm');
+      expect(p1.warning).toBeTruthy();
+      expect(parsed.segments[1]!.slideImageIds).toBeUndefined();
+    }
+
+    const svc = new CourseNotesService({ dataDir });
+    try {
+      await svc.saveConfig({
+        vlm: makeProvider({
+          baseUrl: 'https://vlm-v071.example.com/v1',
+          apiKey: 'sk-test-v071-vlm-key',
+          model: 'test-v071-vlm',
+          supportsVision: true,
+        }),
+      });
+
+      const created = await svc.createCourse({
+        title: 'v0.7.1 无位图 VLM 隔离回归',
+        files: [{ name: 'native-omml-and-svg.pptx', filePath: pptxPath }],
+      });
+      const ing = await svc.ingestCourse(created.id);
+      const srcId = ing.course.sources[0]!.id;
+
+      // hasVlm=true ingest + JobEngine with mock VLM provider active
+      const bridgeBefore = await svc.listBridgeTasks(created.id);
+      expect(bridgeBefore.tasks.filter((t) => t.kind === 'vlm_page')).toEqual([]);
+      for (const t of bridgeBefore.tasks) {
+        expect(t.dependsOn.some((d) => d.startsWith(`vlm_page:${srcId}:`))).toBe(false);
+      }
+
+      const jobVlmTrue = await svc.startBuildJob(created.id, {
+        mode: 'full',
+        useMock: true,
+        mockVlm: true,
+        awaitCompletion: true,
+      });
+      expect(jobVlmTrue.status).toBe('completed');
+      expect(jobVlmTrue.failedUnits).toEqual([]);
+      expect(await svc.store.loadVlmPage(created.id, srcId, 1)).toBeNull();
+      expect(await svc.store.loadVlmPage(created.id, srcId, 2)).toBeNull();
+
+      // hasVlm=false ingest + JobEngine with mock VLM provider still active (queue filter must be image-based)
+      await svc.saveConfig({ vlm: null });
+      const reIng = await svc.ingestCourse(created.id);
+      expect(reIng.course.sources[0]!.pages?.[0]?.ocrStatus).toBe('not_needed');
+      expect(reIng.course.sources[0]!.pages?.[0]?.warning).toBeUndefined();
+
+      const jobVlmFalse = await svc.startBuildJob(created.id, {
+        mode: 'full',
+        useMock: true,
+        mockVlm: true,
+        awaitCompletion: true,
+      });
+      expect(jobVlmFalse.status).toBe('completed');
+      expect(jobVlmFalse.failedUnits).toEqual([]);
+
+      // Pure-text JobEngine run also completes cleanly
+      const jobPureText = await svc.startBuildJob(created.id, {
+        mode: 'full',
+        useMock: true,
+        mockVlm: false,
+        awaitCompletion: true,
+      });
+      expect(jobPureText.status).toBe('completed');
+      expect(jobPureText.failedUnits).toEqual([]);
+    } finally {
+      await svc.saveConfig({ vlm: null, llm: null }).catch(() => undefined);
+    }
+  });
+
+  it('P1-2a: isolates real ZIP CRC32 corruption in slide XML, slide .rels, and notes without aborting healthy slides', async () => {
+    const dir = await makeTmpDir('cn-v071-crc-');
+
+    // 1. slide1.xml data byte flipped -> CRC32 failure -> empty placeholder page, slide 2 intact
+    const slideCrcPath = path.join(dir, 'slide-crc.pptx');
+    await writeZipArchiveToFile(slideCrcPath, buildCrcFaultFixtureEntries());
+    await flipStoredZipEntryByteForCrcFailure(slideCrcPath, 'ppt/slides/slide1.xml');
+    const slideRes = await parsePptxFile(slideCrcPath, 'src_crc_s', 'slide-crc.pptx', false);
+    expect(slideRes.pageCount).toBe(2);
+    expect(slideRes.pages).toHaveLength(2);
+    expect(slideRes.segments).toHaveLength(2);
+    expect(slideRes.pages.map((p) => p.page)).toEqual([1, 2]);
+    expect(slideRes.segments.map((s) => [s.page, s.index])).toEqual([
+      [1, 0],
+      [2, 1],
+    ]);
+    expect(slideRes.segments[0]!.text).toBe('');
+    expect(slideRes.segments[0]!.pageKind).toBe('text');
+    expect(slideRes.pages[0]!.warning).toBeTruthy();
+    expect(slideRes.segments[0]!.warning).toContain('空页占位');
+    expect(slideRes.segments[1]!.slideBodyText).toContain('SLIDE_TWO_CRC_INTACT');
+    expect(slideRes.segments[1]!.text).toContain('SLIDE_TWO_CRC_INTACT');
+
+    // 2. slide1.xml.rels data byte flipped -> body preserved, notes & images skipped, exact localSlideWarnings surfaced
+    const relsCrcPath = path.join(dir, 'rels-crc.pptx');
+    await writeZipArchiveToFile(relsCrcPath, buildCrcFaultFixtureEntries());
+    await flipStoredZipEntryByteForCrcFailure(relsCrcPath, 'ppt/slides/_rels/slide1.xml.rels');
+    const relsRes = await parsePptxFile(relsCrcPath, 'src_crc_r', 'rels-crc.pptx', false);
+    expect(relsRes.pageCount).toBe(2);
+    expect(relsRes.segments[0]!.slideBodyText).toContain('SLIDE_ONE_BODY_INTACT');
+    expect(relsRes.segments[0]!.speakerNotes).toBeUndefined();
+    expect(relsRes.segments[0]!.text).not.toContain('UNIQUE_NOTES_CRC_MARKER');
+    expect(relsRes.segments[0]!.slideImageIds).toBeUndefined();
+    expect(relsRes.pages[0]!.warning).toContain('幻灯片关系文件损坏，已跳过备注与内嵌图片提取');
+    expect(relsRes.segments[0]!.warning).toContain('幻灯片关系文件损坏，已跳过备注与内嵌图片提取');
+    expect(relsRes.segments[1]!.slideBodyText).toContain('SLIDE_TWO_CRC_INTACT');
+
+    // 3. notesSlide1.xml data byte flipped -> body & image preserved, notes cleared + warning
+    const notesCrcPath = path.join(dir, 'notes-crc.pptx');
+    await writeZipArchiveToFile(notesCrcPath, buildCrcFaultFixtureEntries());
+    await flipStoredZipEntryByteForCrcFailure(notesCrcPath, 'ppt/notesSlides/notesSlide1.xml');
+    const notesRes = await parsePptxFile(notesCrcPath, 'src_crc_n', 'notes-crc.pptx', false);
+    expect(notesRes.pageCount).toBe(2);
+    expect(notesRes.segments[0]!.slideBodyText).toContain('SLIDE_ONE_BODY_INTACT');
+    expect(notesRes.segments[0]!.speakerNotes).toBeUndefined();
+    expect(notesRes.segments[0]!.text).not.toContain('UNIQUE_NOTES_CRC_MARKER');
+    expect(notesRes.segments[0]!.slideImageIds).toHaveLength(1);
+    expect(notesRes.pages[0]!.warning).toContain('演讲者备注读取失败');
+    expect(notesRes.segments[0]!.warning).toContain('演讲者备注读取失败');
+    expect(notesRes.segments[1]!.slideBodyText).toContain('SLIDE_TWO_CRC_INTACT');
+  });
+
+  it('P1-2b: hard-rejects XML node/attr/depth/byte-size resource bombs with PptxXmlLimitError (never local-degraded)', async () => {
+    const nodeBomb = `<r>${'<a/>'.repeat(MAX_XML_NODES + 5)}</r>`;
+    expect(() => parseXmlTree(nodeBomb)).toThrow(PptxXmlLimitError);
+    expect(() => parseXmlTree(nodeBomb)).toThrow(ValidationError);
+
+    const depthBomb = `${'<x>'.repeat(MAX_XML_DEPTH + 10)}${'</x>'.repeat(MAX_XML_DEPTH + 10)}`;
+    expect(() => parseXmlTree(depthBomb)).toThrow(PptxXmlLimitError);
+
+    const attrs = Array.from({ length: MAX_XML_ATTRS_PER_ELEMENT + 5 }, (_, i) => `k${i}="v"`).join(
+      ' ',
+    );
+    expect(() => parseXmlTree(`<r ${attrs}/>`)).toThrow(PptxXmlLimitError);
+
+    const dir = await makeTmpDir('cn-v071-bomb-');
+    const p = 'http://schemas.openxmlformats.org/presentationml/2006/main';
+    const a = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+
+    // Depth bomb inside slide1.xml must escape slide XML local catch as PptxXmlLimitError
+    const slideBombPath = path.join(dir, 'slide-bomb.pptx');
+    const slideEntries = buildCrcFaultFixtureEntries().map((e) =>
+      e.name === 'ppt/slides/slide1.xml'
+        ? {
+            ...e,
+            data: `<?xml version="1.0"?><p:sld xmlns:p="${p}" xmlns:a="${a}"><p:cSld><p:spTree>${'<x>'.repeat(MAX_XML_DEPTH + 5)}${'</x>'.repeat(MAX_XML_DEPTH + 5)}</p:spTree></p:cSld></p:sld>`,
+          }
+        : e,
+    );
+    await writeZipArchiveToFile(slideBombPath, slideEntries);
+    await expect(parsePptxFile(slideBombPath, 'src_b1', 'b.pptx', false)).rejects.toThrow(
+      PptxXmlLimitError,
+    );
+
+    // Notes XML >2 MiB byte cap must hard-reject with PptxXmlLimitError via explicit size check
+    const sizeBombPath = path.join(dir, 'notes-size-bomb.pptx');
+    const sizeEntries = buildCrcFaultFixtureEntries().map((e) =>
+      e.name === 'ppt/notesSlides/notesSlide1.xml'
+        ? {
+            name: e.name,
+            compress: false,
+            data: `<p:notes xmlns:p="${p}" xmlns:a="${a}"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>${'注'.repeat(800_000)}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>`,
+          }
+        : e,
+    );
+    await writeZipArchiveToFile(sizeBombPath, sizeEntries);
+    await expect(parsePptxFile(sizeBombPath, 'src_b2', 's.pptx', false)).rejects.toThrow(
+      PptxXmlLimitError,
+    );
+  });
+
+  it('P1-3: VLM hydration everywhere rejects inputHash/imageFingerprint mismatch, excludes verifiedPages and marks chapter not-ready', async () => {
+    const dir = await makeTmpDir('cn-v071-p13-');
+    const dataDir = path.join(dir, 'data');
+    const pptxPath = path.join(dir, 'stale-vlm.pptx');
+    await writeSyntheticPptx(pptxPath, [
+      {
+        fileNum: 1,
+        title: '信号系统脉冲响应与卷积性质',
+        paragraphs: [
+          { text: '脉冲响应描述了线性时不变系统对单位冲激输入的内在响应特征，是时域分析的基石。' },
+          {
+            text: '卷积积分把任意输入信号分解为冲激函数的线性组合，从而建立输入、系统与输出之间的确定关系。',
+          },
+        ],
+      },
+      {
+        fileNum: 2,
+        paragraphs: [{ text: '图' }],
+        images: [{ mediaName: 'stale-fig.png', bytes: makeValidPng(48, 48, true) }],
+      },
+    ]);
+
+    const svc = new CourseNotesService({ dataDir });
+    const created = await svc.createCourse({
+      title: 'v0.7.1 VLM 水合哈希一致性',
+      files: [{ name: 'stale-vlm.pptx', filePath: pptxPath }],
+    });
+    const ing = await svc.ingestCourse(created.id);
+    const srcId = ing.course.sources[0]!.id;
+    const chapter = ing.chapters.find((c) => (c.pageStart ?? 1) <= 2 && (c.pageEnd ?? 1) >= 2)!;
+    expect(chapter).toBeDefined();
+
+    // Produce a valid bridge VLM cache for slide 2 and bridge lecture chapter notes
+    const vlmExp = await svc.exportBridgeTask(created.id, `vlm_page:${srcId}:2`, {
+      renderPng: true,
+    });
+    await svc.importBridgeResult(created.id, `vlm_page:${srcId}:2`, {
+      rawText: JSON.stringify({ text: 'STALE_OCR_MARKER_视觉识别独有文本内容' }),
+      expectedSnapshotHash: vlmExp.snapshotHash,
+    });
+
+    const lecExp = await svc.exportBridgeTask(created.id, `lecture_chapter:${chapter.id}`);
+    const rA = lecExp.allowedRefs[0]!;
+    const rB = lecExp.allowedRefs[1] ?? rA;
+    await svc.importBridgeResult(created.id, `lecture_chapter:${chapter.id}`, {
+      rawText: JSON.stringify({
+        summary: {
+          overview: '本章讲解脉冲响应与卷积性质及视觉图注要点。',
+          keyTakeaways: [{ text: '卷积建立输入输出关系。', refs: [rA] }],
+          examFocus: [{ text: '结合图注理解系统响应。', refs: [rB] }],
+        },
+        formulas: [
+          {
+            name: '卷积关系',
+            latex: 'y(t) = x(t) * h(t)',
+            variables: 'x: 输入，h: 冲激响应',
+            conditions: '线性时不变系统',
+            refs: [rA],
+          },
+        ],
+        full: {
+          concepts: [
+            { title: '脉冲响应', explanation: '单位冲激激励下的零状态响应。', refs: [rA] },
+          ],
+          derivations: [],
+          examples: [],
+          pitfalls: [],
+        },
+        supplements: [],
+        questions: [
+          {
+            type: 'short_answer',
+            difficulty: 'medium',
+            stem: '简述脉冲响应的物理含义。',
+            answer: '单位冲激输入下的系统零状态响应。',
+            explanation: '由线性时不变系统定义直接给出。',
+            refs: [rA],
+          },
+        ],
+      }),
+      expectedSnapshotHash: lecExp.snapshotHash,
+    });
+
+    type LoadHydratedFn = (
+      course: Course,
+    ) => Promise<{ segMap: Map<string, Segment>; verifiedPages: Set<string> }>;
+    const callLoadHydrated = (course: Course) =>
+      (
+        svc as unknown as { loadHydratedCourseSegments: LoadHydratedFn }
+      ).loadHydratedCourseSegments.call(svc, course);
+
+    // Positive control: valid cache hydrates everywhere and yields ready chapter
+    const courseBefore = (await svc.store.loadCourse(created.id))!;
+    expect(courseBefore.sources[0]!.pages?.find((p) => p.page === 2)?.ocrStatus).toBe('vlm_done');
+    const hydBefore = await callLoadHydrated(courseBefore);
+    expect(hydBefore.verifiedPages.has(`${srcId}:2`)).toBe(true);
+    const segsBefore = await svc.getSourceSegments(created.id, srcId);
+    expect(segsBefore.segments.find((s) => s.page === 2)?.vlmOcrText).toContain('STALE_OCR_MARKER');
+    const ovBefore = await svc.getCourseOverview(created.id);
+    expect(ovBefore?.chapters.find((c) => c.id === chapter.id)?.notesStatus).toBe('ready');
+
+    // Tamper on-disk VLM artifact inputHash (simulating old pre-fingerprint or mismatched-image cache) while ocrStatus stays vlm_done
+    const art = (await svc.store.loadVlmPage(created.id, srcId, 2))!;
+    const badHash = art.inputHash === 'f'.repeat(16) ? 'e'.repeat(16) : 'f'.repeat(16);
+    await svc.store.saveVlmPage(created.id, { ...art, inputHash: badHash });
+    const courseAfter = (await svc.store.loadCourse(created.id))!;
+    expect(courseAfter.sources[0]!.pages?.find((p) => p.page === 2)?.ocrStatus).toBe('vlm_done');
+
+    // 1. getSourceSegments must not show invalid OCR
+    const segsAfter = await svc.getSourceSegments(created.id, srcId);
+    const seg2After = segsAfter.segments.find((s) => s.page === 2)!;
+    expect(seg2After.vlmOcrText).toBeUndefined();
+    expect(seg2After.text).not.toContain('STALE_OCR_MARKER');
+
+    // 2. loadHydratedCourseSegments must not count page into verifiedPages nor feed OCR to LLM segMap
+    const hydAfter = await callLoadHydrated(courseAfter);
+    expect(hydAfter.verifiedPages.has(`${srcId}:2`)).toBe(false);
+    const hydSeg2 = [...hydAfter.segMap.values()].find(
+      (s) => s.sourceId === srcId && s.page === 2,
+    )!;
+    expect(hydSeg2.vlmOcrText).toBeUndefined();
+    expect(hydSeg2.text).not.toContain('STALE_OCR_MARKER');
+
+    // 3. getCourseOverview must not mark chapter ready from unverified VLM cache
+    const ovAfter = await svc.getCourseOverview(created.id);
+    expect(ovAfter?.chapters.find((c) => c.id === chapter.id)?.notesStatus).toBe('pending');
+
+    // Consistent with Bridge task status & LLM tutor/solve hydration helper
+    const btAfter = await svc.listBridgeTasks(created.id);
+    expect(btAfter.tasks.find((t) => t.taskId === `vlm_page:${srcId}:2`)?.status).toBe('pending');
+  });
+
+  it('P2-1: replaceDirAtomically swaps cleanly and restores 100% of old directory on step-2 rename failure', async () => {
+    const dir = await makeTmpDir('cn-v071-swap-');
+    const targetDir = path.join(dir, 'slide-media-target');
+    const stagingDir = path.join(dir, 'slide-media-staging');
+    const oldFiles: Record<string, string> = {
+      'old-a.png': 'OLD_BYTES_A',
+      'old-b.png': 'OLD_BYTES_B',
+    };
+
+    const seedOldTarget = async () => {
+      await fs.rm(targetDir, { recursive: true, force: true });
+      await fs.mkdir(targetDir, { recursive: true });
+      for (const [name, content] of Object.entries(oldFiles)) {
+        await fs.writeFile(path.join(targetDir, name), content);
+      }
+    };
+    const seedStaging = async () => {
+      await fs.rm(stagingDir, { recursive: true, force: true });
+      await fs.mkdir(stagingDir, { recursive: true });
+      await fs.writeFile(path.join(stagingDir, 'new-c.png'), 'NEW_BYTES_C');
+    };
+
+    // 1. Happy path: new dir fully replaces old dir, stale files removed, no .bak residue
+    await seedOldTarget();
+    await seedStaging();
+    await replaceDirAtomically(stagingDir, targetDir);
+    expect(await fs.readdir(targetDir)).toEqual(['new-c.png']);
+    expect(await fs.readFile(path.join(targetDir, 'new-c.png'), 'utf8')).toBe('NEW_BYTES_C');
+    expect(await fs.stat(stagingDir).catch(() => null)).toBeNull();
+    expect((await fs.readdir(dir)).filter((n) => n.includes('.bak-'))).toEqual([]);
+
+    // 2. Step-2 rename fails persistently with EPERM -> old files restored byte-for-byte, no .bak residue
+    await seedOldTarget();
+    await seedStaging();
+    const realRename = fs.rename.bind(fs);
+    const epermSpy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(stagingDir)) {
+        const err = new Error('EPERM: simulated Windows directory lock') as NodeJS.ErrnoException;
+        err.code = 'EPERM';
+        throw err;
+      }
+      return realRename(from, to);
+    });
+    try {
+      await expect(replaceDirAtomically(stagingDir, targetDir)).rejects.toThrow('EPERM');
+    } finally {
+      epermSpy.mockRestore();
+    }
+    const afterEpermFiles = (await fs.readdir(targetDir)).sort();
+    expect(afterEpermFiles).toEqual(Object.keys(oldFiles).sort());
+    for (const [name, content] of Object.entries(oldFiles)) {
+      expect(await fs.readFile(path.join(targetDir, name), 'utf8')).toBe(content);
+    }
+    expect((await fs.readdir(dir)).filter((n) => n.includes('.bak-'))).toEqual([]);
+
+    // 3. Non-retryable immediate failure on second rename also rolls back cleanly
+    await seedOldTarget();
+    await seedStaging();
+    const invalSpy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(stagingDir)) {
+        const err = new Error('EINVAL: simulated swap failure') as NodeJS.ErrnoException;
+        err.code = 'EINVAL';
+        throw err;
+      }
+      return realRename(from, to);
+    });
+    try {
+      await expect(replaceDirAtomically(stagingDir, targetDir)).rejects.toThrow('EINVAL');
+    } finally {
+      invalSpy.mockRestore();
+    }
+    expect((await fs.readdir(targetDir)).sort()).toEqual(Object.keys(oldFiles).sort());
+    for (const [name, content] of Object.entries(oldFiles)) {
+      expect(await fs.readFile(path.join(targetDir, name), 'utf8')).toBe(content);
+    }
+    expect((await fs.readdir(dir)).filter((n) => n.includes('.bak-'))).toEqual([]);
+
+    // 4. No pre-existing targetDir + step-2 failure -> targetDir stays absent (no phantom partial dir)
+    const absentTarget = path.join(dir, 'absent-target');
+    const staging2 = path.join(dir, 'staging-2');
+    await fs.mkdir(staging2, { recursive: true });
+    await fs.writeFile(path.join(staging2, 'x.png'), 'X');
+    const spy2 = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(staging2)) {
+        const err = new Error('EACCES: simulated failure') as NodeJS.ErrnoException;
+        err.code = 'EACCES';
+        throw err;
+      }
+      return realRename(from, to);
+    });
+    try {
+      await expect(replaceDirAtomically(staging2, absentTarget)).rejects.toThrow('EACCES');
+    } finally {
+      spy2.mockRestore();
+    }
+    expect(await fs.stat(absentTarget).catch(() => null)).toBeNull();
+  });
+
+  it('P2-2: multi-source PPTX labels never collide even with identical 8-char prefixes or identical names, and roundtrip via parseCitationLabel', async () => {
+    const nameA = '第01章复习资料A.pptx';
+    const nameB = '第01章复习资料B.pptx';
+    const helperMap = buildUniqueShortSourceLabels([
+      { id: 'srcA', name: nameA },
+      { id: 'srcB', name: nameB },
+    ]);
+    const lA = helperMap.get('srcA')!;
+    const lB = helperMap.get('srcB')!;
+    expect(lA).not.toBe(lB);
+    expect(lA).toBe('第01章复习资料A');
+    expect(lB).toBe('第01章复习资料B');
+
+    for (const [prefix, page] of [
+      [lA, 3],
+      [lB, 5],
+    ] as const) {
+      const label = formatCitationLabel({ kind: 'pptx', page }, prefix, { preShortened: true });
+      expect(label).toBe(`ppt:${prefix}·p${page}`);
+      expect(parseCitationLabel(label)).toEqual({
+        kind: 'pptx',
+        page,
+        sourcePrefix: prefix,
+      });
+    }
+
+    // Real citation-validator integration: labels emitted into notes/quiz/Anki/formula exports are unique & reversible
+    const mkSource = (id: string, name: string, order: number): Source => ({
+      id,
+      courseId: 'crs_p22',
+      order,
+      kind: 'pptx',
+      name,
+      relativePath: `raw/${order + 1}.pptx`,
+      byteSize: 1000,
+      sha256: String(order + 1)
+        .repeat(64)
+        .slice(0, 64),
+      pageCount: 3,
+      pages: [1, 2, 3].map((p) => ({
+        page: p,
+        kind: 'text',
+        charCount: 80,
+        imageOpCount: 0,
+        mathSymbolCount: 0,
+        garbledCount: 0,
+        ocrStatus: 'not_needed',
+      })),
+      charCount: 240,
+      createdAt: new Date().toISOString(),
+    });
+    const srcA = mkSource('src_ppt_a', nameA, 0);
+    const srcB = mkSource('src_ppt_b', nameB, 1);
+    const sources = [srcA, srcB];
+    const segs: Segment[] = [
+      {
+        id: 'seg_a_p3',
+        sourceId: srcA.id,
+        kind: 'pdf_page',
+        index: 2,
+        page: 3,
+        pageKind: 'text',
+        text: '复习资料 A 第 3 页核心定理与推导内容。',
+        slideBodyText: '复习资料 A 第 3 页核心定理与推导内容。',
+      },
+      {
+        id: 'seg_b_p3',
+        sourceId: srcB.id,
+        kind: 'pdf_page',
+        index: 2,
+        page: 3,
+        pageKind: 'text',
+        text: '复习资料 B 第 3 页核心定理与推导内容。',
+        slideBodyText: '复习资料 B 第 3 页核心定理与推导内容。',
+      },
+    ];
+    const segmentMap = new Map(segs.map((s) => [s.id, s]));
+    for (const src of sources) {
+      const ch: Chapter = {
+        id: `ch_${src.id}`,
+        courseId: 'crs_p22',
+        index: 1,
+        title: `章节 ${src.id}`,
+        level: 0,
+        kind: 'lecture',
+        origin: 'semantic_chunk',
+        pdfSourceId: src.id,
+        pageStart: 3,
+        pageEnd: 3,
+        pdfSegmentIds: segs.filter((s) => s.sourceId === src.id).map((s) => s.id),
+        transcriptSegmentIds: [],
+        alignment: null,
+        charCount: 80,
+        warnings: [],
+      };
+      const ctx = buildChapterRefContext({
+        chapter: ch,
+        modality: 'pdf_only',
+        pureTextMode: true,
+        sources,
+        segmentMap,
+      });
+      const res = expandAndValidateRefs(ctx.pdfRefs, ctx);
+      expect(res.citations).toHaveLength(1);
+      expect(res.citations[0]!.kind).toBe('pptx');
+      expect(res.citations[0]!.sourceId).toBe(src.id);
+      const parsed = parseCitationLabel(res.citations[0]!.label);
+      expect(parsed?.kind).toBe('pptx');
+      expect(parsed?.page).toBe(3);
+      expect(parsed?.sourcePrefix).toBe(helperMap.get(src.id === srcA.id ? 'srcA' : 'srcB'));
+    }
+
+    // Both chapters' emitted labels together must be pairwise distinct strings
+    const chBothA: Chapter = {
+      id: 'ch_both_a',
+      courseId: 'crs_p22',
+      index: 1,
+      title: '共享引用测试章',
+      level: 0,
+      kind: 'lecture',
+      origin: 'semantic_chunk',
+      pdfSourceId: srcA.id,
+      pageStart: 3,
+      pageEnd: 3,
+      pdfSegmentIds: segs.map((s) => s.id),
+      transcriptSegmentIds: [],
+      alignment: null,
+      charCount: 160,
+      warnings: [],
+    };
+    const ctxBoth = buildChapterRefContext({
+      chapter: chBothA,
+      modality: 'pdf_only',
+      pureTextMode: true,
+      sources,
+      segmentMap,
+    });
+    const labelsBoth = expandAndValidateRefs(ctxBoth.pdfRefs, ctxBoth).citations.map(
+      (c) => c.label,
+    );
+    expect(labelsBoth).toHaveLength(2);
+    expect(new Set(labelsBoth).size).toBe(2);
+    expect(labelsBoth.every((l) => l.startsWith('ppt:'))).toBe(true);
+
+    // Identical file names fallback (`(2)` suffix) stays unique & roundtrips without re-truncation
+    const dupMap = buildUniqueShortSourceLabels([
+      { id: 'dup1', name: '同名讲义.pptx' },
+      { id: 'dup2', name: '同名讲义.pptx' },
+    ]);
+    const d1 = dupMap.get('dup1')!;
+    const d2 = dupMap.get('dup2')!;
+    expect(d1).not.toBe(d2);
+    for (const prefix of [d1, d2]) {
+      const label = formatCitationLabel({ kind: 'pptx', page: 7 }, prefix, { preShortened: true });
+      expect(parseCitationLabel(label)).toEqual({
+        kind: 'pptx',
+        page: 7,
+        sourcePrefix: prefix,
+      });
+      expect(label).toContain(prefix);
+    }
+
+    // Multi-source PPTX answer-key citations also use collision-free prefixes
+    const akEntries = await extractAnswerKeyEntriesFromPages({
+      singleAnswerKeySource: false,
+      pages: [
+        {
+          sourceId: 'src_ak_a',
+          sourceName: nameA,
+          sourceKind: 'pptx',
+          page: 1,
+          segmentId: 'seg_ak_a1',
+          text: '1. A\n解析：概念甲对应选项 A。',
+        },
+        {
+          sourceId: 'src_ak_b',
+          sourceName: nameB,
+          sourceKind: 'pptx',
+          page: 1,
+          segmentId: 'seg_ak_b1',
+          text: '1. C\n解析：概念乙对应选项 C。',
+        },
+      ],
+    });
+    const akCites = akEntries.flatMap((e) => e.citations);
+    const akSourceIds = new Set(akCites.map((c) => c.sourceId));
+    expect(akSourceIds.has('src_ak_a')).toBe(true);
+    expect(akSourceIds.has('src_ak_b')).toBe(true);
+    const labelToSources = new Map<string, Set<string>>();
+    for (const c of akCites) {
+      const set = labelToSources.get(c.label) ?? new Set<string>();
+      if (c.sourceId) set.add(c.sourceId);
+      labelToSources.set(c.label, set);
+    }
+    for (const [label, sids] of labelToSources) {
+      expect(sids.size).toBe(1);
+      expect(parseCitationLabel(label)?.kind).toBe('pptx');
     }
   });
 });

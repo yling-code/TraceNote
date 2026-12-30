@@ -512,7 +512,7 @@ test.describe('TraceNote v0.7.0 Local Mode E2E Regression', () => {
     const versionSection = page.getByTestId('version-update-section');
     await expect(versionSection).toBeVisible();
     await expect(versionSection).toContainText(`v${ROOT_PKG_VERSION}`);
-    await expect(versionSection).toContainText('v0.7.0');
+    await expect(versionSection).toContainText('v0.7.1');
     await expect(page.getByTestId('fetch-llm-models-btn')).toBeVisible();
     const checkUpdateBtn = page.getByTestId('check-update-btn');
     await expect(checkUpdateBtn).toBeVisible();

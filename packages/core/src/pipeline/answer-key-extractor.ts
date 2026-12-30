@@ -9,7 +9,7 @@ import {
   type QuestionAnswerStatus,
   type SourceKind,
 } from '../types/schemas.js';
-import { formatCitationLabel } from '../utils/citation-format.js';
+import { buildUniqueShortSourceLabels, formatCitationLabel } from '../utils/citation-format.js';
 import { resolveQuestionAnswerStatus } from '../utils/diagram-utils.js';
 import { repairAndParseJson } from '../utils/json-repair.js';
 
@@ -441,13 +441,18 @@ function makeAnswerKeyCitation(
     quote?: string;
   },
   singleAnswerKeySource: boolean,
+  uniqueShortPrefix?: string,
 ): Citation {
   const citeKind: CitationKind = pageRec.sourceKind === 'pptx' ? 'pptx' : 'pdf';
   const label = singleAnswerKeySource
     ? citeKind === 'pptx'
       ? `ppt:答案册·p${pageRec.page}`
       : `答案册·p${pageRec.page}`
-    : formatCitationLabel({ kind: citeKind, page: pageRec.page }, pageRec.sourceName);
+    : formatCitationLabel(
+        { kind: citeKind, page: pageRec.page },
+        uniqueShortPrefix ?? pageRec.sourceName,
+        uniqueShortPrefix ? { preShortened: true } : undefined,
+      );
   return {
     kind: citeKind,
     label,
@@ -506,6 +511,14 @@ export async function extractAnswerKeyEntriesFromPages(params: {
 
   const singleSource =
     params.singleAnswerKeySource ?? new Set(ordered.map((p) => p.sourceId)).size <= 1;
+  const sourceInputs: Array<{ id: string; name: string }> = [];
+  const seenSourceIds = new Set<string>();
+  for (const p of ordered) {
+    if (seenSourceIds.has(p.sourceId)) continue;
+    seenSourceIds.add(p.sourceId);
+    sourceInputs.push({ id: p.sourceId, name: p.sourceName });
+  }
+  const uniqueShortLabels = buildUniqueShortSourceLabels(sourceInputs);
 
   // Pass 1: sniff dominant numbering style per source so sub-steps don't split compound problems
   const styleBySource = new Map<
@@ -558,7 +571,7 @@ export async function extractAnswerKeyEntriesFromPages(params: {
       if (seenPages.has(k)) continue;
       seenPages.add(k);
       pages.push(pr.page);
-      citations.push(makeAnswerKeyCitation(pr, singleSource));
+      citations.push(makeAnswerKeyCitation(pr, singleSource, uniqueShortLabels.get(pr.sourceId)));
     }
     entries.push({
       sourceNumber: currentEntry.sourceNumber,

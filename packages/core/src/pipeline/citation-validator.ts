@@ -9,8 +9,8 @@ import type {
   Source,
   SupplementItem,
 } from '../types/schemas.js';
-import { buildUniquePdfGroupTitles, isCoursewareSourceKind } from '../utils/chapter-groups.js';
-import { formatCitationLabel, shortSourceLabel } from '../utils/citation-format.js';
+import { isCoursewareSourceKind } from '../utils/chapter-groups.js';
+import { buildUniqueShortSourceLabels, formatCitationLabel } from '../utils/citation-format.js';
 import { containmentRatio } from '../utils/text-utils.js';
 
 export interface RefEntry {
@@ -50,25 +50,10 @@ export function buildChapterRefContext(params: {
     (s) => isCoursewareSourceKind(s.kind) && s.contentMode !== 'answer_key',
   );
   const bodyCoursewareCnt = bodyCoursewareSources.length;
-  const uniqueGroupTitles = buildUniquePdfGroupTitles(params.sources);
-  // Disambiguate short labels across same-kind courseware sources so two files sharing the first 8 chars never collide
-  const uniqueCoursewareCiteLabels = new Map<string, string>();
-  const usedShortByKind = new Map<string, Set<string>>();
-  for (const s of [...bodyCoursewareSources].sort((a, b) => a.order - b.order)) {
-    const kindKey = s.kind === 'pptx' ? 'pptx' : 'pdf';
-    const used = usedShortByKind.get(kindKey) ?? new Set<string>();
-    usedShortByKind.set(kindKey, used);
-    const fullUnique = uniqueGroupTitles.get(s.id) ?? s.name;
-    const baseShort = shortSourceLabel(fullUnique);
-    let candidate = baseShort;
-    let n = 2;
-    while (used.has(candidate)) {
-      const suffix = `(${n++})`;
-      candidate = `${baseShort.slice(0, Math.max(1, 8 - suffix.length))}${suffix}`;
-    }
-    used.add(candidate);
-    uniqueCoursewareCiteLabels.set(s.id, candidate);
-  }
+  // Disambiguate short labels across body courseware sources so two files sharing the first 8 chars never collide
+  const uniqueCoursewareCiteLabels = buildUniqueShortSourceLabels(
+    [...bodyCoursewareSources].sort((a, b) => a.order - b.order),
+  );
   const trCnt = params.sources.filter(
     (s) => !isCoursewareSourceKind(s.kind) && s.hasTimestamps,
   ).length;
@@ -188,7 +173,11 @@ function toCitation(entry: RefEntry, ctx: ChapterRefContext, isFormula: boolean)
             : 'high';
     return {
       kind: citeKind,
-      label: formatCitationLabel({ kind: citeKind, page }, multi),
+      label: formatCitationLabel(
+        { kind: citeKind, page },
+        multi,
+        entry.uniqueSourceLabel ? { preShortened: true } : undefined,
+      ),
       sourceId: entry.source.id,
       segmentId: seg.id,
       page,

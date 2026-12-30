@@ -769,7 +769,12 @@ export class JobEngine {
         const pdfPath = this.store.resolveCourseSubpath(courseId, src.relativePath);
         for (const sid of ch.pdfSegmentIds) {
           const seg = segMap.get(sid);
-          if (seg?.page && seg.pageKind && seg.pageKind !== 'text') {
+          if (
+            seg?.page &&
+            seg.pageKind &&
+            seg.pageKind !== 'text' &&
+            (src.kind !== 'pptx' || (seg.slideImageIds?.length ?? 0) > 0)
+          ) {
             const k = `${src.id}:${seg.page}`;
             if (manualByPageKey.has(k)) continue;
             if (!seenVlmKey.has(k)) {
@@ -796,7 +801,12 @@ export class JobEngine {
         const pdfPath = this.store.resolveCourseSubpath(courseId, src.relativePath);
         for (const seg of segMap.values()) {
           if (seg.sourceId !== src.id || seg.kind !== 'pdf_page') continue;
-          if (seg.page && seg.pageKind && seg.pageKind !== 'text') {
+          if (
+            seg.page &&
+            seg.pageKind &&
+            seg.pageKind !== 'text' &&
+            (src.kind !== 'pptx' || (seg.slideImageIds?.length ?? 0) > 0)
+          ) {
             const k = `${src.id}:${seg.page}`;
             if (manualByPageKey.has(k)) continue;
             if (!seenVlmKey.has(k)) {
@@ -1082,23 +1092,38 @@ export class JobEngine {
           pageMetaIndex.set(`${s.id}:${p.page}`, p);
         }
       }
+      const effectiveSourceById = new Map(effectiveSources.map((s) => [s.id, s]));
+      const vlmHydrateTargetModel = resolveEffectiveVlm(config)?.model ?? null;
       for (const [id, seg] of segMap.entries()) {
         if (seg.kind !== 'pdf_page' || seg.page === undefined) continue;
         const pageKey = `${seg.sourceId}:${seg.page}`;
         const pageMeta = pageMetaIndex.get(pageKey);
+        const srcMeta = effectiveSourceById.get(seg.sourceId);
         const manualOverride = manualByPageKey.get(pageKey) ?? null;
-        let vlmArt = vlmArtifactByKey.get(pageKey) ?? null;
-        if (!vlmArt && !manualOverride && pageMeta?.ocrStatus === 'vlm_done') {
-          vlmArt = await this.store.loadVlmPage(courseId, seg.sourceId, seg.page);
+        let vlmRaw = vlmArtifactByKey.get(pageKey) ?? null;
+        if (!vlmRaw && !manualOverride && pageMeta?.ocrStatus === 'vlm_done') {
+          vlmRaw = await this.store.loadVlmPage(courseId, seg.sourceId, seg.page);
         }
+        const vlmValid =
+          !manualOverride &&
+          srcMeta &&
+          vlmRaw &&
+          isVlmPageArtifactValid({
+            artifact: vlmRaw,
+            source: srcMeta,
+            page: seg.page,
+            isExercisePage: pageMeta?.isExercisePage,
+            targetModel: vlmHydrateTargetModel,
+            slideImageIds: seg.slideImageIds,
+          })
+            ? vlmRaw
+            : null;
         const hyd = hydrateSegmentText({
           segment: seg,
           pageMeta,
-          vlmArtifact: vlmArt,
+          vlmArtifact: vlmValid,
           manualOverride,
-          allowVlm:
-            !manualOverride &&
-            (vlmArtifactByKey.has(pageKey) || pageMeta?.ocrStatus === 'vlm_done'),
+          allowVlm: !manualOverride && vlmValid !== null,
         });
         segMap.set(id, hyd.segment);
         if (hyd.verified && (hyd.source === 'manual' || hyd.source === 'vlm')) {
