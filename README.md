@@ -9,6 +9,7 @@
 **PDF / 原生 PPTX 课件 / 习题册 / 答案册 + 课堂逐字稿 → 可跳页溯源的三层笔记 + 原书错题刷题库 + 3D 翻卡（纯本地运行）**
 
 - **0 门槛开箱即用**：[**下载 Windows 免安装便携版（GitHub Releases）**](https://github.com/yling-code/TraceNote/releases)，解压双击即以独立窗口启动，内置免 API Key 高数示例课（本地随时可一键移除且重启永不复活，也可在设置页恢复），不用装任何开发环境
+- **v0.7.2 体验精修与门面刷新**：预估卡片精准扣除磁盘有效 VLM 识图缓存并清晰展示 **`已缓存 X 页 · 需新扫 Y 页`**（全命中提示零视觉费用）；「构建」页新增一键 **「重切章并重建（保留识图）」**，按最新规则跳过封面/目录/参考文献重新切章同时 **100% 保留 VLM 识图缓存、错题本与个人笔记**；三栏阅读器新增 **PDF/PPTX ↔ 笔记可拖拽调宽分隔线**（双击复位、自动记忆宽度、窄屏与打印自动隐藏）
 - **v0.7.1 发版后可靠性补丁**：修复 0 位图原生公式页/矢量图页误进 VLM 队列或阻塞桥接依赖的问题；区分 XML 炸弹上限与真实 ZIP CRC 损坏做单页/备注/关系局部隔离；所有 VLM 水合入口统一 `inputHash` + 图片指纹校验；课件图片目录采用可回滚双 rename 交换；多源引用短标签防碰撞消歧
 - **原生 `.pptx` 课件解析 + 丝滑阅读翻页 + 多模型方案与错因快刷（v0.7.0 新增）**：纯 JS 零新增依赖解析 `.pptx` 课件（严格按演示顺序提取标题、列表、表格、Office 数学公式、内嵌图片与独立 **演讲者备注**，纯图幻灯片无需 `pdftoppm` 即可直连 VLM 识图与看图追问）；PDF / 幻灯片阅读器支持 **悬浮边缘翻页按钮、点击页码输入直达与防连跳滚轮边界翻页**；首页支持 **移除示例课、课程置顶、归档折叠与分类标签**；设置页支持保存最多 20 套 **多模型配置方案** 一键切换；刷题页支持 **专注单题键盘快刷（`Space` / `1-3` / `←→`）** 与 **5 项轻量错因标签**（不膨胀 SM-2 间隔与热力图）
 - **没有 API Key 也能 0 费用跑整本书（v0.5.0 新增）**：100% 合规对接你已有的本地订阅 Agent（Antigravity / Claude Code / Codex CLI / Cursor / Windsurf / Kimi CLI 等）自动全书入库，或直接在网页端复制提示词到 ChatGPT / Gemini / Claude / DeepSeek 网页版粘贴导入，绝不碰任何非官方反代或抓包协议
@@ -23,26 +24,26 @@
 
 ## 界面速览
 
-![溯记 TraceNote 核心闭环演示：首页待复习入口 → 阅读器点击 pdf:p2 跳页 → 原书习题展图与三态错题 → 暗色 3D 翻卡](./docs/screenshots/demo-walkthrough.gif)
+![溯记 TraceNote 核心闭环演示：首页 12 周打卡热力图与待复习入口 → 阅读器点击 pdf:p2 跳页 → 原书习题专注单题与数图解析 → 暗色 3D 翻卡](./docs/screenshots/demo-walkthrough.gif)
 
-| 三栏溯源阅读器（KaTeX 公式速查 + 点击引用直达 PDF 物理页） | 暗色石墨夜读台 · 内置 3D 专注翻卡与 Anki / Excel 双导出 |
+| 三栏溯源阅读器（悬浮翻页 · 可拖拽调宽分隔线 · KaTeX 公式与 `pdf:p2` 跳页） | 暗色石墨夜读台 · 内置 3D 专注翻卡与 Anki / Excel 双导出 |
 | :---: | :---: |
 | ![三栏溯源阅读器与公式速查](./docs/screenshots/02-reader-pdf-jump.png) | ![暗色主题 3D 闪卡专注翻面](./docs/screenshots/06b-dark-anki-studio.png) |
 
 <details>
-<summary>展开查看更多高清界面截图（工作台待复习 / 刷题与追问 AI / 亮色翻卡 / 扫描页补录 / 导入预估 / 设置与更新检查）</summary>
+<summary>展开查看更多高清界面截图（12 周热力图工作台 / 错因标签与追问 AI / 亮色翻卡 / 暗色扫描补录 / 零 API 桥接与缓存预估 / 多模型方案设置）</summary>
 
-| 课程工作台（SM-2 待复习徽章 + `.tracenote.zip` 导入入口） | 刷题错题本（原书/AI 分离 · 数图解析 · 三态标记 · 追问 AI 助教） |
+| 课程工作台（12 周学习热力图 · SM-2 待复习 · 置顶归档 · `.zip` 课程包） | 刷题错题本（原书/AI 分离 · 专注单题 · 错因标签 · 数图解析 · 追问 AI） |
 | :---: | :---: |
 | ![溯记课程工作台](./docs/screenshots/01-home-demo.png) | ![按章刷题、数图结合解析与追问 AI 抽屉](./docs/screenshots/04-quiz-page.png) |
 
-| 亮色模式 3D 翻卡（筛选 + Anki CSV / 原生 Excel `.xlsx` 导出） | 暗色石墨阅读器与扫描缺失页清单 / 手动补录 |
+| 亮色模式 3D 翻卡（筛选 + Anki CSV / 原生 Excel `.xlsx` 导出） | 暗色石墨阅读器（`Ctrl+K` 秒搜 / 公式总表 + 扫描缺失页手动补录） |
 | :---: | :---: |
 | ![亮色 Anki 闪卡工作台](./docs/screenshots/05-anki-csv-preview.png) | ![暗色主题阅读器与扫描页提示](./docs/screenshots/06-dark-theme-scan-warning.png) |
 
-| 导入页（讲义/习题/答案册模式 + 课程包导入 + 切章预估） | 设置页（一键获取模型列表 / 测试连接 + 版本与更新检查） |
+| 构建与预估页（保留识图重切章 · 零 API 订阅桥接 · 已缓存 VLM 页扣除） | 设置页（多套模型配置方案 Profiles · 获取模型列表 · 测试连接 · v0.7.2 更新检查） |
 | :---: | :---: |
-| ![导入习题模式预估与课程包入口](./docs/screenshots/07-import-estimate-job.png) | ![模型测试连接与版本更新设置页](./docs/screenshots/08-settings-advanced.png) |
+| ![构建页保留识图重切章、零 API 桥接与已缓存识图预估](./docs/screenshots/07-import-estimate-job.png) | ![多模型方案、测试连接与版本更新设置页](./docs/screenshots/08-settings-advanced.png) |
 
 </details>
 

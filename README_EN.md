@@ -9,6 +9,7 @@
 **PDF / Native PPTX Slides / Problem Books / Solution Manuals + Lecture Transcripts → Source-Linked 3-Layer Notes + Full Exercise Mistake Queue + 3D Flashcards (100% Local-First)**
 
 - **Zero-Install Launch**: [**Download Windows Portable ZIP (GitHub Releases)**](https://github.com/yling-code/TraceNote/releases) — extract and double-click to launch silently in a standalone app window with a built-in zero-API-key Calculus demo course (dismissible locally without ever resurrecting, and restorable anytime in Settings)
+- **v0.7.2 UX Polish & Fresh Media**: Cost Estimator deducts valid on-disk VLM page caches and clearly displays **cached vs. remaining VLM scans** (zero vision cost when all pages hit cache); Build tab adds one-click **Re-chapterize Keeping VLM Cache** to apply the latest front-matter/PPTX chaptering rules while **100% preserving VLM OCR caches, mistake history, and personal notes**; 3-pane Reader adds a **draggable split resizer** between Source and Notes (persisted width, double-click reset, auto-hidden on narrow screens & print)
 - **v0.7.1 Post-release Reliability Patch**: Prevents 0-bitmap native-OMML/vector slides from entering the bitmap VLM queue or deadlocking Bridge dependencies; separates XML resource-limit bombs from real ZIP CRC corruption with per-slide/notes/rels local degradation; enforces `isVlmPageArtifactValid` (with `inputHash` + image fingerprint) across all VLM hydration paths; swaps slide-media directories via rollback-safe double rename; disambiguates colliding multi-source short citation prefixes reversibly
 - **Native `.pptx` Courseware + Reader Navigation + Multi-Model Profiles & Focus Drill (New in v0.7.0)**: Zero-new-dependency pure-JS `.pptx` parser (extracts slide order, lists, tables, Office Math, embedded figures, and independent **speaker notes**; pure-image slides run VLM OCR & vision tutoring directly without `pdftoppm`); PDF & Slide readers feature **floating edge turn buttons, click-to-jump page input, and inertia-safe wheel boundary turning**; workbench adds **demo dismissal, course pinning, archive collapse, and category tags**; `/settings` supports saving up to 20 **Model Profiles** with one-click switching; Quiz adds **Focus Single-Question keyboard drill (`Space` / `1-3` / `←→`)** and **5 lightweight mistake reason tags** (never inflating SM-2 or heatmap)
 - **Zero API Key Required (New in v0.5.0)**: Build entire books with $0 in API fees using your existing local coding agent subscription (Antigravity / Claude Code / Codex CLI / Cursor / Windsurf / Kimi CLI) via the compliant CLI bridge, or copy/paste single chapters & questions with web AI (ChatGPT / Gemini / Claude / DeepSeek) — zero unofficial proxies or token scraping
@@ -23,26 +24,26 @@
 
 ## Screenshots
 
-![TraceNote Walkthrough: SM-2 Due Review → Reader pdf:p2 Jump → Book Exercise Preview & Mistake Queue → Dark 3D Flashcard Flip](./docs/screenshots/demo-walkthrough.gif)
+![TraceNote Walkthrough: 12-Week Study Heatmap → Reader pdf:p2 Jump → Focus Single-Question Mode & Diagrams → Dark 3D Flashcard Flip](./docs/screenshots/demo-walkthrough.gif)
 
-| Split Traceable Reader (KaTeX Formulas + Click Citations to Jump to PDF Page) | Dark Graphite Theme · Built-In 3D Focus Flashcard Studio & Dual Export |
+| Split Traceable Reader (Floating Turn Controls · Draggable Resizer · KaTeX & `pdf:p2` Jump) | Dark Graphite Theme · Built-In 3D Focus Flashcard Studio & Dual Export |
 | :---: | :---: |
 | ![Three-Layer Reader and PDF Jump](./docs/screenshots/02-reader-pdf-jump.png) | ![Dark Theme 3D Focus Flashcard Studio](./docs/screenshots/06b-dark-anki-studio.png) |
 
 <details>
-<summary>Show more HD screenshots (Workbench Due Review / Quiz & AI Tutor / Light Flashcards / Scanned Page Paste / Import Estimator / Settings & Updates)</summary>
+<summary>Show more HD screenshots (12-Week Heatmap Workbench / Focus Quiz & Mistake Tags / Light Flashcards / Dark Reader / Build & Cached VLM Estimate / Multi-Profile Settings)</summary>
 
-| Course Workbench (SM-2 Due Badges + `.tracenote.zip` Bundle Import) | Quiz & Mistake Queue (Book/AI Split · Diagrams · 3-State Mastery · AI Tutor) |
+| Course Workbench (12-Week Heatmap · SM-2 Due Badges · Pin/Archive · `.zip` Bundle) | Quiz & Mistake Queue (Book/AI Split · Focus Drill · Mistake Tags · Diagrams · AI Tutor) |
 | :---: | :---: |
 | ![TraceNote Course Workbench](./docs/screenshots/01-home-demo.png) | ![Chapter Quiz, Visual Diagram and AI Tutor Drawer](./docs/screenshots/04-quiz-page.png) |
 
-| Light Mode 3D Flashcards (Filters + Anki CSV / Native Excel `.xlsx` Export) | Dark Graphite Reader & Scanned Page Missing List / Manual Paste |
+| Light Mode 3D Flashcards (Filters + Anki CSV / Native Excel `.xlsx` Export) | Dark Graphite Reader (`Ctrl+K` Search / Formula Handbook + Scanned Page Paste) |
 | :---: | :---: |
 | ![Light Anki 3D Flashcard Studio](./docs/screenshots/05-anki-csv-preview.png) | ![Dark Theme Reader and Scan Warning](./docs/screenshots/06-dark-theme-scan-warning.png) |
 
-| Import Hub (Lecture / Exercise / Answer Book Modes + `.zip` Bundle + Estimator) | Settings (One-Click Model List / Connection Test + Version & Updates) |
+| Build & Estimator (Keep-VLM Re-chapterize · Zero-API Bridge · Cached VLM Deduction) | Settings (Multi-Model Profiles · Fetch Model List · Connection Test · v0.7.2 Updates) |
 | :---: | :---: |
-| ![Import Modes, Bundle Tab and Cost Estimator](./docs/screenshots/07-import-estimate-job.png) | ![Model Connection Test and Update Checker](./docs/screenshots/08-settings-advanced.png) |
+| ![Build Tab Keep-VLM Re-chapterize, Zero-API Bridge and Cached VLM Estimator](./docs/screenshots/07-import-estimate-job.png) | ![Multi-Model Profiles, Connection Test and Update Checker](./docs/screenshots/08-settings-advanced.png) |
 
 </details>
 

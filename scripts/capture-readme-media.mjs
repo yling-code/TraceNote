@@ -283,7 +283,6 @@ async function clearClickCue(page) {
 function encodeGifFromFrames(frames) {
   if (!frames.length) throw new Error('No GIF frames captured.');
 
-  // Deduplicate exact identical consecutive frames while preserving total dwell duration
   const deduped = [];
   for (const frame of frames) {
     const decoded = PNG.sync.read(frame.pngBuffer);
@@ -312,6 +311,68 @@ function encodeGifFromFrames(frames) {
   return Buffer.from(gif.bytes());
 }
 
+/** Seed realistic multi-week study activity events inside isolated temp dataDir so the 12-week heatmap looks alive. */
+function seedHeatmapActivityLog(dataDir, courseId, sampleQuestionId, sampleChapterId) {
+  const actPath = path.join(dataDir, 'courses', courseId, 'study-activity.jsonl');
+  const now = new Date();
+  // Relative day offsets (0 = today) with varying intensity counts so all 4 heatmap levels appear
+  const schedule = [
+    [0, 5],
+    [1, 3],
+    [2, 6],
+    [3, 2],
+    [4, 4],
+    [5, 3],
+    [7, 2],
+    [8, 5],
+    [10, 4],
+    [11, 2],
+    [12, 7],
+    [14, 3],
+    [16, 1],
+    [17, 4],
+    [18, 6],
+    [20, 2],
+    [22, 5],
+    [24, 3],
+    [25, 2],
+    [27, 4],
+    [30, 6],
+    [31, 2],
+    [34, 3],
+    [36, 5],
+    [39, 1],
+    [42, 4],
+    [45, 3],
+    [48, 6],
+    [52, 2],
+    [56, 4],
+    [61, 3],
+    [65, 5],
+    [70, 2],
+    [74, 3],
+    [78, 1],
+  ];
+  const lines = [];
+  for (const [daysAgo, count] of schedule) {
+    const d = new Date(now.getTime() - daysAgo * 86_400_000);
+    d.setHours(19, 30, 0, 0);
+    const iso = d.toISOString();
+    lines.push(
+      JSON.stringify({
+        id: `act_seed_${daysAgo}`,
+        kind: 'practice',
+        at: iso,
+        questionId: sampleQuestionId,
+        chapterId: sampleChapterId,
+        count,
+        status: 'mastered',
+      }),
+    );
+  }
+  fs.appendFileSync(actPath, `${lines.join('\n')}\n`, 'utf8');
+}
+
 async function seedIsolatedMediaData(dataDir) {
   const seedModUrl = pathToFileURL(
     path.join(REPO_ROOT, 'e2e', 'helpers', 'seed-workbook.mjs'),
@@ -321,7 +382,8 @@ async function seedIsolatedMediaData(dataDir) {
   ).href;
 
   const { buildSyntheticWorkbookPdfBuffer, seedSyntheticWorkbookCourse } = await import(seedModUrl);
-  const { CourseNotesService } = await import(coreModUrl);
+  const { BRIDGE_HASH_MODEL, CourseNotesService, SCHEMA_VERSION, computeVlmPageInputHash } =
+    await import(coreModUrl);
 
   const prevEnv = {};
   for (const key of [...SENSITIVE_ENV_KEYS, 'COURSE_NOTES_DATA_DIR']) {
@@ -333,7 +395,13 @@ async function seedIsolatedMediaData(dataDir) {
     const seeded = await seedSyntheticWorkbookCourse(dataDir);
     const svc = new CourseNotesService({ dataDir, readOnly: false });
 
-    // 1. Add a clean Mermaid visual diagram to the first original book exercise (preserving official answer)
+    // Pin synthetic workbook course & assign category tag for v0.7 Home workbench showcase
+    await svc.updateCourseMeta(seeded.courseId, {
+      pinned: true,
+      category: '高数核心',
+    });
+
+    // 1. Add Mermaid visual diagrams & mistake reason tags to original book exercises
     const wbQuestions = await svc.getCourseQuestions(seeded.courseId);
     const wbOverview = await svc.getCourseOverview(seeded.courseId);
     const chKindMap = new Map((wbOverview?.chapters ?? []).map((c) => [c.id, c.kind ?? 'lecture']));
@@ -353,6 +421,7 @@ async function seedIsolatedMediaData(dataDir) {
       await svc.setQuestionMastery(seeded.courseId, {
         questionId: firstBookQ.id,
         status: 'wrong',
+        mistakeTag: 'concept',
       });
     }
     if (secondBookQ) {
@@ -363,25 +432,89 @@ async function seedIsolatedMediaData(dataDir) {
       await svc.setQuestionMastery(seeded.courseId, {
         questionId: secondBookQ.id,
         status: 'wrong',
+        mistakeTag: 'formula',
       });
     }
 
-    // 2. Mark 1 demo course question as wrong so Home shows SM-2 due badges on both cards
+    // Seed multi-week heatmap check-in history on isolated temp course
+    if (firstBookQ) {
+      seedHeatmapActivityLog(dataDir, seeded.courseId, firstBookQ.id, firstBookQ.chapterId);
+    }
+
+    // 2. Mark 1 demo course question as wrong so Home shows SM-2 due badges on both active cards
     const demoQuestions = await svc.getCourseQuestions(DEMO_COURSE_ID);
     if (demoQuestions[0]) {
       await svc.setQuestionMastery(DEMO_COURSE_ID, {
         questionId: demoQuestions[0].id,
         status: 'wrong',
+        mistakeTag: 'formula',
       });
     }
 
-    // 3. Save synthetic workbook PDF inside isolated tempDir for /import upload screenshot
-    const uploadPdfPath = path.join(dataDir, 'calculus-v04-workbook.pdf');
+    // 3. Create 1 small archived course so Home showcases v0.7 Archive Collapse cleanly
+    const archivedCourse = await svc.createCourse({
+      title: '线性代数期末速通（已结课归档）',
+      pastedText:
+        '第一章 行列式与矩阵变换\n矩阵可逆当且仅当行列式非零；相似矩阵具有相同的特征多项式与迹。',
+    });
+    await svc.ingestCourse(archivedCourse.id);
+    await svc.updateCourseMeta(archivedCourse.id, { archived: true, category: '线代' });
+
+    const uploadPdfPath = path.join(dataDir, 'calculus-v072-workbook.pdf');
     fs.writeFileSync(uploadPdfPath, buildSyntheticWorkbookPdfBuffer());
 
     return {
       workbookCourseId: seeded.courseId,
       uploadPdfPath,
+      async seedBuildShowcaseCourse() {
+        const prev = {};
+        for (const key of [...SENSITIVE_ENV_KEYS, 'COURSE_NOTES_DATA_DIR']) {
+          prev[key] = process.env[key];
+          process.env[key] = key === 'COURSE_NOTES_DATA_DIR' ? dataDir : '';
+        }
+        try {
+          const s = new CourseNotesService({ dataDir, readOnly: false });
+          const created = await s.createCourse({
+            title: '高等数学习题精讲（已缓存识图）',
+            files: [
+              {
+                name: 'calculus-v072-workbook.pdf',
+                kind: 'pdf',
+                buffer: buildSyntheticWorkbookPdfBuffer(),
+              },
+            ],
+          });
+          const ing = await s.ingestCourse(created.id);
+          const pdfSrc = ing.course.sources[0];
+          const vlmPages = (pdfSrc?.pages ?? []).filter(
+            (p) => p.kind === 'scanned' || p.kind === 'formula_dense',
+          );
+          for (const p of vlmPages) {
+            await s.store.saveVlmPage(created.id, {
+              schemaVersion: SCHEMA_VERSION,
+              sourceId: pdfSrc.id,
+              page: p.page,
+              inputHash: computeVlmPageInputHash({
+                sha256: pdfSrc.sha256,
+                page: p.page,
+                hashModel: BRIDGE_HASH_MODEL,
+                promptTag: p.isExercisePage ? 'ex' : 'lec',
+              }),
+              hashModel: BRIDGE_HASH_MODEL,
+              providerModel: 'bridge:demo-ocr',
+              text: '已缓存 VLM 识图文本：牛顿-莱布尼茨公式与分部积分推导。',
+              createdAt: new Date().toISOString(),
+            });
+          }
+          await s.estimateCourse(created.id);
+          return created.id;
+        } finally {
+          for (const [k, v] of Object.entries(prev)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+          }
+        }
+      },
     };
   } finally {
     for (const [k, v] of Object.entries(prevEnv)) {
@@ -411,7 +544,7 @@ async function main() {
   let browser = null;
 
   try {
-    const { workbookCourseId, uploadPdfPath } = await seedIsolatedMediaData(dataDir);
+    const { workbookCourseId, seedBuildShowcaseCourse } = await seedIsolatedMediaData(dataDir);
     const port = await findFreePort(3120);
     const baseUrl = `http://127.0.0.1:${port}`;
     const logs = [];
@@ -447,14 +580,22 @@ async function main() {
     });
     page.on('pageerror', (e) => pageErrors.push(String(e)));
 
-    // 01-home-demo.png: Light mode Home Workbench with SM-2 due badges & .zip bundle import entry
+    // 01-home-demo.png: Light Home Workbench with 12-week heatmap, SM-2 due badges, pin/category/archive & .zip bundle import
     await page.goto(baseUrl, { waitUntil: 'networkidle' });
     await setTheme(page, 'light');
+    await page.getByTestId('home-study-heatmap-card').waitFor({ state: 'visible' });
     await page.getByTestId('home-due-review-link').first().waitFor({ state: 'visible' });
-    await page.waitForTimeout(250);
+    await page.waitForTimeout(260);
+    const homeHeight = await page.evaluate(() =>
+      Math.min(920, Math.max(800, document.body.scrollHeight + 16)),
+    );
+    await page.setViewportSize({ width: 1280, height: homeHeight });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForTimeout(180);
     await saveShot(page, '01-home-demo.png');
+    await page.setViewportSize({ width: 1280, height: 800 });
 
-    // 02-reader-pdf-jump.png: Light mode 3-pane reader on demo course (公式速查 + pdf:p2 jump)
+    // 02-reader-pdf-jump.png: Light 3-pane reader (PDF floating turn controls + draggable resizer + 公式速查 + pdf:p2 jump)
     await page.goto(`${baseUrl}/courses/${DEMO_COURSE_ID}`, { waitUntil: 'networkidle' });
     await setTheme(page, 'light');
     await waitForPdfCanvas(page);
@@ -462,6 +603,9 @@ async function main() {
     await page.locator('.notes-sheet button.cite-chip', { hasText: 'pdf:p2' }).first().click();
     await page.getByTestId('pdf-jump-notice').waitFor({ state: 'visible' });
     await waitForPdfCanvas(page);
+    // Hover over reader-pane-resizer briefly so the pine-smoke hairline is crisp, and hover PDF viewport
+    await page.getByTestId('reader-pane-resizer').hover();
+    await page.waitForTimeout(180);
     await saveShot(page, '02-reader-pdf-jump.png');
 
     // 03-reader-full-transcript-jump.png: Full Notes + Transcript jump highlight
@@ -473,7 +617,7 @@ async function main() {
     await page.waitForTimeout(350);
     await saveShot(page, '03-reader-full-transcript-jump.png');
 
-    // 04-quiz-page.png: Light quiz page with 原书习题 / AI 巩固题 switcher, 3-state mistake book, visual diagram & AI tutor drawer
+    // 04-quiz-page.png: Light quiz page (原书/AI 分离, 专注单题切换, 错因标签, 三态错题本, Mermaid diagram & AI tutor drawer)
     await page.goto(`${baseUrl}/courses/${workbookCourseId}?tab=quiz`, {
       waitUntil: 'networkidle',
     });
@@ -481,25 +625,22 @@ async function main() {
     await page.getByTestId('quiz-origin-book').click();
     const firstQuizCard = page.getByTestId('quiz-question-card').first();
     await firstQuizCard.waitFor({ state: 'visible' });
-    // Pick option A (wrong choice -> red highlight + answer reveal + Mermaid diagram + mastery bar)
     await firstQuizCard.locator('button.quiz-opt').first().click();
     await firstQuizCard
       .getByTestId('diagram-block-mermaid')
       .locator('.diagram-stage svg')
       .waitFor({ state: 'visible', timeout: 10_000 });
-    // Expand 「追问 AI」 drawer & run 1 offline mock turn so readers see live AI tutoring with KaTeX
     await firstQuizCard.getByTestId('quiz-tutor-toggle-btn').click();
     const tutorDrawer = firstQuizCard.getByTestId('quiz-tutor-drawer');
     await tutorDrawer.getByTestId('quiz-tutor-input').fill('为什么有界数列不一定收敛？请举个反例');
     await tutorDrawer.getByTestId('quiz-tutor-send-btn').click();
     await tutorDrawer.getByTestId('quiz-tutor-msg-ai').waitFor({ state: 'visible' });
     await page.waitForTimeout(250);
-    // Reset scroll to top and size height to capture top toolbar + complete Card #1 with zero clipping
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.waitForTimeout(150);
     const quizBox = await firstQuizCard.boundingBox();
     const shotHeight = quizBox
-      ? Math.min(1420, Math.max(960, Math.ceil(quizBox.y + quizBox.height + 36)))
+      ? Math.min(1440, Math.max(960, Math.ceil(quizBox.y + quizBox.height + 36)))
       : 1280;
     await page.setViewportSize({ width: 1280, height: shotHeight });
     await page.evaluate(() => window.scrollTo(0, 0));
@@ -524,7 +665,7 @@ async function main() {
     await page.waitForTimeout(300);
     await saveShot(page, '05b-anki-grid-overview.png');
 
-    // 06-dark-theme-scan-warning.png: Dark graphite theme + scanned page manual paste editor
+    // 06-dark-theme-scan-warning.png: Dark graphite night-reading mode with Ctrl+K / Formula topbar & scanned page manual paste
     await page.goto(`${baseUrl}/courses/${workbookCourseId}`, { waitUntil: 'networkidle' });
     await setTheme(page, 'dark');
     await waitForPdfCanvas(page);
@@ -548,10 +689,9 @@ async function main() {
     await page.waitForTimeout(700);
     await saveShot(page, '06b-dark-anki-studio.png');
 
-    // 07-import-estimate-job.png & 08-settings-advanced.png are captured AFTER the GIF so the GIF Home screen stays a clean 2-card workbench
     await hdCtx.close();
 
-    // ==================== PART 2: Smooth 23-Second Looping Walkthrough GIF (1280x800 @ 1x) ====================
+    // ==================== PART 2: Smooth Looping Walkthrough GIF (1280x800 @ 1x, <= 1.5 MB) ====================
     const gifCtx = await browser.newContext({
       viewport: { width: 1280, height: 800 },
       deviceScaleFactor: 1,
@@ -570,119 +710,97 @@ async function main() {
       gifFrames.push({ label, pngBuffer, delayMs });
     };
 
-    // Act 1: Clean 2-card Home workbench with SM-2 due review badges (~2.6s)
+    // Act 1: Home Workbench with 12-week study heatmap, pinned course & SM-2 due badges
     await gp.goto(baseUrl, { waitUntil: 'networkidle' });
     await setTheme(gp, 'light');
+    await gp.getByTestId('home-study-heatmap-card').waitFor({ state: 'visible' });
     await gp.getByTestId('home-due-review-link').first().waitFor({ state: 'visible' });
-    await gp.waitForTimeout(250);
-    await pushFrame('01-home', 1900);
+    await gp.waitForTimeout(240);
+    await pushFrame('01-home-heatmap', 1900);
 
     const openDemoBtn = gp.getByTestId('open-demo-reader');
     await showClickCue(gp, openDemoBtn);
-    await pushFrame('02-home-click-reader', 700);
+    await pushFrame('02-home-click-reader', 650);
     await clearClickCue(gp);
 
-    // Act 2: 3-pane reader -> 公式速查 -> click pdf:p2 jump (~6.2s)
+    // Act 2: 3-pane reader -> 公式速查 -> click pdf:p2 citation jump
     await openDemoBtn.click();
     await gp.waitForURL(new RegExp(`/courses/${DEMO_COURSE_ID}$`));
     await waitForPdfCanvas(gp);
-    await pushFrame('03-reader-summary-p1', 1600);
+    await pushFrame('03-reader-summary-p1', 1500);
 
     const formulaTab = gp.getByRole('tab', { name: /公式速查/ });
     await showClickCue(gp, formulaTab);
-    await pushFrame('04-reader-click-formulas', 600);
+    await pushFrame('04-reader-click-formulas', 550);
     await clearClickCue(gp);
     await formulaTab.click();
     await gp.waitForTimeout(200);
-    await pushFrame('05-reader-formulas-p1', 1400);
+    await pushFrame('05-reader-formulas-p1', 1300);
 
     const p2Chip = gp.locator('.notes-sheet button.cite-chip', { hasText: 'pdf:p2' }).first();
     await showClickCue(gp, p2Chip);
-    await pushFrame('06-reader-click-p2', 650);
+    await pushFrame('06-reader-click-p2', 600);
     await clearClickCue(gp);
     await p2Chip.click();
     await gp.getByTestId('pdf-jump-notice').waitFor({ state: 'visible' });
     await waitForPdfCanvas(gp);
-    await pushFrame('07-reader-jumped-p2', 1900);
+    await pushFrame('07-reader-jumped-p2', 1800);
 
-    // Act 3: Quiz page -> 原书习题 -> filter 含图题 -> expand original figure PDF -> reveal & mark wrong (~8.4s)
+    // Act 3: Quiz page -> 原书习题 -> Focus Single-Question Mode -> reveal + Mermaid diagram + mistake tag
     await gp.goto(`${baseUrl}/courses/${workbookCourseId}?tab=quiz`, { waitUntil: 'networkidle' });
     await gp.getByTestId('quiz-origin-filter').waitFor({ state: 'visible' });
-    await gp.waitForTimeout(200);
-    await pushFrame('08-quiz-all', 1400);
-
-    const bookOriginBtn = gp.getByTestId('quiz-origin-book');
-    await showClickCue(gp, bookOriginBtn);
-    await pushFrame('09-quiz-click-book', 600);
-    await clearClickCue(gp);
-    await bookOriginBtn.click();
-    await gp.waitForTimeout(200);
-    await pushFrame('10-quiz-book-only', 1200);
-
-    // Switch to 含图题 chip so the calculation figure question 习题1-2 sits cleanly at top of viewport
-    await gp.getByTestId('quiz-source-filter-figure').click();
+    await gp.getByTestId('quiz-origin-book').click();
     await gp.waitForTimeout(180);
-    const gFigCard = gp.getByTestId('quiz-question-card').first();
-    const expandBookPdfBtn = gFigCard.getByTestId('quiz-expand-source-pdf-btn');
-    await showClickCue(gp, expandBookPdfBtn);
-    await pushFrame('11-quiz-click-expand-pdf', 600);
+    const focusModeBtn = gp.getByTestId('quiz-view-mode-focus');
+    await showClickCue(gp, focusModeBtn);
+    await pushFrame('08-quiz-click-focus', 650);
     await clearClickCue(gp);
-    await expandBookPdfBtn.click();
-    await waitForPdfCanvas(gp, 'canvas.inline-pdf-canvas');
-    await gp.evaluate(() => window.scrollTo(0, 0));
-    await gp.waitForTimeout(180);
-    await pushFrame('12-quiz-inline-pdf-open', 1900);
+    await focusModeBtn.click();
+    await gp.getByTestId('quiz-focus-nav').waitFor({ state: 'visible' });
+    await gp.waitForTimeout(200);
+    await pushFrame('09-quiz-focus-front', 1400);
 
-    // Collapse inline PDF, reveal answer + Mermaid diagram, mark 不会（入错题） with zero top clipping
-    await gFigCard
-      .getByTestId('quiz-stem-pdf-preview')
-      .getByRole('button', { name: '收起' })
-      .click();
-    await gp.waitForTimeout(150);
-    await gFigCard.getByRole('button', { name: '核对答案' }).click();
-    await gFigCard
+    const focusCard = gp.getByTestId('quiz-question-card').first();
+    const firstOpt = focusCard.locator('button.quiz-opt').first();
+    await showClickCue(gp, firstOpt);
+    await pushFrame('10-quiz-focus-click-opt', 600);
+    await clearClickCue(gp);
+    await firstOpt.click();
+    await focusCard
       .getByTestId('diagram-block-mermaid')
       .locator('.diagram-stage svg')
       .waitFor({ state: 'visible', timeout: 10_000 });
-    await gp.evaluate(() => window.scrollTo(0, 125));
-    await gp.waitForTimeout(200);
-
-    const wrongMarkBtn = gFigCard.getByTestId('quiz-mastery-btn-wrong');
-    await showClickCue(gp, wrongMarkBtn);
-    await pushFrame('13-quiz-click-wrong', 700);
-    await clearClickCue(gp);
-    await wrongMarkBtn.click();
+    await gp.evaluate(() => window.scrollTo(0, 340));
     await gp.waitForTimeout(220);
-    await pushFrame('14-quiz-marked-wrong-diagram', 2000);
+    await pushFrame('11-quiz-focus-answer-diagram', 2000);
 
-    // Act 4: Dark Graphite theme + 3D Focus Flashcard flip (~5.4s)
+    // Act 4: Dark Graphite theme + 3D Focus Flashcard flip
     await gp.goto(`${baseUrl}/courses/${DEMO_COURSE_ID}?tab=anki`, { waitUntil: 'networkidle' });
     await gp.locator('.flashcard-3d').waitFor({ state: 'visible' });
     const themeBtn = gp.getByRole('button', { name: '切换亮暗主题' });
     await showClickCue(gp, themeBtn);
-    await pushFrame('15-anki-light-click-dark', 750);
+    await pushFrame('12-anki-click-dark', 650);
     await clearClickCue(gp);
     await themeBtn.click();
-    await gp.waitForTimeout(300);
-    await pushFrame('16-anki-dark-front', 1400);
+    await gp.waitForTimeout(280);
+    await pushFrame('13-anki-dark-front', 1300);
 
     const gCard3d = gp.locator('.flashcard-3d');
     await showClickCue(gp, gCard3d);
-    await pushFrame('17-anki-dark-click-flip', 550);
+    await pushFrame('14-anki-dark-click-flip', 500);
     await clearClickCue(gp);
 
-    // Trigger 3D flip and capture smooth intermediate transition frames
     await gCard3d.click();
-    for (let step = 0; step < 5; step++) {
-      await gp.waitForTimeout(95);
-      await pushFrame(`18-anki-flip-${step + 1}`, 95);
+    for (let step = 0; step < 4; step++) {
+      await gp.waitForTimeout(105);
+      await pushFrame(`15-anki-flip-${step + 1}`, 105);
     }
     await gp.waitForTimeout(320);
-    await pushFrame('19-anki-dark-back-settled', 2300);
+    await pushFrame('16-anki-dark-back-settled', 2200);
 
     await gifCtx.close();
 
-    // ==================== PART 3: Remaining HD Screenshots (Import & Settings) ====================
+    // ==================== PART 3: Remaining HD Screenshots (Build/Estimate & Settings v0.7.2) ====================
     const hdCtx2 = await browser.newContext({
       viewport: { width: 1280, height: 800 },
       deviceScaleFactor: 2,
@@ -694,39 +812,58 @@ async function main() {
     });
     page2.on('pageerror', (e) => pageErrors.push(String(e)));
 
-    // 07-import-estimate-job.png: Light Import page (3 tabs incl. .zip bundle + 4 PDF modes + full EstimateCard)
-    await page2.goto(`${baseUrl}/import`, { waitUntil: 'networkidle' });
+    // 07-import-estimate-job.png: Build & Estimate tab (rechapterize keep-VLM button + Zero-API Subscription Bridge + cached VLM deduction + PDF/PPTX mode config)
+    const buildShowcaseId = await seedBuildShowcaseCourse();
+    await page2.goto(`${baseUrl}/courses/${buildShowcaseId}?tab=build`, {
+      waitUntil: 'networkidle',
+    });
     await setTheme(page2, 'light');
-    await page2.locator('#course-title').fill('高等数学习题精讲（第一章）');
-    await page2.locator('#course-files').setInputFiles(uploadPdfPath);
-    await page2.getByTestId('import-submit-btn').click();
-    await page2
-      .getByTestId('detected-exercise-notice')
-      .waitFor({ state: 'visible', timeout: 15_000 });
-    await page2.waitForTimeout(250);
-    const importHeight = await page2.evaluate(() =>
-      Math.min(1140, Math.max(820, document.body.scrollHeight + 20)),
+    await page2.getByTestId('build-rechapterize-btn').waitFor({ state: 'visible' });
+    await page2.getByTestId('zero-api-subscription-panel').waitFor({ state: 'visible' });
+    await page2.getByTestId('estimate-cached-vlm-notice').waitFor({ state: 'visible' });
+    await page2.waitForTimeout(240);
+    const buildHeight = await page2.evaluate(() =>
+      Math.min(1380, Math.max(840, document.body.scrollHeight + 24)),
     );
-    await page2.setViewportSize({ width: 1280, height: importHeight });
+    await page2.setViewportSize({ width: 1280, height: buildHeight });
     await page2.evaluate(() => window.scrollTo(0, 0));
     await page2.waitForTimeout(180);
     await saveShot(page2, '07-import-estimate-job.png');
 
-    // 08-settings-advanced.png: Light Settings page (LLM & VLM test connection buttons + v0.4.0 Version & Updates card)
+    // 08-settings-advanced.png: Light Settings page (Multi-Model Profiles + Fetch Models + Test Connection + v0.7.2 Version & Updates)
     await page2.setViewportSize({ width: 1280, height: 800 });
     await page2.goto(`${baseUrl}/settings`, { waitUntil: 'networkidle' });
     await setTheme(page2, 'light');
+    // Create 2 synthetic demo profiles using fake placeholder strings (immediately masked as **** by API)
+    await page2.locator('#llm-key').fill('sk-demo-placeholder-0001');
+    await page2.getByTestId('profile-save-as-btn').click();
+    await page2.getByTestId('profile-name-input').fill('主力 DeepSeek');
+    await page2.getByTestId('profile-save-confirm-btn').click();
+    await page2.getByTestId('model-profile-chip').first().waitFor({ state: 'visible' });
+
+    await page2.getByRole('button', { name: '通义千问 VL' }).click();
+    await page2.locator('#llm-key').fill('sk-demo-placeholder-0002');
+    await page2.getByTestId('profile-save-as-btn').click();
+    await page2.getByTestId('profile-name-input').fill('多模态 Qwen-VL');
+    await page2.getByTestId('profile-save-confirm-btn').click();
+    await page2.getByTestId('model-profile-chip').nth(1).waitFor({ state: 'visible' });
+
+    // Switch back to 主力 DeepSeek, wait for activation notice, then expand Independent VLM
+    await page2.getByTestId('model-profile-chip').filter({ hasText: '主力 DeepSeek' }).click();
+    await page2.getByText('已切换并激活模型配置方案').waitFor({ state: 'visible' });
+    await page2.waitForTimeout(150);
     await page2.getByRole('button', { name: '独立视觉模型' }).click();
+    await page2.getByTestId('fetch-llm-models-btn').waitFor({ state: 'visible' });
     await page2.getByTestId('test-llm-connection-btn').waitFor({ state: 'visible' });
     await page2.getByTestId('test-vlm-connection-btn').waitFor({ state: 'visible' });
     await page2.getByTestId('version-update-section').waitFor({ state: 'visible' });
-    await page2.waitForTimeout(200);
+    await page2.waitForTimeout(220);
     const settingsHeight = await page2.evaluate(() =>
-      Math.min(1040, Math.max(820, document.body.scrollHeight + 16)),
+      Math.min(1280, Math.max(840, document.body.scrollHeight + 20)),
     );
     await page2.setViewportSize({ width: 1280, height: settingsHeight });
     await page2.evaluate(() => window.scrollTo(0, 0));
-    await page2.waitForTimeout(150);
+    await page2.waitForTimeout(160);
     await saveShot(page2, '08-settings-advanced.png');
 
     await hdCtx2.close();
@@ -739,10 +876,14 @@ async function main() {
 
     const totalDurationMs = gifFrames.reduce((acc, f) => acc + f.delayMs, 0);
     const gifBuf = encodeGifFromFrames(gifFrames);
+    const gifSizeMb = gifBuf.length / (1024 * 1024);
+    if (gifSizeMb > 1.5) {
+      throw new Error(`demo-walkthrough.gif exceeded 1.5 MB budget (${gifSizeMb.toFixed(2)} MB)`);
+    }
     const gifOutPath = path.join(OUT_DIR, 'demo-walkthrough.gif');
     fs.writeFileSync(gifOutPath, gifBuf);
     console.log(
-      `[GIF] demo-walkthrough.gif: ${gifFrames.length} frames, ${(totalDurationMs / 1000).toFixed(1)}s, ${(gifBuf.length / (1024 * 1024)).toFixed(2)} MB`,
+      `[GIF] demo-walkthrough.gif: ${gifFrames.length} frames, ${(totalDurationMs / 1000).toFixed(1)}s, ${gifSizeMb.toFixed(2)} MB`,
     );
 
     if (dumpKeyframesDir) {
@@ -750,8 +891,8 @@ async function main() {
       const picks = [
         gifFrames[0],
         gifFrames[6],
-        gifFrames[11],
-        gifFrames[13],
+        gifFrames[8],
+        gifFrames[10],
         gifFrames[gifFrames.length - 1],
       ].filter(Boolean);
       for (const frame of picks) {

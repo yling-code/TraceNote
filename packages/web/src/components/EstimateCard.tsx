@@ -334,6 +334,11 @@ export function EstimateCard({
           <span className="tag">
             {estimate.mode === 'multimodal' ? '多模态解析' : '纯文本解析'}
           </span>
+          {(estimate.cachedVlmPages ?? 0) > 0 && (
+            <span className="tag tag-green num" data-testid="estimate-cached-vlm-badge">
+              已缓存 {estimate.cachedVlmPages} 页 · 需新扫 {estimate.vlmPagesToProcess} 页
+            </span>
+          )}
         </div>
         <span className="muted num" style={{ fontSize: 12 }}>
           已完成单元自动跳过，零重复计费
@@ -369,6 +374,18 @@ export function EstimateCard({
       <div className="muted" style={{ fontSize: 12 }}>
         计价基准：{estimate.pricingAssumption}
       </div>
+
+      {(estimate.cachedVlmPages ?? 0) > 0 && (
+        <div className="notice-strip notice-green" data-testid="estimate-cached-vlm-notice">
+          <span>
+            <strong>识图缓存命中：</strong>已缓存 {estimate.cachedVlmPages} 页 · 需新扫{' '}
+            {estimate.vlmPagesToProcess} 页
+            {estimate.vlmPagesToProcess === 0
+              ? ' — 全部识图页已命中缓存，本次零视觉费用'
+              : '（已从预估费用中扣除已缓存页面）'}
+          </span>
+        </div>
+      )}
 
       {(detection.hasDetectedPages || exChapters > 0) && (
         <div className="notice-strip notice-brand" data-testid="detected-exercise-notice">

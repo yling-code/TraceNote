@@ -7,7 +7,10 @@ import zlib from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   APP_VERSION,
+  PROVIDER_PRESETS,
+  SCHEMA_VERSION,
   buildSyntheticPdf,
+  computeVlmPageInputHash,
   crc32Buffer,
   MINIMAL_1X1_PNG_BASE64,
   openZipArchive,
@@ -4144,6 +4147,166 @@ describe('packages/web thin API routes (delegating strictly to @course-notes/cor
       await svc.resetCourseMastery(DEMO_COURSE_ID).catch(() => undefined);
       if (pptxCid) await svc.deleteCourse(pptxCid).catch(() => undefined);
       if (extraCid) await svc.deleteCourse(extraCid).catch(() => undefined);
+    }
+  });
+
+  it('covers v0.7.2 POST /api/courses/[id] rechapterize_keep_vlm (normal, VLM cache deduction, demo reject, CSRF 403, READONLY_DEMO 403)', async () => {
+    const svc = getService();
+    const prevReadonly = process.env.COURSE_NOTES_READONLY_DEMO;
+    let cid = '';
+    try {
+      await svc.ensureDemoCourse();
+      await putConfig(
+        new Request('http://localhost/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            llm: { ...PROVIDER_PRESETS.qwen, apiKey: 'sk-test-v072-api-1234' },
+            vlm: 'same',
+          }),
+        }),
+      );
+
+      const pdfBuf = buildSyntheticPdf({
+        bookmarks: [
+          { title: '第一章 微分', page: 1, level: 0 },
+          { title: '第二章 扫描公式', page: 2, level: 0 },
+        ],
+        pages: [
+          {
+            lines: [
+              { text: '第一章 微分', size: 16, bold: true },
+              { text: '函数可微当且仅当存在线性主部。', size: 11 },
+            ],
+          },
+          { scanned: true },
+        ],
+      });
+
+      const createRes = await createCourse(
+        new Request('http://localhost/api/courses', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'v0.7.2 重切章 API 测试课',
+            files: [{ name: 'calc.pdf', kind: 'pdf', base64: pdfBuf.toString('base64') }],
+          }),
+        }),
+      );
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as {
+        course: {
+          id: string;
+          sources: Array<{
+            id: string;
+            sha256: string;
+            pages?: Array<{ page: number; kind: string }>;
+          }>;
+        };
+      };
+      cid = created.course.id;
+      const pdfSrc = created.course.sources[0]!;
+      const scanPage = (pdfSrc.pages ?? []).find((p) => p.kind === 'scanned')!;
+
+      // Save valid VLM page artifact and build mock notes
+      const vlmModel = PROVIDER_PRESETS.qwen.model;
+      await svc.store.saveVlmPage(cid, {
+        schemaVersion: SCHEMA_VERSION,
+        sourceId: pdfSrc.id,
+        page: scanPage.page,
+        inputHash: computeVlmPageInputHash({
+          sha256: pdfSrc.sha256,
+          page: scanPage.page,
+          hashModel: vlmModel,
+          promptTag: 'lec',
+        }),
+        hashModel: vlmModel,
+        providerModel: vlmModel,
+        text: '扫描页 VLM 文本：泰勒展开余项。',
+        createdAt: new Date().toISOString(),
+      });
+      await svc.startBuildJob(cid, {
+        mode: 'full',
+        useMock: true,
+        mockVlm: false,
+        awaitCompletion: true,
+      });
+
+      // 1. Cross-origin CSRF rejected with 403 FORBIDDEN_ORIGIN
+      const csrfRes = await postCourseAction(
+        new Request(`http://localhost/api/courses/${cid}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'https://evil.example',
+          },
+          body: JSON.stringify({ action: 'rechapterize_keep_vlm' }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(csrfRes.status).toBe(403);
+      expect(((await csrfRes.json()) as { code?: string }).code).toBe('FORBIDDEN_ORIGIN');
+
+      // 2. Demo course rejected with 400 READ_ONLY_COURSE
+      const demoRes = await postCourseAction(
+        new Request(`http://localhost/api/courses/${DEMO_COURSE_ID}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'rechapterize_keep_vlm' }),
+        }),
+        { params: Promise.resolve({ id: DEMO_COURSE_ID }) },
+      );
+      expect(demoRes.status).toBe(400);
+      expect(((await demoRes.json()) as { code?: string }).code).toBe('READ_ONLY_COURSE');
+
+      // 3. Normal rechapterize_keep_vlm succeeds, clears notes, preserves VLM cache
+      const okRes = await postCourseAction(
+        new Request(`http://localhost/api/courses/${cid}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'rechapterize_keep_vlm' }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(okRes.status).toBe(200);
+      const okBody = (await okRes.json()) as {
+        preservedVlmPages: number;
+        estimate: { cachedVlmPages?: number; vlmPagesToProcess: number };
+        chapters: Array<{ id: string }>;
+      };
+      expect(okBody.preservedVlmPages).toBe(1);
+      expect(okBody.estimate.cachedVlmPages).toBe(1);
+      expect(okBody.estimate.vlmPagesToProcess).toBe(0);
+      expect(okBody.chapters.length).toBeGreaterThanOrEqual(2);
+
+      // 4. COURSE_NOTES_READONLY_DEMO=1 returns 403 READONLY_DEMO
+      process.env.COURSE_NOTES_READONLY_DEMO = '1';
+      const roRes = await postCourseAction(
+        new Request(`http://localhost/api/courses/${cid}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'rechapterize_keep_vlm' }),
+        }),
+        { params: Promise.resolve({ id: cid }) },
+      );
+      expect(roRes.status).toBe(403);
+      expect(((await roRes.json()) as { code?: string }).code).toBe('READONLY_DEMO');
+    } finally {
+      if (prevReadonly === undefined) delete process.env.COURSE_NOTES_READONLY_DEMO;
+      else process.env.COURSE_NOTES_READONLY_DEMO = prevReadonly;
+      await putConfig(
+        new Request('http://localhost/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            llm: null,
+            vlm: null,
+            profiles: [],
+            activeProfileId: null,
+          }),
+        }),
+      );
+      if (cid) await svc.deleteCourse(cid).catch(() => undefined);
     }
   });
 });

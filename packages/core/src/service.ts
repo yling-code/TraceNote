@@ -291,6 +291,9 @@ export interface IngestResult {
   chapters: Chapter[];
   estimate: CostEstimate;
 }
+export interface RechapterizeResult extends IngestResult {
+  preservedVlmPages: number;
+}
 export interface QuestionFilterOptions {
   chapterId?: string;
   parentTitle?: string;
@@ -1287,7 +1290,7 @@ export class CourseNotesService {
         },
         updatedAt: now,
       };
-      const estimate = estimateCourseCost(
+      const estimate = await this.estimateCourseWithVlmCache(
         preCourse,
         combinedChapters,
         config,
@@ -1492,7 +1495,7 @@ export class CourseNotesService {
       scanWarnings: allWarnings,
       updatedAt: new Date().toISOString(),
     };
-    const estimate = estimateCourseCost(preCourse, updatedChapters, config);
+    const estimate = await this.estimateCourseWithVlmCache(preCourse, updatedChapters, config);
     const finalCourse: Course = { ...preCourse, estimate };
     await this.store.saveCourse(finalCourse);
     return { course: finalCourse, chapters: updatedChapters };
@@ -1555,7 +1558,7 @@ export class CourseNotesService {
     }
 
     // Chapterize strictly on raw parsed text BEFORE applying manual overrides (P0-1)
-    const chapters = alignChaptersWithTranscripts({
+    let chapters = alignChaptersWithTranscripts({
       chapters: chapterizeCourse({
         courseId,
         sources: updatedSources,
@@ -1566,6 +1569,49 @@ export class CourseNotesService {
       sources: updatedSources,
       segmentsBySource: segsBySource,
     });
+
+    const cachedVlmPageKeys =
+      options?.cachedVlmPageKeys ??
+      (await this.collectValidCachedVlmPageKeys(
+        { ...course, sources: updatedSources },
+        config,
+        segsBySource,
+      ));
+
+    const effectiveSources =
+      cachedVlmPageKeys.size > 0
+        ? updatedSources.map((src) =>
+            !isCoursewareSourceKind(src.kind) || !src.pages
+              ? src
+              : {
+                  ...src,
+                  pages: src.pages.map((p) =>
+                    cachedVlmPageKeys.has(`${src.id}:${p.page}`)
+                      ? { ...p, ocrStatus: 'vlm_done' as const, warning: undefined }
+                      : p,
+                  ),
+                },
+          )
+        : updatedSources;
+
+    const effectiveWarnings =
+      cachedVlmPageKeys.size > 0
+        ? allWarnings.filter((w) => !cachedVlmPageKeys.has(`${w.sourceId}:${w.page}`))
+        : allWarnings;
+
+    if (cachedVlmPageKeys.size > 0) {
+      chapters = chapters.map((ch) =>
+        ch.warnings.length > 0
+          ? {
+              ...ch,
+              warnings: ch.warnings.filter(
+                (w) => !cachedVlmPageKeys.has(`${w.sourceId}:${w.page}`),
+              ),
+            }
+          : ch,
+      );
+    }
+
     await this.store.saveChapters(courseId, chapters);
 
     const preservedStatus: Course['status'] =
@@ -1580,14 +1626,17 @@ export class CourseNotesService {
     const pre: Course = {
       ...course,
       ...(persistedBatchSize !== undefined ? { exerciseBatchSize: persistedBatchSize } : {}),
-      modality: modalityOf(updatedSources),
+      modality: modalityOf(effectiveSources),
       status: preservedStatus,
-      sources: updatedSources,
-      scanWarnings: allWarnings,
+      sources: effectiveSources,
+      scanWarnings: effectiveWarnings,
       stats: { ...course.stats, chapterCount: chapters.length },
       updatedAt: new Date().toISOString(),
     };
-    const estimate = estimateCourseCost(pre, chapters, config, options);
+    const estimate = estimateCourseCost(pre, chapters, config, {
+      ...options,
+      cachedVlmPageKeys,
+    });
     const finalCourse: Course = { ...pre, estimate };
     await this.store.saveCourse(finalCourse);
 
@@ -1595,13 +1644,51 @@ export class CourseNotesService {
     const existingOverrides = await this.store.listManualPageOverrides(courseId);
     if (existingOverrides.length > 0) {
       const reconciled = await this.reconcileManualOverrides(courseId);
-      const reEst = estimateCourseCost(reconciled.course, reconciled.chapters, config, options);
+      const reEst = await this.estimateCourseWithVlmCache(
+        reconciled.course,
+        reconciled.chapters,
+        config,
+        options,
+      );
       const saved: Course = { ...reconciled.course, estimate: reEst };
       await this.store.saveCourse(saved);
       return { course: saved, chapters: reconciled.chapters, estimate: reEst };
     }
 
     return { course: finalCourse, chapters, estimate };
+  }
+
+  /**
+   * Re-chapterize an existing course with the latest chapterizer rules (e.g. skipping cover/TOC/references
+   * and updated PPTX heuristics) while preserving 100% of disk VLM OCR caches, manual page overrides,
+   * mastery history, question overrides/images, study activity, and slide media.
+   */
+  async rechapterizeCourseKeepingVlm(courseId: string): Promise<RechapterizeResult> {
+    this.assertWritable();
+    return this.store.withCourseLock(courseId, 'rechapterize', async () => {
+      const course = await this.store.loadCourse(courseId);
+      if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
+      if (course.isDemo) {
+        throw new ReadOnlyCourseError('内置示例课不可重切章。');
+      }
+
+      await this.store.clearDerivedCourseArtifacts(courseId);
+
+      const patchedCourse: Course = {
+        ...course,
+        chapterizerVersion: CURRENT_CHAPTERIZER_VERSION,
+        status: 'estimated',
+        stats: { chapterCount: 0, completedChapterCount: 0, questionCount: 0, ankiCardCount: 0 },
+        updatedAt: new Date().toISOString(),
+      };
+      await this.store.saveCourse(patchedCourse);
+
+      const ingested = await this.ingestCourse(courseId);
+      return {
+        ...ingested,
+        preservedVlmPages: ingested.estimate.cachedVlmPages ?? 0,
+      };
+    });
   }
 
   /**
@@ -1716,17 +1803,77 @@ export class CourseNotesService {
     });
   }
 
+  private async collectValidCachedVlmPageKeys(
+    course: Course,
+    config: AppConfig,
+    segmentsBySource?: Map<string, Segment[]>,
+  ): Promise<Set<string>> {
+    const keys = new Set<string>();
+    if (course.isDemo) return keys;
+    const targetModel = resolveEffectiveVlm(config)?.model ?? null;
+    for (const src of course.sources) {
+      if (!isCoursewareSourceKind(src.kind) || !src.pages?.length) continue;
+      const candidatePages = src.pages.filter(
+        (p) => p.kind !== 'text' && p.ocrStatus !== 'manual_override' && !p.manualOverride,
+      );
+      if (!candidatePages.length) continue;
+      let segByPage: Map<number, Segment> | null = null;
+      if (src.kind === 'pptx') {
+        const segs =
+          segmentsBySource?.get(src.id) ?? (await this.store.loadParsedSegments(course.id, src.id));
+        segByPage = new Map(segs.filter((s) => s.page !== undefined).map((s) => [s.page!, s]));
+      }
+      await Promise.all(
+        candidatePages.map(async (p) => {
+          const artifact = await this.store.loadVlmPage(course.id, src.id, p.page);
+          if (!artifact) return;
+          const seg = segByPage?.get(p.page);
+          if (
+            isVlmPageArtifactValid({
+              artifact,
+              source: src,
+              page: p.page,
+              isExercisePage: p.isExercisePage,
+              targetModel,
+              slideImageIds: seg?.slideImageIds,
+            })
+          ) {
+            keys.add(`${src.id}:${p.page}`);
+          }
+        }),
+      );
+    }
+    return keys;
+  }
+
+  private async estimateCourseWithVlmCache(
+    course: Course,
+    chapters: Chapter[],
+    config: AppConfig,
+    options?: EstimateOptions,
+    segmentsBySource?: Map<string, Segment[]>,
+  ): Promise<CostEstimate> {
+    const cachedVlmPageKeys =
+      options?.cachedVlmPageKeys ??
+      (await this.collectValidCachedVlmPageKeys(course, config, segmentsBySource));
+    return estimateCourseCost(course, chapters, config, {
+      ...options,
+      cachedVlmPageKeys,
+    });
+  }
+
   async estimateCourse(courseId: string, options?: EstimateOptions): Promise<CostEstimate> {
     const course = await this.store.loadCourse(courseId);
     if (!course) throw new NotFoundError(`课程不存在：${courseId}`);
     const chapters = await this.store.loadChapters(courseId);
+    const config = await this.configStore.load();
     if (!chapters.length) {
       if (this.readOnly) {
-        return estimateCourseCost(course, chapters, await this.configStore.load(), options);
+        return this.estimateCourseWithVlmCache(course, chapters, config, options);
       }
       return (await this.ingestCourse(courseId, options)).estimate;
     }
-    const estimate = estimateCourseCost(course, chapters, await this.configStore.load(), options);
+    const estimate = await this.estimateCourseWithVlmCache(course, chapters, config, options);
     if (!this.readOnly) {
       await this.store.saveCourse({ ...course, estimate, updatedAt: new Date().toISOString() });
     }
@@ -1876,13 +2023,18 @@ export class CourseNotesService {
       }),
     );
 
-    const [questions, cards, dueReviewCount] = await Promise.all([
+    const [questions, cards, dueReviewCount, liveEstimate] = await Promise.all([
       this.getCourseQuestions(courseId),
       this.getCourseAnkiCards(courseId),
       this.getCourseDueReviewCount(courseId),
+      !course.isDemo && (loadedChapters.length > 0 || course.estimate)
+        ? this.estimateCourseWithVlmCache(course, loadedChapters, config, {
+            exerciseBatchSize: course.exerciseBatchSize,
+          })
+        : Promise.resolve(course.estimate),
     ]);
     return {
-      course,
+      course: liveEstimate ? { ...course, estimate: liveEstimate } : course,
       chapters,
       questionCount: questions.length,
       ankiCardCount: cards.length,

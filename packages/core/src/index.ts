@@ -28,6 +28,7 @@ export {
   type MissingScanPageInfo,
   type QuestionFilterOptions,
   type QuestionImageTarget,
+  type RechapterizeResult,
   type SaveManualPageTextResult,
   type SaveQuestionImageResult,
   type SolveQuestionOptions,

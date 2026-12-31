@@ -12,6 +12,8 @@ export interface EstimateOptions {
   trialMaxChapters?: number;
   trialMaxPages?: number;
   exerciseBatchSize?: number;
+  /** Valid cached VLM pages keyed as `${sourceId}:${page}` to deduct from pending VLM scans & cost. */
+  cachedVlmPageKeys?: Set<string>;
 }
 
 const USD_TO_CNY_REF = 7.2;
@@ -99,6 +101,9 @@ export function estimateCourseCost(
   let textPdfPages = 0;
   let detectedScanPages = 0;
   let detectedFormulaPages = 0;
+  let cachedScanPages = 0;
+  let cachedFormulaPages = 0;
+  const cachedVlmPageKeys = opts?.cachedVlmPageKeys;
   for (const src of course.sources) {
     if (!isCoursewareSourceKind(src.kind) || !src.pages) continue;
     totalPdfPages += src.pages.length;
@@ -107,15 +112,25 @@ export function estimateCourseCost(
         textPdfPages++;
       } else if (p.kind === 'scanned') {
         detectedScanPages++;
+        if (cachedVlmPageKeys?.has(`${src.id}:${p.page}`)) {
+          cachedScanPages++;
+        }
       } else if (p.kind === 'formula_dense') {
         detectedFormulaPages++;
+        if (cachedVlmPageKeys?.has(`${src.id}:${p.page}`)) {
+          cachedFormulaPages++;
+        }
       } else {
         textPdfPages++;
       }
     }
   }
 
-  const vlmPagesToProcess = hasVlm ? detectedScanPages + detectedFormulaPages : 0;
+  const cachedVlmPages = cachedScanPages + cachedFormulaPages;
+  const uncachedScanPages = Math.max(0, detectedScanPages - cachedScanPages);
+  const uncachedFormulaPages = Math.max(0, detectedFormulaPages - cachedFormulaPages);
+  const totalDetectedVlmPages = detectedScanPages + detectedFormulaPages;
+  const vlmPagesToProcess = hasVlm ? Math.max(0, totalDetectedVlmPages - cachedVlmPages) : 0;
   const totalChars = course.sources.reduce((a, s) => a + s.charCount, 0);
   const estimatedChapters = Math.max(1, chapters.length);
 
@@ -155,7 +170,8 @@ export function estimateCourseCost(
                   p.page <= c.pageEnd! &&
                   p.kind !== 'text' &&
                   p.ocrStatus !== 'manual_override' &&
-                  !p.manualOverride,
+                  !p.manualOverride &&
+                  !cachedVlmPageKeys?.has(`${src.id}:${p.page}`),
               ).length;
       }, 0)
     : 0;
@@ -167,14 +183,14 @@ export function estimateCourseCost(
   );
 
   const warnings: string[] = [];
-  if (!hasVlm && detectedScanPages > 0) {
+  if (!hasVlm && uncachedScanPages > 0) {
     warnings.push(
-      `检测到 ${detectedScanPages} 页扫描页，当前为纯文本模式：${SCAN_PAGE_WARNING_TEXT}`,
+      `检测到 ${uncachedScanPages} 页扫描页，当前为纯文本模式：${SCAN_PAGE_WARNING_TEXT}`,
     );
   }
-  if (!hasVlm && detectedFormulaPages > 0) {
+  if (!hasVlm && uncachedFormulaPages > 0) {
     warnings.push(
-      `检测到 ${detectedFormulaPages} 页公式/图表密集页：${FORMULA_DENSE_WARNING_TEXT}`,
+      `检测到 ${uncachedFormulaPages} 页公式/图表密集页：${FORMULA_DENSE_WARNING_TEXT}`,
     );
   }
   if (fullTok.exerciseChapters > 0) {
@@ -195,6 +211,7 @@ export function estimateCourseCost(
     detectedScanPages,
     detectedFormulaPages,
     vlmPagesToProcess,
+    ...(cachedVlmPageKeys !== undefined ? { cachedVlmPages } : {}),
     totalChars,
     estimatedChapters,
     exerciseChapters: fullTok.exerciseChapters,

@@ -44,6 +44,7 @@ export type WebChapterDetail = {
   manualOverrides: ManualPageOverride[];
 };
 export type WebIngestResponse = { course: Course; chapters: Chapter[]; estimate: CostEstimate };
+export type WebRechapterizeResponse = WebIngestResponse & { preservedVlmPages: number };
 export type WebAppendSourcesResponse = WebIngestResponse & {
   addedSources: Source[];
   addedChapters: Chapter[];

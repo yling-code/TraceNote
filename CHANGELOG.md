@@ -2,6 +2,26 @@
 
 本文件记录 **溯记 · TraceNote** 每个发布版本的核心新增功能与体验修复；GitHub Releases 发版流程会自动截取对应版本的更新说明并展示在发布页顶部。
 
+## v0.7.2
+
+### 体验精修与门面刷新：预估扣除已缓存 VLM 页 · 一键保留识图重切章 · 阅读器可拖拽分隔线 · 全套高清截图与演示动图焕新
+- **预估卡片真实扣除已缓存 VLM 页（Core + `EstimateCard`）**：
+  - `CostEstimateSchema` 新增向后兼容可选字段 `cachedVlmPages`，`EstimateOptions` 新增可选 `cachedVlmPageKeys?: Set<string>`（键格式 `${sourceId}:${page}`）；
+  - `estimateCourseCost` 在计算 `vlmPagesToProcess`、`trialScope.vlmPages`、视觉识图费用与纯文本未识图提醒时精准扣除命中缓存的页面（未传 `cachedVlmPageKeys` 时完全保持原有行为）；
+  - `CourseNotesService` 在 `estimateCourse`、`ingestCourse`、`appendSources`、`reconcileManualOverrides` 与 `getCourseOverview` 中统一复用 `isVlmPageArtifactValid`（结合当前生效 VLM 模型与 PPTX 幻灯片图片指纹）实时统计有效缓存页并注入预估；
+  - `EstimateCard` 当 `cachedVlmPages > 0` 时展示绿色徽标与提示条 **`已缓存 X 页 · 需新扫 Y 页`**（当 `vlmPagesToProcess === 0` 时明确提示「全部识图页已命中缓存，本次零视觉费用」），消除重跑时误报“需重扫几百页”的焦虑。
+- **构建页新增一键「重切章并重建（保留识图）」**：
+  - Core 新增 `CourseNotesService.rechapterizeCourseKeepingVlm(courseId)`（在 `withCourseLock(courseId, 'rechapterize')` 内执行，严守只读与示例课保护）：调用 `clearDerivedCourseArtifacts` 仅清空 `notes/`、`questions/`、`exercise-batches/`、`anki-cards.json`，**100% 保留 `artifacts/vlm/`、`manual-pages/`、`mastery.jsonl`、`question-overrides.json`、`question-images/`、`study-activity.jsonl` 与 `slide-media/`**；升级 `chapterizerVersion` 并按最新规则（含 v0.6.2 跳过封面/目录/参考文献与 v0.7.x PPTX 规则）重新切章，同步刷新缓存感知预估并返回 `{ course, chapters, estimate, preservedVlmPages }`；
+  - `POST /api/courses/[id]` 新增 `action: 'rechapterize_keep_vlm'`（自动受 `guardMutationRequest` 保护，覆盖 `403 READONLY_DEMO` 与同源 CSRF）；
+  - 「构建」Tab 操作区新增克制二级按钮 **`重切章并重建（保留识图）`**（仅非只读、非示例课且无构建运行中可见），带二次确认与完成后提示直接点击「全课构建」。
+- **三栏阅读器 PDF/PPTX ↔ 笔记 可拖拽调宽分隔线（`CourseWorkspace` & `globals.css`）**：
+  - 在 `.source-pane` 与 `.notes-pane` 之间新增 6px 极简可拖拽分隔条（`col-resize`，悬停亮起极淡松烟青细线，支持键盘微调与双击恢复默认宽度）；
+  - 通过 CSS 变量 `--reader-source-pct` 动态控制中间栏占比（默认 `42.5%`，严格夹紧在 `28% ~ 65%`，并存入 `localStorage` 键 `tracenote:reader-split:v1` 自动记忆），配合 CSS `clamp(...)` 防止任何拖拽导致右侧笔记栏挤压或横向溢出；
+  - `@media (max-width: 1024px)` 窄屏与 `@media print` 打印模式下自动隐藏分隔条并保持原有单列/白底排版。
+- **门面刷新与测试/发版说明**：
+  - 升级 `scripts/capture-readme-media.mjs`（严格运行于 `os.tmpdir()` 无 Key 隔离临时目录 + 合成演示数据，绝不触碰 `./data`），全量重拍 `docs/screenshots/` 1280×800 高清截图与 `demo-walkthrough.gif`（0.77 MB），完整展示 12 周热力图、阅读器拖拽分隔线、专注单题与错因标签、零 API 桥接、已缓存识图预估、重切章按钮与多模型配置方案；
+  - 零新增生产依赖，`pnpm-lock.yaml` 零变动；新增 Core / Web API / Playwright E2E 回归测试，全部版本号同步至 `0.7.2`。
+
 ## v0.7.1
 
 ### 发版后双重复核补丁：无位图 VLM/Bridge 死锁清零 · 真实 ZIP CRC 局部隔离 · VLM 水合哈希强校验 · 媒体目录事务交换 · 多源引用前缀消歧

@@ -4,9 +4,17 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CourseNotesService,
+  CURRENT_CHAPTERIZER_VERSION,
   DEMO_COURSE_ID,
   PROVIDER_PRESETS,
+  ReadOnlyCourseError,
+  ReadOnlyDemoError,
   SCAN_PAGE_WARNING_TEXT,
+  SCHEMA_VERSION,
+  buildSyntheticPdf,
+  computeVlmPageInputHash,
+  estimateCourseCost,
+  isVlmPageArtifactValid,
   parseAnkiCsv,
   type Citation,
 } from '../src/index.js';
@@ -129,5 +137,182 @@ describe('Built-in pre-generated Demo Course (zero API key)', () => {
     const exp = await svc.exportAnkiCsv(DEMO_COURSE_ID);
     const parsed = parseAnkiCsv(exp.csv);
     expect(parsed.rows.length).toBe(demo1.stats.ankiCardCount);
+  });
+});
+
+describe('v0.7.2 Cached VLM cost deduction & rechapterizeCourseKeepingVlm', () => {
+  it('deducts valid cachedVlmPageKeys from vlmPagesToProcess, trialScope, and visual cost accurately', async () => {
+    const svc = await makeService();
+    const course = await svc.createCourse({
+      title: 'VLM 缓存扣除预估测试课',
+      files: [{ name: 'handout.pdf', buffer: createSynthetic20PagePdf() }],
+    });
+    const ing = await svc.ingestCourse(course.id);
+    const pdfSrc = ing.course.sources[0]!;
+    const vlmPages = (pdfSrc.pages ?? []).filter(
+      (p) => p.kind === 'scanned' || p.kind === 'formula_dense',
+    );
+    expect(vlmPages.length).toBe(4);
+
+    const mmConfig = {
+      llm: { ...PROVIDER_PRESETS.qwen, apiKey: 'sk-test-vlm-cache-1234' },
+      vlm: 'same' as const,
+    };
+    const imgPrice = mmConfig.llm.pricing.imagePerPage;
+
+    // Without cachedVlmPageKeys: original behavior preserved
+    const baseEst = estimateCourseCost(ing.course, ing.chapters, mmConfig);
+    expect(baseEst.vlmPagesToProcess).toBe(4);
+    expect(baseEst.cachedVlmPages).toBeUndefined();
+
+    // Partial hit (2 valid VLM pages + 1 text page + 1 bogus key -> only 2 counted)
+    const textPage = (pdfSrc.pages ?? []).find((p) => p.kind === 'text')!;
+    const partialKeys = new Set([
+      `${pdfSrc.id}:${vlmPages[0]!.page}`,
+      `${pdfSrc.id}:${vlmPages[1]!.page}`,
+      `${pdfSrc.id}:${textPage.page}`,
+      'src_nonexistent:999',
+    ]);
+    const partialEst = estimateCourseCost(ing.course, ing.chapters, mmConfig, {
+      cachedVlmPageKeys: partialKeys,
+    });
+    expect(partialEst.cachedVlmPages).toBe(2);
+    expect(partialEst.vlmPagesToProcess).toBe(2);
+    expect(partialEst.estimatedCost).toBeCloseTo(baseEst.estimatedCost - 2 * imgPrice, 4);
+
+    // Full hit (all 4 VLM pages cached -> 0 vlmPagesToProcess, 0 visual cost, trialScope.vlmPages === 0)
+    const allKeys = new Set(vlmPages.map((p) => `${pdfSrc.id}:${p.page}`));
+    const fullEst = estimateCourseCost(ing.course, ing.chapters, mmConfig, {
+      cachedVlmPageKeys: allKeys,
+    });
+    expect(fullEst.cachedVlmPages).toBe(4);
+    expect(fullEst.vlmPagesToProcess).toBe(0);
+    expect(fullEst.trialScope.vlmPages).toBe(0);
+    expect(fullEst.estimatedCost).toBeCloseTo(baseEst.estimatedCost - 4 * imgPrice, 4);
+  });
+
+  it('rechapterizeCourseKeepingVlm clears old notes/questions while preserving disk VLM cache, mastery, and overrides', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cn-rechap-test-'));
+    tmpDirs.push(dir);
+    const svc = new CourseNotesService({ dataDir: dir });
+
+    const pdfBuf = buildSyntheticPdf({
+      bookmarks: [
+        { title: '第一章 极限与连续', page: 1, level: 0 },
+        { title: '第二章 扫描公式页', page: 2, level: 0 },
+      ],
+      pages: [
+        {
+          lines: [
+            { text: '第一章 极限与连续', size: 16, bold: true },
+            { text: '数列极限满足唯一性、有界性与保号性。', size: 11 },
+          ],
+        },
+        { scanned: true },
+      ],
+    });
+
+    await svc.saveConfig({
+      llm: { ...PROVIDER_PRESETS.qwen, apiKey: 'sk-test-rechap-key-1234' },
+      vlm: 'same',
+    });
+
+    const created = await svc.createCourse({
+      title: '重切章保留识图测试课',
+      files: [{ name: 'notes.pdf', buffer: pdfBuf }],
+    });
+    const ing = await svc.ingestCourse(created.id);
+    const pdfSrc = ing.course.sources[0]!;
+    const scanPage = (pdfSrc.pages ?? []).find((p) => p.kind === 'scanned');
+    expect(scanPage).toBeDefined();
+
+    // Persist a valid VLM page artifact for the active Qwen-VL model
+    const vlmModel = PROVIDER_PRESETS.qwen.model;
+    const vlmHash = computeVlmPageInputHash({
+      sha256: pdfSrc.sha256,
+      page: scanPage!.page,
+      hashModel: vlmModel,
+      promptTag: 'lec',
+    });
+    await svc.store.saveVlmPage(created.id, {
+      schemaVersion: SCHEMA_VERSION,
+      sourceId: pdfSrc.id,
+      page: scanPage!.page,
+      inputHash: vlmHash,
+      hashModel: vlmModel,
+      providerModel: vlmModel,
+      text: "第二章扫描公式：拉格朗日中值定理 $f(b)-f(a)=f'(\\xi)(b-a)$。",
+      createdAt: new Date().toISOString(),
+    });
+
+    // Build mock notes & questions (mockVlm: false so our real-model VLM cache isn't overwritten by mock-vlm), then record mastery + question override
+    await svc.startBuildJob(created.id, {
+      mode: 'full',
+      useMock: true,
+      mockVlm: false,
+      awaitCompletion: true,
+    });
+    const builtQuestions = await svc.getCourseQuestions(created.id);
+    expect(builtQuestions.length).toBeGreaterThan(0);
+    const q0 = builtQuestions[0]!;
+    await svc.setQuestionMastery(created.id, { questionId: q0.id, status: 'wrong' });
+    await svc.updateQuestionOverride(created.id, q0.id, { userNote: '保留个人笔记标记' });
+
+    // Live overview & estimateCourse reflect cached VLM page immediately
+    const liveOverview = await svc.getCourseOverview(created.id);
+    expect(liveOverview?.course.estimate?.cachedVlmPages).toBe(1);
+    expect(liveOverview?.course.estimate?.vlmPagesToProcess).toBe(0);
+
+    // Execute rechapterizeCourseKeepingVlm
+    const rechap = await svc.rechapterizeCourseKeepingVlm(created.id);
+    expect(rechap.course.chapterizerVersion).toBe(CURRENT_CHAPTERIZER_VERSION);
+    expect(rechap.course.status).toBe('estimated');
+    expect(rechap.course.stats.completedChapterCount).toBe(0);
+    expect(rechap.preservedVlmPages).toBe(1);
+    expect(rechap.estimate.cachedVlmPages).toBe(1);
+    expect(rechap.estimate.vlmPagesToProcess).toBe(0);
+
+    // Old derived notes & questions are cleared
+    const afterOverview = await svc.getCourseOverview(created.id);
+    expect(afterOverview?.chapters.every((c) => c.notesStatus === 'pending')).toBe(true);
+    expect(afterOverview?.questionCount).toBe(0);
+
+    // Disk VLM cache is 100% preserved and still passes isVlmPageArtifactValid
+    const reloadedVlm = await svc.store.loadVlmPage(created.id, pdfSrc.id, scanPage!.page);
+    expect(reloadedVlm).not.toBeNull();
+    const updatedSrc = rechap.course.sources[0]!;
+    const updatedScanMeta = (updatedSrc.pages ?? []).find((p) => p.page === scanPage!.page);
+    expect(
+      isVlmPageArtifactValid({
+        artifact: reloadedVlm,
+        source: updatedSrc,
+        page: scanPage!.page,
+        isExercisePage: updatedScanMeta?.isExercisePage,
+        targetModel: vlmModel,
+      }),
+    ).toBe(true);
+
+    // Mastery log & question overrides are 100% preserved on disk
+    const masteryRaw = await fs.readFile(svc.store.masteryPath(created.id), 'utf8');
+    expect(masteryRaw).toContain(q0.id);
+    const savedOverrides = await svc.store.loadQuestionOverrides(created.id);
+    expect(savedOverrides[q0.id]?.userNote).toBe('保留个人笔记标记');
+
+    // Switching VLM model invalidates cachedVlmPages back to 0
+    await svc.saveConfig({
+      llm: { ...PROVIDER_PRESETS.qwen, apiKey: 'sk-test-rechap-key-1234', model: 'qwen-vl-plus' },
+      vlm: 'same',
+    });
+    const afterSwitchEst = await svc.estimateCourse(created.id);
+    expect(afterSwitchEst.cachedVlmPages).toBe(0);
+    expect(afterSwitchEst.vlmPagesToProcess).toBe(1);
+
+    // Built-in demo course and readOnly mode are strictly rejected
+    await svc.ensureDemoCourse();
+    await expect(svc.rechapterizeCourseKeepingVlm(DEMO_COURSE_ID)).rejects.toThrow(
+      ReadOnlyCourseError,
+    );
+    const roSvc = new CourseNotesService({ dataDir: dir, readOnly: true });
+    await expect(roSvc.rechapterizeCourseKeepingVlm(created.id)).rejects.toThrow(ReadOnlyDemoError);
   });
 });

@@ -302,9 +302,9 @@ describe('course-notes CLI (status / build / export / questions / mastery / manu
     expect(manualRes.stdout).toContain('已保存');
     expect(manualRes.stdout).toContain('已重生成章节');
 
-    // Verify CLI --help banner reports current v0.7.1 version and documents ingest & bridge subcommands
+    // Verify CLI --help banner reports current v0.7.2 version and documents ingest & bridge subcommands
     const helpRes = await execFileAsync(process.execPath, [cliBin, '--help']);
-    expect(helpRes.stdout).toContain('CLI v0.7.1');
+    expect(helpRes.stdout).toContain('CLI v0.7.2');
     expect(helpRes.stdout).toContain('course-notes ingest');
     expect(helpRes.stdout).toContain('course-notes bridge');
   });

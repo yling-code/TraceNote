@@ -221,6 +221,7 @@ export const CostEstimateSchema = z.object({
   detectedScanPages: z.number().int().nonnegative(),
   detectedFormulaPages: z.number().int().nonnegative(),
   vlmPagesToProcess: z.number().int().nonnegative(),
+  cachedVlmPages: z.number().int().nonnegative().optional(),
   totalChars: z.number().int().nonnegative(),
   estimatedChapters: z.number().int().nonnegative(),
   exerciseChapters: z.number().int().nonnegative().optional(),

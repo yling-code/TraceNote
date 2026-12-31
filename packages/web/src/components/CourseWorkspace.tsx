@@ -1,7 +1,16 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   formatCourseUnitSummary,
   groupChaptersByParent,
@@ -18,7 +27,12 @@ import {
 } from '@course-notes/core/shared';
 import { releaseCoursePdfDocuments } from '@/lib/pdf-doc-cache';
 import { extractFormulaIndexFromAnkiCards, filterTocGroups } from '@/lib/toc-search';
-import type { WebChapterDetail, WebCourseOverview, WebIngestResponse } from '@/lib/view-types';
+import type {
+  WebChapterDetail,
+  WebCourseOverview,
+  WebIngestResponse,
+  WebRechapterizeResponse,
+} from '@/lib/view-types';
 import { AnkiPanel } from './AnkiPanel';
 import {
   IconArchive,
@@ -43,6 +57,18 @@ import { SlidePane } from './SlidePane';
 import { TranscriptPane } from './TranscriptPane';
 
 type MainTab = 'reader' | 'quiz' | 'exam' | 'anki' | 'build';
+
+const READER_SPLIT_STORAGE_KEY = 'tracenote:reader-split:v1';
+const DEFAULT_READER_SOURCE_PCT = 42.5;
+const MIN_READER_SOURCE_PCT = 28;
+const MAX_READER_SOURCE_PCT = 65;
+
+function clampReaderSplitPct(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_READER_SOURCE_PCT;
+  return (
+    Math.round(Math.min(MAX_READER_SOURCE_PCT, Math.max(MIN_READER_SOURCE_PCT, value)) * 10) / 10
+  );
+}
 
 export function CourseWorkspace({
   initialOverview,
@@ -143,6 +169,111 @@ export function CourseWorkspace({
   const [useMock, setUseMock] = useState(capabilities.mode === 'unconfigured');
   const [buildErr, setBuildErr] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const [rechapterizing, setRechapterizing] = useState(false);
+  const [rechapterizeNotice, setRechapterizeNotice] = useState<string | null>(null);
+
+  // Draggable split resizer between source-pane and notes-pane
+  const [readerSourcePct, setReaderSourcePct] = useState<number>(DEFAULT_READER_SOURCE_PCT);
+  const [resizingPanes, setResizingPanes] = useState(false);
+  const readerFrameRef = useRef<HTMLDivElement | null>(null);
+  const sourcePaneRef = useRef<HTMLElement | null>(null);
+  const latestReaderPctRef = useRef<number>(DEFAULT_READER_SOURCE_PCT);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(READER_SPLIT_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed = Number.parseFloat(raw);
+        if (Number.isFinite(parsed)) {
+          const clamped = clampReaderSplitPct(parsed);
+          setReaderSourcePct(clamped);
+          latestReaderPctRef.current = clamped;
+        }
+      }
+    } catch {
+      // Ignore storage access errors in restricted browsers
+    }
+    return () => {
+      resizeCleanupRef.current?.();
+    };
+  }, []);
+
+  const persistReaderSplitPct = useCallback((pct: number) => {
+    const clamped = clampReaderSplitPct(pct);
+    setReaderSourcePct(clamped);
+    latestReaderPctRef.current = clamped;
+    try {
+      window.localStorage.setItem(READER_SPLIT_STORAGE_KEY, String(clamped));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const resetReaderSplit = useCallback(() => {
+    persistReaderSplitPct(DEFAULT_READER_SOURCE_PCT);
+  }, [persistReaderSplitPct]);
+
+  const handleReaderResizeStart = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const frame = readerFrameRef.current;
+    const sourcePane = sourcePaneRef.current;
+    if (!frame || !sourcePane) return;
+    e.preventDefault();
+    resizeCleanupRef.current?.();
+
+    const frameRect = frame.getBoundingClientRect();
+    const sourceLeft = sourcePane.getBoundingClientRect().left;
+    if (frameRect.width <= 0) return;
+
+    setResizingPanes(true);
+    const prevUserSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+
+    const onMove = (ev: PointerEvent) => {
+      const nextPct = clampReaderSplitPct(((ev.clientX - sourceLeft) / frameRect.width) * 100);
+      latestReaderPctRef.current = nextPct;
+      setReaderSourcePct(nextPct);
+    };
+
+    const finish = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.cursor = prevCursor;
+      resizeCleanupRef.current = null;
+      setResizingPanes(false);
+      try {
+        window.localStorage.setItem(READER_SPLIT_STORAGE_KEY, String(latestReaderPctRef.current));
+      } catch {
+        // Ignore storage errors
+      }
+    };
+
+    resizeCleanupRef.current = finish;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+  }, []);
+
+  const handleReaderResizeKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        persistReaderSplitPct(latestReaderPctRef.current - 2);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        persistReaderSplitPct(latestReaderPctRef.current + 2);
+      } else if (e.key === 'Home' || e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        resetReaderSplit();
+      }
+    },
+    [persistReaderSplitPct, resetReaderSplit],
+  );
 
   const rawTocGroups = useMemo(
     () => groupChaptersByParent(chapters, course.sources),
@@ -515,6 +646,35 @@ export function CourseWorkspace({
     }
     if (!res.ok) throw new Error(res.data.error || '更新来源解析模式失败');
     await refresh();
+  };
+
+  const handleRechapterizeKeepVlm = async () => {
+    const confirmed = window.confirm(
+      '将按最新切章规则（自动跳过封面/目录/参考文献）重新划分章节并清空旧笔记与题库，100% 保留全部已扫描 VLM 识图缓存、错题本与个人笔记，确认继续？',
+    );
+    if (!confirmed) return;
+    setBuildErr(null);
+    setRechapterizeNotice(null);
+    setRechapterizing(true);
+    try {
+      const r = await fetch(`/api/courses/${encodeURIComponent(course.id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'rechapterize_keep_vlm' }),
+      });
+      const d = (await r.json()) as Partial<WebRechapterizeResponse> & { error?: string };
+      if (!r.ok) throw new Error(d.error || '重切章失败');
+      await refresh();
+      const chCount = d.chapters?.length ?? 0;
+      const preserved = d.preservedVlmPages ?? 0;
+      setRechapterizeNotice(
+        `已完成重切章（共 ${chCount} ${unitSummary.unitLabel}${preserved > 0 ? `，已保留 ${preserved} 页 VLM 识图缓存` : ''}），旧笔记与题库已清空，可直接点击下方「全课构建」重新生成。`,
+      );
+    } catch (e) {
+      setBuildErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRechapterizing(false);
+    }
   };
 
   const statusDotCls =
@@ -927,7 +1087,11 @@ export function CourseWorkspace({
       </header>
 
       {tab === 'reader' && (
-        <div className={`reader-frame${tocCollapsed ? ' toc-collapsed' : ''}`}>
+        <div
+          ref={readerFrameRef}
+          className={`reader-frame${tocCollapsed ? ' toc-collapsed' : ''}${resizingPanes ? ' is-resizing' : ''}`}
+          style={{ '--reader-source-pct': `${readerSourcePct}%` } as CSSProperties}
+        >
           {!tocCollapsed && (
             <aside className="toc-pane no-print" aria-label="课程章节目录">
               <div className="pane-toolbar">
@@ -1059,7 +1223,7 @@ export function CourseWorkspace({
             </aside>
           )}
 
-          <section className="source-pane no-print" aria-label="原文对照视图">
+          <section ref={sourcePaneRef} className="source-pane no-print" aria-label="原文对照视图">
             {sourceTab === 'pdf' && coursewareSources.length > 0 ? (
               (() => {
                 const activeCourseware =
@@ -1149,6 +1313,22 @@ export function CourseWorkspace({
               />
             )}
           </section>
+
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="拖拽调整原文与笔记栏宽，双击恢复默认"
+            aria-valuemin={MIN_READER_SOURCE_PCT}
+            aria-valuemax={MAX_READER_SOURCE_PCT}
+            aria-valuenow={readerSourcePct}
+            tabIndex={0}
+            title="拖拽调整栏宽，双击恢复默认"
+            className={`reader-resizer no-print${resizingPanes ? ' is-dragging' : ''}`}
+            data-testid="reader-pane-resizer"
+            onPointerDown={handleReaderResizeStart}
+            onDoubleClick={resetReaderSplit}
+            onKeyDown={handleReaderResizeKeyDown}
+          />
 
           <section className="notes-pane" aria-label="三层精读笔记">
             {detail ? (
@@ -1264,6 +1444,17 @@ export function CourseWorkspace({
               </div>
             </div>
             <div className="row" style={{ gap: 8 }}>
+              {!jobRunning && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={rechapterizing || starting}
+                  onClick={handleRechapterizeKeepVlm}
+                  data-testid="build-rechapterize-btn"
+                >
+                  {rechapterizing ? '重切章中…' : '重切章并重建（保留识图）'}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-sm"
@@ -1282,6 +1473,11 @@ export function CourseWorkspace({
               </Link>
             </div>
           </div>
+          {rechapterizeNotice && (
+            <div className="notice-strip notice-green" data-testid="rechapterize-result-notice">
+              <span>{rechapterizeNotice}</span>
+            </div>
+          )}
           <ZeroApiSubscriptionPanel
             courseId={course.id}
             chapters={chapters}

@@ -665,6 +665,12 @@ pre,
   color: var(--brand-ink);
 }
 
+.notice-green {
+  background: var(--green-soft);
+  border-color: var(--green-border);
+  color: var(--green);
+}
+
 .notice-danger {
   background: var(--danger-soft);
   border-color: var(--danger-border);
@@ -927,14 +933,54 @@ button.cite-chip:hover {
 /* ==================== DESKTOP SPLIT READER WORKSPACE ==================== */
 .reader-frame {
   display: grid;
-  grid-template-columns: 208px minmax(360px, 42.5%) minmax(420px, 1fr);
+  grid-template-columns:
+    208px clamp(260px, var(--reader-source-pct, 42.5%), calc(100% - 208px - 6px - 320px))
+    6px minmax(0, 1fr);
   height: calc(100vh - 48px);
   overflow: hidden;
   background: var(--surface);
 }
 
 .reader-frame.toc-collapsed {
-  grid-template-columns: minmax(380px, 46%) minmax(420px, 1fr);
+  grid-template-columns:
+    clamp(280px, var(--reader-source-pct, 42.5%), calc(100% - 6px - 340px))
+    6px minmax(0, 1fr);
+}
+
+.reader-resizer {
+  position: relative;
+  width: 6px;
+  cursor: col-resize;
+  background: transparent;
+  user-select: none;
+  touch-action: none;
+  z-index: 4;
+  outline: none;
+}
+
+.reader-resizer::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--line);
+  transition:
+    width 0.14s ease,
+    background-color 0.14s ease;
+}
+
+.reader-resizer:hover::before,
+.reader-resizer:focus-visible::before {
+  width: 2px;
+  background: var(--brand-border);
+}
+
+.reader-resizer.is-dragging::before {
+  width: 2px;
+  background: var(--brand);
 }
 
 .pane-toolbar {
@@ -1171,7 +1217,6 @@ button.cite-chip:hover {
 .source-pane {
   display: flex;
   flex-direction: column;
-  border-right: 1px solid var(--line);
   background: var(--surface);
   overflow: hidden;
   min-width: 0;
@@ -1784,7 +1829,9 @@ button.cite-chip:hover {
 /* ==================== RESPONSIVE BREAKPOINTS ==================== */
 @media (max-width: 1180px) {
   .reader-frame {
-    grid-template-columns: minmax(340px, 46%) minmax(360px, 1fr);
+    grid-template-columns:
+      clamp(260px, var(--reader-source-pct, 42.5%), calc(100% - 6px - 320px))
+      6px minmax(0, 1fr);
   }
   .toc-pane {
     grid-column: 1 / -1;
@@ -1808,6 +1855,23 @@ button.cite-chip:hover {
   }
   .toc-foot {
     display: none;
+  }
+}
+
+@media (max-width: 1024px) {
+  .reader-frame,
+  .reader-frame.toc-collapsed {
+    grid-template-columns: 1fr;
+    height: auto;
+    overflow: visible;
+  }
+  .reader-resizer {
+    display: none !important;
+  }
+  .source-pane {
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+    max-height: 62vh;
   }
 }
 
@@ -3622,6 +3686,7 @@ button.cite-chip:hover {
   .topbar,
   .toc-pane,
   .source-pane,
+  .reader-resizer,
   .pane-toolbar,
   .anki-toolbar,
   .quiz-subtoolbar,

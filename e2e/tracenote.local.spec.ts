@@ -278,6 +278,50 @@ test.describe('TraceNote v0.7.0 Local Mode E2E Regression', () => {
     await expect(page.locator('.notes-sheet .katex').first()).toBeVisible();
     await expect(page.locator('.katex-error')).toHaveCount(0);
 
+    // v0.7.2: Draggable split resizer between source-pane and notes-pane persists across reload & resets on double-click
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const resizer = page.getByTestId('reader-pane-resizer');
+    const sourcePane = page.locator('.source-pane');
+    await expect(resizer).toBeVisible();
+    const initialSourceBox = await sourcePane.boundingBox();
+    const resizerBox = await resizer.boundingBox();
+    expect(initialSourceBox?.width).toBeGreaterThan(300);
+    expect(resizerBox).not.toBeNull();
+
+    const startX = resizerBox!.x + resizerBox!.width / 2;
+    const startY = resizerBox!.y + resizerBox!.height / 2;
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(startX + 120, startY, { steps: 6 });
+    await page.mouse.up();
+
+    const draggedSourceBox = await sourcePane.boundingBox();
+    expect(draggedSourceBox!.width).toBeGreaterThan(initialSourceBox!.width + 80);
+    const savedSplit = await page.evaluate(() =>
+      window.localStorage.getItem('tracenote:reader-split:v1'),
+    );
+    expect(savedSplit).toBeTruthy();
+    const savedPct = Number.parseFloat(savedSplit!);
+    expect(savedPct).toBeGreaterThan(45);
+    expect(savedPct).toBeLessThanOrEqual(65);
+    const scrollWidthAfterDrag = await page.evaluate(() => document.documentElement.scrollWidth);
+    expect(scrollWidthAfterDrag).toBeLessThanOrEqual(1280);
+
+    // Reload and verify split width persists
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect(resizer).toBeVisible();
+    const reloadedSourceBox = await sourcePane.boundingBox();
+    expect(Math.abs(reloadedSourceBox!.width - draggedSourceBox!.width)).toBeLessThan(12);
+
+    // Double-click resizer resets to default 42.5%
+    await resizer.dblclick();
+    const resetSplit = await page.evaluate(() =>
+      window.localStorage.getItem('tracenote:reader-split:v1'),
+    );
+    expect(resetSplit).toBe('42.5');
+    const resetSourceBox = await sourcePane.boundingBox();
+    expect(Math.abs(resetSourceBox!.width - initialSourceBox!.width)).toBeLessThan(12);
+
     errors.assertNoErrors();
   });
 
@@ -512,7 +556,7 @@ test.describe('TraceNote v0.7.0 Local Mode E2E Regression', () => {
     const versionSection = page.getByTestId('version-update-section');
     await expect(versionSection).toBeVisible();
     await expect(versionSection).toContainText(`v${ROOT_PKG_VERSION}`);
-    await expect(versionSection).toContainText('v0.7.1');
+    await expect(versionSection).toContainText('v0.7.2');
     await expect(page.getByTestId('fetch-llm-models-btn')).toBeVisible();
     const checkUpdateBtn = page.getByTestId('check-update-btn');
     await expect(checkUpdateBtn).toBeVisible();

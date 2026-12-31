@@ -156,6 +156,9 @@ export async function POST(req: Request, ctx: Ctx): Promise<NextResponse> {
         }),
       );
     }
+    if (b.action === 'rechapterize_keep_vlm') {
+      return NextResponse.json(await svc.rechapterizeCourseKeepingVlm(id));
+    }
     if (b.action === 'estimate') {
       return NextResponse.json({
         estimate: await svc.estimateCourse(id, {
